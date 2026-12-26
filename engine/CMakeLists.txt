@@ -497,7 +497,13 @@ set(NATIVE_CAPABILITY_CHECKS
     native-filesystem-diagnostic-visibility
     native-filesystem-session-integration
     native-bash-run
-    native-filesystem-character-boundary-truncation)
+    native-filesystem-character-boundary-truncation
+    native-file-search-literal-and-regex
+    native-file-search-recursive-traversal-and-filtering
+    native-file-search-gitignore-and-utf8
+    native-file-search-result-bounds-and-continuation
+    native-file-search-cancellation
+    native-file-search-provider-presentation)
 
 foreach(check IN LISTS NATIVE_CAPABILITY_CHECKS)
     add_test(NAME ${check} COMMAND engine_native_capabilities_test ${check})

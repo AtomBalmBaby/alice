@@ -39,6 +39,9 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include <filesystem>
+#include <regex>
+#include <utility>
 #include <memory>
 #include "alice/engine/project_registry.h"
 #include "alice/engine/protocol.h"
@@ -689,6 +692,213 @@ public:
 private:
     StateMachineList& machines_;
     SourceEditSettings settings_;
+
+    std::size_t invocationCount_ = 0;
+    std::size_t spawnedExecutionCount_ = 0;
+    std::size_t settledExecutionCount_ = 0;
+    std::size_t refusedExecutionCount_ = 0;
+    std::size_t deferredRefusalCount_ = 0;
+
+    std::size_t inFlight_ = 0;
+};
+// ---------------------------------------------------------------------------
+// The native file-search capability (Mission 4).
+//
+// Routine source discovery through grep, find, sed and shell pipelines is
+// replaced by this native capability. It searches a single file or a directory
+// recursively, with literal text or regular expressions, case sensitivity,
+// filename glob filters and optional surrounding context lines. Directory
+// traversal respects .gitignore rules by default. Results carry canonical
+// file paths, line numbers and matching content as structured, directly
+// queryable WAS evidence, presented to the model as readable plain text.
+//
+// No search database or indexing subsystem exists. Search performs real
+// filesystem work only, progressed in bounded increments on one independent
+// execution state machine per invocation, following the architecture
+// established by FileReadWorker. Never does search invoke an external shell
+// command.
+// ---------------------------------------------------------------------------
+
+// Explicit resource boundaries of the native file-search capability.
+struct FileSearchSettings
+{
+    // Working-directory semantics for a relative path, not a restriction: an
+    // absolute path is used exactly as supplied.
+    std::string baseDirectory;
+
+    // The workspace resolver used to resolve workspace-relative paths through
+    // the originating session's project association. Null leaves relative paths
+    // resolving against baseDirectory.
+    projects::WorkspaceResolver* workspaceResolver = nullptr;
+
+    // Bounded increment of blocking search work per execution opportunity.
+    std::size_t transferChunkBytes = 64u * 1024u;
+
+    // Bounded number of simultaneously running file-search executions.
+    std::size_t maximumConcurrentWorkers = 32;
+
+    // The execution's own timeout. Each execution owns and checks it.
+    std::chrono::milliseconds operationTimeout{ 30000 };
+
+    bool validate(std::string& message) const;
+};
+
+// Implementation-specific states of one file-search execution.
+namespace fileSearch
+{
+
+enum State : StateValue
+{
+    // Resolve the target, the pattern and the operation's preconditions.
+    VALIDATE = 0x0100,
+
+    // Enumerate the candidate set (one file, or a recursive directory walk).
+    ENUMERATE = 0x0101,
+
+    // Continue bounded increments of blocking search work across files.
+    PROGRESS = 0x0102,
+
+    // Assemble the readable text and the structured evidence.
+    ASSEMBLE = 0x0103,
+
+    // Account for the known outcome, report it and release owned resources.
+    SETTLE = 0x0104
+};
+
+}
+
+// One compiled .gitignore rule used during directory traversal: a
+// directory-relative path pattern with a directory-only flag.
+struct GitignoreRule
+{
+    std::string pattern;
+    bool directoryOnly = false;
+};
+
+class NativeFileSearchCapability;
+
+// One file-search execution. It owns its identity, state, timing, result and
+// cleanup. Several instances coexist, so several searches remain in flight
+// independently. A cancellation request reaches this execution directly; it
+// establishes nothing about the outcome, and the execution reports what
+// actually happened.
+class FileSearchWorker final : public StateMachine
+{
+public:
+    FileSearchWorker(const StateMachineList& machines,
+                     FileSearchSettings settings,
+                     NativeFileSearchCapability* owner,
+                     protocol::Value arguments,
+                     std::string correlationId,
+                     protocol::InvocationEmitter* emitter,
+                     std::string sessionId);
+
+    ~FileSearchWorker() override;
+
+    FileSearchWorker(const FileSearchWorker&) = delete;
+    FileSearchWorker& operator=(const FileSearchWorker&) = delete;
+
+    std::string implementationName() const override;
+    std::string describeState(StateValue value) const override;
+
+    void requestCancellation();
+    bool cancellationRequested() const;
+
+    bool settled() const;
+    protocol::InvocationOutcome outcome() const;
+
+protected:
+    void execute() override;
+
+private:
+    void validate();
+    void enumerate();
+    void progress();
+    void assemble();
+    void settle(const protocol::InvocationOutcome& settledOutcome);
+    bool timedOut() const;
+
+    // Search one file's lines for matches, honouring case sensitivity and the
+    // context-line count. Match content is appended to the accumulated result.
+    void searchFile(const std::string& canonicalPath, long long afterLine);
+    void appendContext(const std::string& canonicalPath, const std::vector<std::string>& lines,
+                       long long firstLine, long long lastLine);
+
+    const StateMachineList& machines_;
+    FileSearchSettings settings_;
+    NativeFileSearchCapability* owner_;
+    protocol::Value arguments_;
+    std::string correlationId_;
+    protocol::InvocationEmitter* emitter_;
+    std::string sessionId_;
+
+    // Resolved targets and pattern state.
+    std::string target_;          // canonical file or directory path
+    bool directory_ = false;
+    std::string pattern_;         // literal text or regex source
+    bool regex_ = false;
+    bool caseSensitive_ = true;
+    std::string glob_;            // filename filter for directory traversal
+    long long contextLines_ = 0;
+    long long limit_ = 0;         // bounded result count; 0 means unbounded within limits
+    long long afterLine_ = 0;     // continuation cursor: matches after this line number
+
+    std::regex expression_;       // compiled pattern when regex_
+
+    // Directory traversal state.
+    std::vector<std::filesystem::path> candidates_;   // files still to search
+    // Compiled .gitignore rules of the directories traversed so far.
+    std::vector<GitignoreRule> ignoreRules_;
+    std::size_t candidateIndex_ = 0;
+    std::vector<long long> afterLines_;               // per-file continuation cursors
+
+    // Accumulated structured matches: canonical path, line number, content.
+    std::vector<std::pair<std::string, long long>> matchLines_;
+    std::vector<std::string> matchContents_;
+
+    // Bounded increments of file work: the file currently being read.
+    std::FILE* file_ = nullptr;
+    std::string currentPath_;
+    std::string accumulated_;   // bytes read of the current file
+    std::size_t transferred_ = 0;
+
+    std::chrono::steady_clock::time_point enteredAt_{};
+    std::atomic<bool> cancellationRequested_{ false };
+    bool settled_ = false;
+    protocol::InvocationOutcome outcome_;
+};
+
+// One registration describes the search operation. An invocation claims its
+// correlation identity for deferred settlement, admits one independent
+// execution and returns: the terminal response arrives later from that
+// execution, correlated to the identity that produced it. The capability
+// performs no blocking work inside the invocation itself.
+class NativeFileSearchCapability final : public protocol::CapabilityImplementation
+{
+public:
+    NativeFileSearchCapability(StateMachineList& machines, FileSearchSettings settings);
+
+    const protocol::CapabilityDeclaration& declaration() const override;
+
+    protocol::InvocationOutcome invoke(const protocol::InvocationRequest& request,
+                                        protocol::ProtocolError& error) override;
+
+    // Accounting for verification only. Counts, never contents.
+    std::size_t invocationCount() const;
+    std::size_t spawnedExecutionCount() const;
+    std::size_t settledExecutionCount() const;
+    std::size_t refusedExecutionCount() const;
+    std::size_t deferredRefusalCount() const;
+
+    std::size_t maximumConcurrentExecutions() const;
+
+    // Called by one of its own executions when it settles, so the in-flight
+    // count reflects executions that have actually settled.
+    void recordExecutionSettled();
+
+private:
+    StateMachineList& machines_;
+    FileSearchSettings settings_;
 
     std::size_t invocationCount_ = 0;
     std::size_t spawnedExecutionCount_ = 0;

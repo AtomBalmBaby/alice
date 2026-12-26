@@ -355,6 +355,34 @@ int runProductionEngine(const ProductionEnginePaths& paths)
                   << registrationError.describe()
                   << "\n; the engine continues without the file-reading capability.\n";
     }
+    // --- Native file-search capability (Mission 4) -------------------------
+    //
+    // Routine source discovery through grep, find, sed and shell pipelines is
+    // replaced by this native capability: a single file or a recursive directory
+    // search with literal text or regular expressions, case sensitivity,
+    // filename glob filters and surrounding context lines. Directory traversal
+    // respects .gitignore rules by default. No search database or indexing
+    // subsystem exists and no external shell command is invoked. Workspace-
+    // relative paths resolve through the originating session's project
+    // association. A registration failure is reported, never accommodated; the
+    // engine continues without it.
+    capabilities::FileSearchSettings fileSearchSettings;
+
+    if (!paths.storageRoot.empty())
+        fileSearchSettings.baseDirectory = paths.storageRoot;
+
+    fileSearchSettings.workspaceResolver = &workspaceResolver;
+
+    auto fileSearchCapability = std::make_unique<capabilities::NativeFileSearchCapability>(
+        machines, fileSearchSettings);
+
+    if (!context->capabilities().registerLocal("native-engine", fileSearchCapability->declaration(),
+                                               fileSearchCapability.get(), registrationError))
+    {
+        std::cout << "the file-search capability could not be registered: "
+                  << registrationError.describe()
+                  << "\n; the engine continues without the file-search capability.\n";
+    }
     // --- Native bash capability ---------------------------------------------
     //
     // The engine's own shell execution, declared and served through the same universal
