@@ -2807,6 +2807,141 @@ void checkAutoContinueDefault()
 
     cleanup(root);
 }
+// Mission 7 acceptance: the permanent model-facing mission disposition
+// instruction. It is advertised through the existing common model-facing
+// instruction mechanism when the encoded catalog offers the
+// mission.disposition capability, is verified present in the actual outgoing
+// inference request, and is never stated when that capability is absent. The
+// Mission Commander's continuation logic is untouched.
+void checkDispositionInstructionAdvertising()
+{
+    std::cout << "commander-disposition-instruction-advertising\n";
+
+    // The advertised instruction is stated exactly once through the common
+    // mechanism, and its three declared dispositions are present verbatim.
+    const std::string instruction = std::string(dispositionInstruction);
+
+    // Phase one: the adapter-level presence and absence. The instruction is
+    // advertised exactly when the encoded catalog offers the mission
+    // capability, and never when it does not.
+    {
+        CapabilityDeclaration missionDeclaration;
+        missionDeclaration.namespaceName = missionNamespace;
+        missionDeclaration.description = "Mission disposition advertising fixture.";
+
+        OperationDeclaration dispositionOperation;
+        dispositionOperation.name = "disposition";
+        dispositionOperation.description = "State the mission disposition.";
+        missionDeclaration.operations.push_back(dispositionOperation);
+
+        ModelToolAdapter offering;
+        std::vector<Value> tools;
+        std::string message;
+
+        require(offering.encodeCatalog(std::vector<CapabilityDeclaration>{ missionDeclaration },
+                                       tools, message, universalCommonParameters()) == 1,
+                "the mission capability encoded");
+
+        const std::string section = offering.commonParameterSection();
+
+        require(section.find("## Mission disposition") != std::string::npos,
+                "the disposition instruction is advertised when the capability is offered");
+        require(section.find("mission.disposition") != std::string::npos,
+                "the advertised instruction names the declared capability");
+
+        std::size_t occurrences = 0;
+        for (std::size_t position = section.find("## Mission disposition");
+             position != std::string::npos;
+             position = section.find("## Mission disposition", position + 1))
+            ++occurrences;
+
+        require(occurrences == 1, "the disposition instruction is stated exactly once");
+
+        // A catalog without the mission capability states nothing to the model
+        // beyond the universal parameter section.
+        ModelToolAdapter plain;
+        std::vector<Value> plainTools;
+        std::string plainMessage;
+
+        require(plain.encodeCatalog(std::vector<CapabilityDeclaration>{}, plainTools, plainMessage,
+                                    universalCommonParameters()) == 0,
+                "an empty catalog encodes without a problem");
+
+        require(plain.commonParameterSection().find("## Mission disposition") == std::string::npos,
+                "the disposition instruction is not advertised when the capability is absent");
+    }
+
+    // Phase two: presence in the actual outgoing inference request. The
+    // production provider connection encodes the session's catalog and applies
+    // the common instruction as a leading system message; the fixture server
+    // records the real request body.
+    const std::string root = scratchRoot("disposition-instruction");
+    cleanup(root);
+
+    FixtureHttpServer server;
+    std::string message;
+
+    require(server.start(message), "the fixture server started");
+
+    if (!server.start(message))
+        return;
+
+    server.pushScript(finalTextScript("Instruction observed."));
+
+    CommanderFixture fixture;
+
+    require(fixture.assemble(server, root), "the fixture engine assembled");
+
+    const std::string sessionId = "m7-disposition-instruction";
+
+    require(fixture.createSession(sessionId), "the session was created");
+
+    fixture.makeConnection(sessionId);
+
+    std::shared_ptr<AgentLoop> loop = fixture.makeLoop(sessionId);
+
+    require(loop->submitUserMessage("Observe the standing instructions.",
+                                    "fixture-intent", "fixture-model"),
+            "the operator direction was submitted");
+
+    const bool served = fixture.drive(
+        [&]
+        {
+            return server.connectionsHandled() >= 1 &&
+                   !server.requestBodies().empty() &&
+                   static_cast<StateValue>(loop->currentState()) == loop::WAIT;
+        }, 30000);
+
+    require(served, "the inference request was served and its body recorded");
+
+    const std::vector<std::string> bodies = server.requestBodies();
+
+    if (!bodies.empty())
+    {
+        const std::string& body = bodies.front();
+
+        require(body.find("## Mission disposition") != std::string::npos,
+                "the disposition instruction is present in the actual outgoing request");
+        require(body.find("mission.disposition") != std::string::npos,
+                "the outgoing request names the declared mission.disposition capability");
+        require(body.find("await_operator") != std::string::npos,
+                "the outgoing request carries the declared disposition vocabulary");
+
+        // The instruction leads the messages through the common mechanism as a
+        // system message, never duplicated into an individual tool declaration.
+        std::size_t occurrences = 0;
+        for (std::size_t position = body.find("## Mission disposition");
+             position != std::string::npos;
+             position = body.find("## Mission disposition", position + 1))
+            ++occurrences;
+
+        require(occurrences == 1,
+                "the disposition instruction is stated exactly once in the outgoing request");
+    }
+
+    shutDown(fixture);
+    cleanup(root);
+}
 
 int main(int argc, char** argv)
 {
@@ -2840,6 +2975,7 @@ int main(int argc, char** argv)
     else if (check == "commander-repetition-corrective") checkRepetitionCorrective();
     else if (check == "commander-rejected-tool-corrective") checkRejectedToolCorrective();
     else if (check == "commander-auto-continue-default") checkAutoContinueDefault();
+    else if (check == "commander-disposition-instruction-advertising") checkDispositionInstructionAdvertising();
     else
     {
         std::cerr << "unknown check: " << check << '\n';

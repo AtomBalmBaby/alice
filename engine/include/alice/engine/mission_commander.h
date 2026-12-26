@@ -91,6 +91,23 @@ constexpr const char* dispositionAwaitOperator = "await_operator";
 // The canonical operation through which the model requests a disposition.
 constexpr const char* dispositionOperation = "mission.disposition";
 
+// The permanent model-facing mission disposition instruction (Mission 7
+// acceptance). It is stated exactly once, here, and advertised through the
+// common model-facing instruction mechanism only when the encoded catalog
+// actually offers the mission.disposition capability. It never changes the
+// Mission Commander's continuation logic: the commander interprets committed
+// dispositions exactly as before.
+constexpr const char* dispositionInstruction =
+    "## Mission disposition\n"
+    "\n"
+    "Before ending a response, explicitly establish the current mission "
+    "disposition using the declared `mission.disposition` capability.\n"
+    "\n"
+    "- `continue` — Assigned work remains and can be advanced autonomously.\n"
+    "- `complete` — The operator's assigned work has been completed.\n"
+    "- `await_operator` — Further progress requires operator input, direction "
+    "or acceptance.";
+
 // The role of a supervisor-committed continuation record. It is never the
 // user role: supervisor authorship is distinguishable from operator authorship.
 constexpr const char* supervisorRole = "supervisor";

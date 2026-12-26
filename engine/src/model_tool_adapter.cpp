@@ -13,6 +13,7 @@
 #include "alice/engine/model_tool_adapter.h"
 
 #include "alice/engine/json.h"
+#include "alice/engine/mission_commander.h"
 
 namespace alice::engine::inference
 {
@@ -237,6 +238,13 @@ std::size_t ModelToolAdapter::encodeCatalog(const std::vector<protocol::Capabili
     offeredParameters_ = commonParameters;
     instruction_ = commonParameterInstruction(commonParameters);
 
+    // The permanent model-facing mission disposition instruction, advertised
+    // through this same common instruction mechanism exactly when the encoded
+    // catalog actually offers the mission.disposition capability. It is stated
+    // once in its own declaration and never changes the Mission Commander's
+    // continuation logic.
+    bool dispositionOffered = false;
+
     tools.clear();
 
     for (const protocol::CapabilityDeclaration& declaration : catalog)
@@ -249,6 +257,9 @@ std::size_t ModelToolAdapter::encodeCatalog(const std::vector<protocol::Capabili
 
         for (const protocol::OperationDeclaration& operation : declaration.operations)
         {
+            if (declaration.namespaceName == alice::engine::capabilities::missionNamespace
+                && operation.name == "disposition")
+                dispositionOffered = true;
             const std::string functionName = modelFunctionName(declaration.namespaceName + "." + operation.name);
             // A model-facing function name is offered exactly once: a second
             // declaration carrying the same name would duplicate the tool and
@@ -330,6 +341,9 @@ std::size_t ModelToolAdapter::encodeCatalog(const std::vector<protocol::Capabili
             }
         }
     }
+
+    if (dispositionOffered)
+        instruction_ += std::string(alice::engine::commander::dispositionInstruction) + "\n";
 
     return encodedToolCount_;
 }
