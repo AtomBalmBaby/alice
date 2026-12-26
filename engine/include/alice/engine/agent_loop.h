@@ -295,6 +295,10 @@ private:
         std::string functionName;
         std::string callId;
         protocol::Value arguments;
+        // The receiver discriminator of a hierarchical resource invocation.
+        // Empty for an ordinary operation. It travels with the dispatched
+        // worker so a receiver-dependent capability receives its receiver.
+        std::string receiver;
     };
 
     // Bounded observation of authoritative history. Returns whether records
@@ -314,7 +318,6 @@ private:
     // no dispatched invocation may lack its committed result, and no withheld
     // result may await the operator's decision.
     bool deliveryReady() const;
-    std::shared_ptr<workers::BashSessionWorker> ensureBashWorker();
     void requestInterruption(const std::string& reason);
     // The stable identity of one operator direction. It carries this instance's
     // own tag, so an identity is never reused across loop recreations.
@@ -440,8 +443,6 @@ private:
     // The immutable context revision the last arranged request carried.
     std::int64_t lastDeliveredContextRevision_ = 0;
 
-    // Persistent workers this loop spawned, for cancellation and identity.
-    std::unordered_map<std::string, std::weak_ptr<workers::BashSessionWorker>> bashWorkers_;
     std::vector<std::weak_ptr<workers::ToolWorker>> spawnedWorkers_;
 
     // The repetition admission guard handed to dispatched tool workers. Set

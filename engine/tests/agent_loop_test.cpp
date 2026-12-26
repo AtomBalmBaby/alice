@@ -995,7 +995,20 @@ struct AgentFixture
         // The engine's own bash capability: its registration puts bash.run into the
         // model-facing catalog, so a model-originated bash_run call resolves against
         // the engine itself rather than depending on a bridged participant.
-        bashCapability = std::make_unique<NativeBashCapability>(machines, NativeBashSettings());
+        // Mission 7: the bash capability establishes each session's working
+        // directory through the originating session's project association.
+        NativeBashSettings bashFixtureSettings;
+        bashFixtureSettings.workspaceResolver = &workspaceResolver;
+        // Mission 7: committed execution evidence retrieval resolves through
+        // this fixture's session store. No second evidence database exists.
+        std::shared_ptr<SessionStore> fixtureStore = store;
+        bashFixtureSettings.storeResolver = [fixtureStore](const std::string& sessionId)
+        {
+            (void)sessionId;
+            return fixtureStore;
+        };
+
+        bashCapability = std::make_unique<NativeBashCapability>(machines, bashFixtureSettings);
 
         ProtocolError bashRegistrationError;
 
@@ -1155,7 +1168,20 @@ struct AgentFixture
             return false;
         }
 
-        bashCapability = std::make_unique<NativeBashCapability>(machines, NativeBashSettings());
+        // Mission 7: the bash capability establishes each session's working
+        // directory through the originating session's project association.
+        NativeBashSettings bashFixtureSettings;
+        bashFixtureSettings.workspaceResolver = &workspaceResolver;
+        // Mission 7: committed execution evidence retrieval resolves through
+        // this fixture's session store. No second evidence database exists.
+        std::shared_ptr<SessionStore> fixtureStore = store;
+        bashFixtureSettings.storeResolver = [fixtureStore](const std::string& sessionId)
+        {
+            (void)sessionId;
+            return fixtureStore;
+        };
+
+        bashCapability = std::make_unique<NativeBashCapability>(machines, bashFixtureSettings);
 
         ProtocolError bashRegistrationError;
 
@@ -4545,6 +4571,192 @@ void checkBashProjectWorkspace()
     cleanup(unrelatedRoot);
 }
 
+// Mission 7, Stage 4 (T11): captured output is retrieved and searched by
+// execution identity with bounded ranges, without ever re-executing the
+// command. Zero matches is a success, never a failure. The committed result
+// is the durable evidence; retrieval reads it through the existing records.
+void checkBashOutputRetrieval()
+{
+    std::cout << "agent-loop-bash-output-retrieval\n";
+
+    const std::string root = scratchRoot("bash-retrieval");
+    cleanup(root);
+
+    FixtureHttpServer server;
+    std::string message;
+
+    require(server.start(message), "the fixture server started");
+
+    if (!server.start(message))
+        return;
+
+    const std::string command = "echo retrieval-probe";
+    const std::string bashArguments =
+        std::string("{\\\"command\\\":\\\"") + command + "\\\"}";
+
+    server.pushScript(toolCallScript("call-bash", "bash_run", bashArguments));
+    server.pushScript(finalTextScript("Retrieval acknowledged."));
+
+    AgentFixture fixture;
+
+    require(fixture.assemble(server, root), "the fixture engine assembled");
+
+    const std::string sessionId = "mission-7-retrieval";
+
+    require(fixture.createSession(sessionId), "the session was created");
+
+    fixture.makeConnection(sessionId);
+
+    std::shared_ptr<AgentLoop> loop = fixture.makeLoop(sessionId);
+
+    require(fixture.drive([&]
+    {
+        return loop->initialScanComplete();
+    }, 10000), "the loop completed its initial authoritative scan");
+
+    require(loop->submitUserMessage("Run a command and report its result.",
+                                    "fixture-intent", "fixture-model"),
+            "the direction was submitted");
+
+    // The command runs through the unified path and its result is committed.
+    require(fixture.drive([&]
+    {
+        return fixture.countRecords(sessionId, recordToolResult) >= 1;
+    }, 30000), "the command's result was committed");
+
+    const std::vector<SessionRecord> results = fixture.recordsOf(sessionId, recordToolResult);
+
+    require(results.size() == 1, "the result was committed exactly once");
+
+    if (results.size() != 1)
+    {
+        shutDown(fixture);
+        cleanup(root);
+        return;
+    }
+
+    const std::string invocationId = results.front().parentId;
+
+    // Drive the loop to waiting so the session's command count is final.
+    require(fixture.drive([&]
+    {
+        return server.connectionsHandled() >= 2 &&
+               fixture.deliveredCount(sessionId) >= 2 &&
+               static_cast<StateValue>(loop->currentState()) == loop::WAIT;
+    }, 60000), "the result was delivered and the loop returned to waiting");
+
+    // Bounded reading of the committed output by execution identity: it never
+    // re-executes the command.
+    InvocationRequest readRequest;
+    readRequest.operation = "bash.execution.output.read";
+    readRequest.receiver = invocationId;
+
+    Value readArguments = Value::object();
+    readArguments.setMember("executionId", Value::text(invocationId));
+    readArguments.setMember("stream", Value::text("stdout"));
+    readRequest.arguments = std::move(readArguments);
+    readRequest.correlationId = "retrieval:read";
+    readRequest.sessionId = sessionId;
+
+    ProtocolError readError;
+    InvocationOutcome readOutcome;
+
+    require(fixture.capabilities.invoke(readRequest, readOutcome, readError),
+            "the output read was dispatched");
+    require(readOutcome.succeeded, "the output read succeeded");
+    require(readOutcome.resultType == "bash_output_read", "the read names its result type");
+
+    std::string text;
+    const Value* textMember = readOutcome.result.member("text");
+
+    require(textMember != nullptr && textMember->isString() && textMember->asString(text),
+            "the page carries its text");
+    require(text == "retrieval-probe\n",
+            "the committed output is retrieved exactly, without re-execution");
+
+    std::int64_t availableBytes = 0;
+    const Value* availableMember = readOutcome.result.member("availableBytes");
+
+    require(availableMember != nullptr && availableMember->asInteger(availableBytes),
+            "the page reports its available bytes");
+    require(availableBytes == 16, "the committed output's byte count is exact");
+
+    // Searching the committed output: a matching line with its byte offset.
+    InvocationRequest grepRequest;
+    grepRequest.operation = "bash.execution.output.grep";
+    grepRequest.receiver = invocationId;
+
+    Value grepArguments = Value::object();
+    grepArguments.setMember("executionId", Value::text(invocationId));
+    grepArguments.setMember("stream", Value::text("stdout"));
+    grepArguments.setMember("literal", Value::text("retrieval"));
+    grepRequest.arguments = std::move(grepArguments);
+    grepRequest.correlationId = "retrieval:grep";
+    grepRequest.sessionId = sessionId;
+
+    ProtocolError grepError;
+    InvocationOutcome grepOutcome;
+
+    require(fixture.capabilities.invoke(grepRequest, grepOutcome, grepError),
+            "the output search was dispatched");
+    require(grepOutcome.succeeded, "the output search succeeded");
+
+    std::int64_t matchCount = 0;
+    const Value* matchMember = grepOutcome.result.member("matchCount");
+
+    require(matchMember != nullptr && matchMember->asInteger(matchCount),
+            "the search reports its match count");
+    require(matchCount == 1, "exactly one matching line is found");
+
+    // Zero matches is a success, never a failure.
+    InvocationRequest absentRequest;
+    absentRequest.operation = "bash.execution.output.grep";
+    absentRequest.receiver = invocationId;
+
+    Value absentArguments = Value::object();
+    absentArguments.setMember("executionId", Value::text(invocationId));
+    absentArguments.setMember("stream", Value::text("stdout"));
+    absentArguments.setMember("literal", Value::text("nothing-matches-this"));
+    absentRequest.arguments = std::move(absentArguments);
+    absentRequest.correlationId = "retrieval:absent";
+    absentRequest.sessionId = sessionId;
+
+    ProtocolError absentError;
+    InvocationOutcome absentOutcome;
+
+    require(fixture.capabilities.invoke(absentRequest, absentOutcome, absentError),
+            "the zero-match search was dispatched");
+    require(absentOutcome.succeeded, "zero matches is a success, never a failure");
+
+    // No re-execution: the session executed exactly one command throughout.
+    InvocationRequest statusRequest;
+    statusRequest.operation = "bash.session.status";
+    statusRequest.receiver = sessionId;
+
+    Value statusArguments = Value::object();
+    statusArguments.setMember("sessionId", Value::text(sessionId));
+    statusRequest.arguments = std::move(statusArguments);
+    statusRequest.correlationId = "retrieval:status";
+    statusRequest.sessionId = sessionId;
+
+    ProtocolError statusError;
+    InvocationOutcome statusOutcome;
+
+    require(fixture.capabilities.invoke(statusRequest, statusOutcome, statusError),
+            "the session status was dispatched");
+    require(statusOutcome.succeeded, "the session status is reportable");
+
+    std::int64_t executed = 0;
+    const Value* executedMember = statusOutcome.result.member("commandsExecuted");
+
+    require(executedMember != nullptr && executedMember->asInteger(executed),
+            "the session reports its executed command count");
+    require(executed == 1, "the command was never re-executed to retrieve its output");
+
+    shutDown(fixture);
+    cleanup(root);
+}
+
 // Mission 11.8: project-aware capability discovery, registration and invocation
 // routing through the real AgentLoop and the protocol invocation path. Two
 // registered projects with distinct worktrees; two connected remote participants
@@ -6498,6 +6710,8 @@ int main(int argc, char** argv)
         checkBashRunEndToEnd();
     else if (check == "agent-loop-bash-project-workspace")
         checkBashProjectWorkspace();
+    else if (check == "agent-loop-bash-output-retrieval")
+        checkBashOutputRetrieval();
     else if (check == "agent-loop-project-capability-routing")
         checkProjectCapabilityRouting();
     else if (check == "agent-loop-legacy-session-routing")

@@ -355,9 +355,11 @@ void checkPersistentWorkerIdentity()
 
     registry.registerThread("bash-session", bash);
 
-    require(bash->submitWork(BashWorkItem{ "rec-1", "echo first", std::string(), protocol::Value::null() }),
+    require(bash->submitWork(BashWorkItem{ "rec-1", "echo first", std::string(), protocol::Value::null(),
+                                              std::chrono::milliseconds(0), nullptr, std::string(), std::string() }),
             "the first command was delivered to the persistent instance");
-    require(bash->submitWork(BashWorkItem{ "rec-2", "echo second", std::string(), protocol::Value::null() }),
+    require(bash->submitWork(BashWorkItem{ "rec-2", "echo second", std::string(), protocol::Value::null(),
+                                              std::chrono::milliseconds(0), nullptr, std::string(), std::string() }),
             "the second command was delivered to the same existing instance");
 
     require(waitFor([&]

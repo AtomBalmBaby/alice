@@ -532,26 +532,6 @@ bool AgentLoop::cancelInvocation(const std::string& invocationId, std::string& r
         }
     }
 
-    std::shared_ptr<workers::BashSessionWorker> bashWorker;
-
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-
-        const auto found = bashWorkers_.find(sessionId_);
-
-        if (found != bashWorkers_.end())
-            bashWorker = found->second.lock();
-    }
-
-    if (bashWorker != nullptr)
-    {
-        // Cancellation is directed to the responsible execution subsystem: the
-        // persistent Bash session that owns the running command. It requests
-        // termination and reports what actually happened; this loop does not
-        // assert that termination succeeded.
-        if (bashWorker->cancelExecution(invocationId, report))
-            return true;
-    }
 
     // The invocation's work may belong to a one-shot tool worker instead. The
     // same request is directed there, and that subsystem reports what actually
@@ -768,6 +748,7 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
             std::string functionName;
             std::string operation;
             bool complete = false;
+            std::string receiver;
 
             if (const json::Node* callIdNode = root.member("callId"))
                 readNodeString(*callIdNode, callId);
@@ -777,6 +758,8 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
                 readNodeString(*operationNode, operation);
             if (const json::Node* completeNode = root.member("complete"))
                 readNodeBoolean(*completeNode, complete);
+            if (const json::Node* receiverNode = root.member("receiver"))
+                readNodeString(*receiverNode, receiver);
 
             if (!callId.empty())
             {
@@ -795,6 +778,7 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
             candidate.operation = operation;
             candidate.functionName = functionName;
             candidate.callId = callId;
+            candidate.receiver = receiver;
 
             if (const json::Node* argumentsNode = root.member("arguments"))
                 candidate.arguments = jsonNodeToValue(*argumentsNode);
@@ -953,43 +937,14 @@ void AgentLoop::dispatchNext()
     InvocationCandidate candidate = pendingInvocations_.front();
     pendingInvocations_.erase(pendingInvocations_.begin());
 
-    if (candidate.operation.rfind("bash.", 0) == 0)
-    {
-        // Persistent tool: the work is submitted to the existing instance. It
-        // does not reinitialize for every inference turn.
-        std::shared_ptr<workers::BashSessionWorker> worker = ensureBashWorker();
-
-        std::string command;
-        const protocol::Value* commandValue = candidate.arguments.member("command");
-
-        if (commandValue != nullptr)
-            commandValue->asString(command);
-
-        // The command's invocation carries its operation address and its
-        // committed argument set, so the persistent worker's repetition
-        // admission observes the same effective identity the capability path
-        // observes.
-        workers::BashWorkItem item;
-        item.invocationRecordId = candidate.recordId;
-        item.command = std::move(command);
-        item.operation = candidate.operation;
-        item.arguments = std::move(candidate.arguments);
-        // The deadline this command's execution is given, taken from the one
-        // authoritative deadline policy for its operation address.
-        item.deadline = settings_.deadlinePolicy.deadlineFor(candidate.operation);
-        worker->submitWork(item);
-
-        std::lock_guard<std::mutex> lock(mutex_);
-        dispatchedForExecution_.insert(candidate.recordId);
-        return;
-    }
 
     // A simple or complicated tool: request creation of a worker through the
     // threaded registry. The worker independently executes its assigned work;
     // the loop requires no additional functionality to accommodate it.
     auto worker = std::make_shared<workers::ToolWorker>(
         sessionId_, candidate.recordId, candidate.operation, candidate.functionName,
-        candidate.callId, std::move(candidate.arguments), registry_, store_, repetitionGuard_);
+        candidate.callId, std::move(candidate.arguments), registry_, store_,
+        repetitionGuard_, std::move(candidate.receiver));
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1000,42 +955,6 @@ void AgentLoop::dispatchNext()
     workers_.registerThread("tool-worker-" + candidate.recordId, worker);
 }
 
-std::shared_ptr<workers::BashSessionWorker> AgentLoop::ensureBashWorker()
-{
-    const std::string key = sessionId_;
-
-    std::lock_guard<std::mutex> lock(mutex_);
-
-    const auto found = bashWorkers_.find(key);
-
-    if (found != bashWorkers_.end())
-    {
-        if (std::shared_ptr<workers::BashSessionWorker> existing = found->second.lock())
-            return existing;
-    }
-
-    // The command's working directory: the session's resolved project workspace
-    // (Mission 11.7 defect correction). An unresolved association leaves the
-    // command running in the engine's working directory as before; the
-    // resolution is bounded in-memory observation and never blocks.
-    std::string workingDirectory;
-
-    if (workspaceResolver_ != nullptr)
-    {
-        const projects::WorkspaceResolution resolution = workspaceResolver_->resolve(sessionId_);
-
-        if (resolution.resolved)
-            workingDirectory = resolution.workspaceRoot;
-    }
-
-    auto worker = std::make_shared<workers::BashSessionWorker>(sessionId_, store_, workingDirectory,
-                                                std::chrono::milliseconds(50), repetitionGuard_);
-    bashWorkers_[key] = worker;
-
-    workers_.registerThread("bash-session-" + sessionId_, worker);
-
-    return worker;
-}
 
 bool AgentLoop::deliveryReady() const
 {
@@ -1325,6 +1244,26 @@ void AgentLoop::execute()
 
         case loop::SHUTDOWN:
         {
+            // Stop settles active and queued work truthfully: cancellation is
+            // requested of every dispatched worker. For a bash command the
+            // request reaches the session's own execution through the deferred
+            // cancellation, so the running command is terminated and a still-
+            // queued command is settled truthfully before it executes. The loop
+            // does not assert that termination succeeded; those subsystems
+            // report what actually happened.
+            std::vector<std::shared_ptr<workers::ToolWorker>> live;
+
+            {
+                std::lock_guard<std::mutex> lock(mutex_);
+
+                for (const std::weak_ptr<workers::ToolWorker>& weak : spawnedWorkers_)
+                    if (std::shared_ptr<workers::ToolWorker> worker = weak.lock())
+                        live.push_back(std::move(worker));
+            }
+
+            for (const std::shared_ptr<workers::ToolWorker>& worker : live)
+                worker->requestCancellation();
+
             state = system::FINISHED;
         }
 

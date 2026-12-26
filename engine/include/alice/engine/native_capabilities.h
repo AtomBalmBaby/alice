@@ -43,6 +43,7 @@
 #include <regex>
 #include <utility>
 #include <memory>
+#include <mutex>
 #include "alice/engine/project_registry.h"
 #include "alice/engine/protocol.h"
 #include "alice/engine/protocol_capabilities.h"
@@ -51,6 +52,7 @@
 #include "alice/engine/session.h"
 #include "alice/engine/state_machine.h"
 #include "alice/engine/state_machine_list.h"
+#include "alice/engine/tool_workers.h"
 
 namespace alice::engine::capabilities
 {
@@ -272,149 +274,98 @@ private:
 
 
 // ---------------------------------------------------------------------------
-// The native bash capability (native Bash capability migration).
+// The native bash capability (Mission 7, Stage 2: one execution authority).
 //
-// The engine's own shell execution. It is declared and invoked through exactly the same
-// universal capability contract as the filesystem capability and any bridged capability, so
-// the model-facing catalog offers it and the agentic loop can dispatch it. Nothing here
-// reproduces the extension host's bash policy; the operating system and this capability's
-// own explicit resource boundaries apply. Every actual execution result is reported,
-// including a genuine command failure.
+// The engine's own managed shell execution, declared and served through exactly
+// the same universal capability contract as every other capability. There is
+// one execution authority for bash: an invocation is admitted through this
+// capability into the originating session's one genuine persistent shell
+// session, owned here. The shell process is long-lived: shell state, the
+// working directory and the environment survive between invocations.
+// Execution within a session is serialized; independent sessions run
+// concurrently.
 //
-// Each execution owns its own progression, timing, result and cleanup: one independent
-// state machine per invocation, progressed in bounded non-blocking increments across
-// ordinary scheduling opportunities. Blocking command work never obstructs unrelated state
-// machines and never blocks the processing context.
+// Mission 7, Stage 3: one authoritative structural command classification is
+// applied before any execution is admitted. Chaining, pipelines, shell
+// redirection, sleep-based waiting, unmanaged background execution and
+// circumvention through shell wrappers are refused. High-confidence native file
+// reading and searching equivalents are refused with the registered capability
+// and its usable arguments. Nothing is silently rewritten or substituted, and
+// every refused attempt is recorded truthfully with executed:false.
+//
+// The capability performs no blocking work inside an invocation: it claims the
+// correlation identity for deferred settlement, submits the command to the
+// session's persistent worker and returns. The terminal response arrives later
+// from that worker, correlated to the identity that produced it, and the
+// invocation's tool worker publishes the result and its execution evidence
+// through the existing persistence boundary.
 //
 // The capability identity. Hierarchical, not a flat function name.
 constexpr const char* bashNamespace = "bash";
 
-// Explicit resource boundaries of one bash execution.
+// Explicit resource boundaries of the managed bash execution.
 struct NativeBashSettings
 {
-    // Bounded increment of command output read per execution opportunity.
+    // Bounded increment of output read per pumping opportunity, per stream.
     std::size_t transferChunkBytes = 64u * 1024u;
 
-    // Bound on the command output accumulated and reported. Output beyond it is
-    // drained so the command is never obstructed, but not accumulated, and the
-    // settlement states that the reported output was bounded.
+    // Bound on each stream's retained output per command: the durable output
+    // retention bound. Output beyond it is drained so the command is never
+    // obstructed, and its discarded byte count is reported truthfully. It is
+    // separate from any model-facing delivery limit: retrieval pages carry
+    // their own bounded page size.
     std::size_t maximumOutputBytes = 1u * 1024u * 1024u;
 
-    // Bounded number of simultaneously running bash executions.
-    std::size_t maximumConcurrentWorkers = 32;
+    // Bounded number of simultaneously held persistent bash sessions. A session
+    // beyond it is refused explicitly rather than accommodated.
+    std::size_t maximumConcurrentSessions = 8;
+
+    // Bounded queue depth of one session's pending commands.
+    std::size_t maximumQueueDepth = 64;
 
     // The one authoritative execution deadline policy. This capability takes
-    // every execution's deadline for its own operation address from it, so the
-    // execution subsystem and the independent deadline monitor never derive a
-    // bound of their own. A zero deadline leaves an execution unbounded only
-    // when the policy itself says so.
+    // every command's deadline for its operation address from it, so the
+    // dispatch and the independent deadline monitor never derive a bound of
+    // their own. A zero deadline leaves a command unbounded only when the
+    // policy itself says so.
     ::alice::engine::execution::DeadlinePolicy deadlinePolicy;
 
-    // After the command itself has ended, its surviving descendants are given
-    // this bounded grace before their process group is terminated: they hold
-    // the output pipe open, and waiting for output that never arrives is what
-    // an output read must never do.
-    std::chrono::milliseconds descendantGrace{ 5000 };
+    // The bounded wait for the verified reuse boundary after a cancellation or
+    // an expired deadline. If it is never reached, the shell is ended and the
+    // dispatch is reported as what actually happened.
+    std::chrono::milliseconds boundaryGrace{ 2000 };
 
-    // The workspace resolver used to establish a command's working directory
+    // After a cancellation request, the command's descendants receive SIGTERM;
+    // this bounded grace precedes their SIGKILL escalation.
+    std::chrono::milliseconds cancelGrace{ 1000 };
+
+    // The workspace resolver used to establish a session's working directory
     // through the originating session's project association (Mission 11.7,
-    // §5). Null leaves the command running in the engine's working directory
+    // §5). Null leaves the session running in the engine's working directory
     // as before. The engine's process-wide working directory is never changed.
     projects::WorkspaceResolver* workspaceResolver = nullptr;
+
+    // The NOW tracker live command output increments are published through.
+    // Null leaves live publication unperformed as before.
+    session::NowTracker* nowTracker = nullptr;
+
+    // The session store resolver for committed execution evidence retrieval:
+    // bounded reading and searching of captured output by execution identity
+    // over the existing records. It never re-executes a command. An absent
+    // resolver leaves retrieval reported by its absence.
+    std::function<std::shared_ptr<session::SessionStore>(const std::string& sessionId)>
+        storeResolver;
+
     bool validate(std::string& message) const;
 };
 
-// Implementation-specific states of one native bash execution.
-namespace bashExecution
-{
-
-enum State : StateValue
-{
-    // Require a non-empty command.
-    VALIDATE = 0x0100,
-
-    // Start the command as an independent child with a non-blocking output pipe.
-    START = 0x0101,
-
-    // Continue bounded non-blocking output reads and reap the child without blocking.
-    PROGRESS = 0x0102,
-
-    // Account for the known outcome, report it and release owned resources.
-    SETTLE = 0x0103
-};
-
-}
-
-class NativeBashCapability;
-
 //
-// One native bash execution.
-//
-// It owns its identity, state, timing, result and cleanup. Several instances coexist, so
-// several commands remain in flight independently and each progresses on its own. A
-// cancellation request reaches this execution directly; it requests cancellation, it does
-// not assert it, and the execution reports what actually happened.
-//
-class BashExecutionWorker final : public StateMachine
-{
-public:
-    BashExecutionWorker(const StateMachineList& machines,
-                        NativeBashSettings settings,
-                        NativeBashCapability* owner,
-                        std::string command,
-                        std::string workingDirectory,
-                        std::string correlationId,
-                        protocol::InvocationEmitter* emitter);
-
-    ~BashExecutionWorker() override;
-
-    BashExecutionWorker(const BashExecutionWorker&) = delete;
-    BashExecutionWorker& operator=(const BashExecutionWorker&) = delete;
-
-    std::string implementationName() const override;
-    std::string describeState(StateValue value) const override;
-
-    // Cancellation reaches this execution. It requests cancellation; it does not assert it.
-    void requestCancellation();
-    bool cancellationRequested() const;
-
-    // Accounting for verification only. Counts and the settled outcome, never invented facts.
-    std::size_t bytesRead() const;
-    bool settled() const;
-    protocol::InvocationOutcome outcome() const;
-
-protected:
-    void execute() override;
-
-private:
-    void validate();
-    void start();
-    void progress();
-    void settle(const protocol::InvocationOutcome& settledOutcome);
-
-    const StateMachineList& machines_;
-    NativeBashSettings settings_;
-    NativeBashCapability* owner_;
-    std::string command_;
-    std::string workingDirectory_;
-    std::string correlationId_;
-    protocol::InvocationEmitter* emitter_;
-
-    // The one bounded, cancellable child execution. This worker keeps its own
-    // lifecycle, validation and settlement; the process itself, its output,
-    // its deadline, its cancellation and its reaping belong to the shared
-    // execution every shell execution in the engine uses.
-    ::alice::engine::execution::ProcessExecution process_;
-
-    bool settled_ = false;
-    protocol::InvocationOutcome outcome_;
-};
-
-//
-// One registration describes the operation. An invocation claims its correlation identity
-// for deferred settlement, admits one independent execution and returns: the terminal
-// response arrives later from that execution, correlated to the identity that produced it.
-// The capability performs no blocking work inside the invocation itself.
+// One registration describes the operations and the session and execution
+// resources. An invocation claims its correlation identity for deferred
+// settlement, admits its command into the session's persistent worker and
+// returns: the terminal response arrives later from that worker, correlated to
+// the identity that produced it. The capability performs no blocking work
+// inside the invocation itself.
 //
 class NativeBashCapability final : public protocol::CapabilityImplementation
 {
@@ -426,29 +377,91 @@ public:
     protocol::InvocationOutcome invoke(const protocol::InvocationRequest& request,
                                        protocol::ProtocolError& error) override;
 
+    // Request the close of every held session: each settles its queued commands
+    // truthfully through their own deferred identities and ends its shell.
+    // Called at engine shutdown, so no session outlives the engine silently.
+    void requestShutdown();
+
     // Accounting for verification only. Counts, never contents.
     std::size_t invocationCount() const;
     std::size_t spawnedExecutionCount() const;
-    std::size_t settledExecutionCount() const;
     std::size_t refusedExecutionCount() const;
-
-    std::size_t maximumConcurrentExecutions() const;
-
-    // Called by one of its own executions when it settles, so the in-flight count reflects
-    // executions that have actually settled rather than those merely spawned.
-    void recordExecutionSettled();
+    std::size_t sessionCount() const;
+    std::size_t maximumConcurrentSessions() const;
 
 private:
+    // The tracked execution identities, bounded: execution identity -> its
+    // originating session and its tracking sequence. Eviction is reported by
+    // absence, never invented.
+    struct TrackedExecution
+    {
+        std::string sessionId;
+        std::uint64_t sequence = 0;
+    };
+
+    // Admit one command into the session named by the receiver, or the
+    // originating session when no receiver is supplied.
+    protocol::InvocationOutcome runCommand(const protocol::InvocationRequest& request,
+                                           const std::string& sessionKey,
+                                           protocol::ProtocolError& error);
+
+    // The evidence retrieval shared by the reading and searching operations:
+    // the committed stdout and stderr of one execution, by its identity. It
+    // never re-executes the command; a result that was never committed stays
+    // missing.
+    bool retrieveCommittedStreams(const protocol::InvocationRequest& request,
+                                  std::string& stdoutData, std::string& stderrData,
+                                  std::string& stream, protocol::ProtocolError& error);
+
+    // Bounded synchronous observation of one submitted store operation on the
+    // caller's own explicit deadline. Retrieval is a small indexed read over
+    // the existing records; the observation never blocks the scheduling path
+    // and its bound is stated, not silent.
+    bool observeStoreOperation(session::Submitted<session::ToolResultOutcome>& submitted,
+                               const std::shared_ptr<session::SessionStore>& store,
+                               const std::string& owner,
+                               session::ToolResultOutcome& outcome, std::string& failureMessage);
+
+    // The held session for one key, created when absent under the session
+    // mutex, so a key never acquires two workers. Null when the bound is
+    // exhausted.
+    std::shared_ptr<workers::BashSessionWorker> ensureSession(const std::string& key,
+                                                              const std::string& originatingSession);
+
+    // Track one execution identity against its originating session.
+    void trackExecution(const std::string& executionId, const std::string& sessionId);
+
+    // The originating session of one tracked execution identity, or empty.
+    std::string sessionForExecution(const std::string& executionId);
+
+    protocol::InvocationOutcome sessionStatus(const protocol::InvocationRequest& request,
+                                              protocol::ProtocolError& error);
+    protocol::InvocationOutcome sessionClose(const protocol::InvocationRequest& request,
+                                             protocol::ProtocolError& error);
+    protocol::InvocationOutcome listSessions(const protocol::InvocationRequest& request,
+                                             protocol::ProtocolError& error);
+    protocol::InvocationOutcome executionStatus(const protocol::InvocationRequest& request,
+                                                protocol::ProtocolError& error);
+    protocol::InvocationOutcome executionCancel(const protocol::InvocationRequest& request,
+                                                protocol::ProtocolError& error);
+    protocol::InvocationOutcome outputRead(const protocol::InvocationRequest& request,
+                                           protocol::ProtocolError& error);
+    protocol::InvocationOutcome outputGrep(const protocol::InvocationRequest& request,
+                                           protocol::ProtocolError& error);
+
     StateMachineList& machines_;
     NativeBashSettings settings_;
 
+    mutable std::mutex sessionsMutex_;
+    std::unordered_map<std::string, std::shared_ptr<workers::BashSessionWorker>> sessions_;
+
+    std::unordered_map<std::string, TrackedExecution> executionSessions_;
+    std::uint64_t executionSequence_ = 0;
+    static constexpr std::size_t maximumTrackedExecutions = 256;
+
     std::size_t invocationCount_ = 0;
     std::size_t spawnedExecutionCount_ = 0;
-    std::size_t settledExecutionCount_ = 0;
     std::size_t refusedExecutionCount_ = 0;
-
-    // Executions currently in flight, so the concurrency bound is observable.
-    std::size_t inFlight_ = 0;
 };
 
 // ---------------------------------------------------------------------------

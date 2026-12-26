@@ -595,6 +595,20 @@ struct ContextSourceOutcome
     std::vector<HandoffRecord> handoffs;
 };
 
+// One committed tool result retrieved by its invocation identity: the durable
+// execution evidence of one command. A result that was never committed stays
+// missing; nothing is invented in its place.
+struct ToolResultOutcome
+{
+    bool succeeded = false;
+    int sqliteCode = 0;
+    std::string message;
+    bool found = false;
+    std::string content;
+    std::string payload;
+    std::int64_t seq = 0;
+};
+
 // ---------------------------------------------------------------------------
 // One submitted store operation. Submission never blocks. The outcome object
 // is filled on the scope's worker thread when the operation completes; the
@@ -680,6 +694,14 @@ public:
                                                     const std::string& content,
                                                     const std::string& payload,
                                                     const std::string& owner);
+
+    // Mission 7 Stage 4: one committed tool result retrieved by its invocation
+    // identity through the existing records, for bounded reading and searching
+    // of captured output by execution identity. It never re-executes the
+    // command; a result that was never committed stays missing.
+    Submitted<ToolResultOutcome> fetchToolResult(const std::string& sessionId,
+                                                 const std::string& invocationRecordId,
+                                                 const std::string& owner);
 
     // One persisted session metadata entry. Read from, or written to, the
     // session's durable metadata. A repeated write of the same key replaces the
@@ -961,6 +983,23 @@ struct NowToolCall
     std::uint64_t resultAtMs = 0;
 };
 
+// One running command's live output observation: bounded increments published
+// through NOW while its dispatch runs. Runtime data only: never a durable
+// record, and its loss on restart is not a loss of durable information because
+// every completed command is committed to WAS by its producer.
+struct NowCommandOutput
+{
+    std::string invocationId;
+    std::string stdout;
+    std::string stderr;
+
+    // How many increments were dropped because the bound was reached;
+    // reported truthfully, never concealed.
+    std::size_t droppedIncrements = 0;
+
+    std::uint64_t updatedAtMs = 0;
+};
+
 struct NowTimelineEntry
 {
     std::string id;
@@ -1024,6 +1063,7 @@ struct SessionNow
 {
     std::string sessionId;
     std::vector<NowRequest> requests;
+    std::vector<NowCommandOutput> commandOutputs;
 };
 
 //
@@ -1060,6 +1100,13 @@ public:
                      const inference::CanonicalToolCall& call);
     void toolResult(const std::string& sessionId, const std::string& callId,
                     const std::string& status, const std::string& content);
+    // Mission 7 Stage 4: one bounded, non-blocking live output increment for
+    // one running command's dispatch, keyed by its invocation identity. The
+    // increments are runtime observation only; the settled record is unaffected
+    // by live consumers, and increments dropped at the bound are reported
+    // truthfully rather than concealed.
+    void commandOutput(const std::string& sessionId, const std::string& invocationId,
+                       const std::string& stream, const std::string& text);
 
     void settleRequest(const std::string& sessionId, const std::string& requestId,
                        bool succeeded, const std::string& outcome);

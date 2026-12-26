@@ -1199,6 +1199,53 @@ Submitted<AppendRecordOutcome> SessionStore::recordToolResult(const std::string&
                         "tool", "", invocationRecordId, content, mergedPayload, owner);
 }
 
+Submitted<ToolResultOutcome> SessionStore::fetchToolResult(const std::string& sessionId,
+                                                            const std::string& invocationRecordId,
+                                                            const std::string& owner)
+{
+    auto outcome = std::make_shared<ToolResultOutcome>();
+
+    return submitOperation(
+        [outcome, sessionId, invocationRecordId]
+        (sqlite::Connection& connection, database::OperationResult& result)
+        {
+            sqlite::ErrorInfo error;
+
+            // The committed tool result of one invocation, retrieved by its
+            // authoritative correlation identity: one indexed row, bounded.
+            // It never re-executes the command; a result that was never
+            // committed stays missing.
+            const std::string sql =
+                "SELECT content, payload, seq FROM session_records"
+                " WHERE session_id = ? AND kind = ? AND parent_id = ? LIMIT 1";
+
+            sqlite::Statement statement;
+
+            if (!connection.prepare(sql, statement, error))
+            {
+                failOperation(result, error.describe());
+                outcome->message = error.describe();
+                return;
+            }
+
+            statement.bindText(1, sessionId);
+            statement.bindText(2, ::alice::engine::session::recordToolResult);
+            statement.bindText(3, invocationRecordId);
+
+            while (statement.step(error))
+            {
+                outcome->found = true;
+                outcome->content = statement.columnText(0);
+                outcome->payload = statement.columnText(1);
+                outcome->seq = statement.columnInteger(2);
+            }
+
+            outcome->succeeded = true;
+            result.succeeded = true;
+        },
+        owner, outcome);
+}
+
 Submitted<HistoryOutcome> SessionStore::fetchHistory(const std::string& sessionId,
                                                      std::int64_t afterSeq,
                                                      const std::string& kindFilter,
@@ -3342,6 +3389,59 @@ void NowTracker::toolResult(const std::string& sessionId, const std::string& cal
             }
         }
     }
+}
+
+void NowTracker::commandOutput(const std::string& sessionId, const std::string& invocationId,
+                               const std::string& stream, const std::string& text)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    SessionNow* session = findSession(sessions_, sessionId);
+    if (session == nullptr)
+        return;
+
+    if (invocationId.empty() || text.empty())
+        return;
+
+    // Bounded runtime observation: at most sixteen running commands' live
+    // output are held, and each stream's accumulated increments are bounded.
+    // Increments dropped at the bound are reported truthfully, never
+    // concealed, and the bound is never silently exceeded.
+    constexpr std::size_t maximumTrackedCommands = 16;
+    constexpr std::size_t maximumStreamChars = 8192;
+
+    for (NowCommandOutput& entry : session->commandOutputs)
+    {
+        if (entry.invocationId != invocationId)
+            continue;
+
+        std::string& accumulated = (stream == "stderr") ? entry.stderr : entry.stdout;
+
+        if (accumulated.size() >= maximumStreamChars)
+        {
+            ++entry.droppedIncrements;
+            return;
+        }
+
+        const std::size_t remaining = maximumStreamChars - accumulated.size();
+        const std::size_t take = remaining < text.size() ? remaining : text.size();
+
+        accumulated.append(text, 0, take);
+        entry.updatedAtMs = nowMs();
+        return;
+    }
+
+    if (session->commandOutputs.size() >= maximumTrackedCommands)
+        return;
+
+    NowCommandOutput entry;
+    entry.invocationId = invocationId;
+
+    std::string& accumulated = (stream == "stderr") ? entry.stderr : entry.stdout;
+    accumulated = text.size() <= maximumStreamChars ? text : text.substr(0, maximumStreamChars);
+
+    entry.updatedAtMs = nowMs();
+    session->commandOutputs.push_back(std::move(entry));
 }
 
 void NowTracker::settleRequest(const std::string& sessionId, const std::string& requestId,

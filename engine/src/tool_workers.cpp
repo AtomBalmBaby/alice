@@ -34,7 +34,8 @@ ToolWorker::ToolWorker(std::string sessionId,
                        protocol::Value arguments,
                        protocol::CapabilityRegistry* registry,
                        std::shared_ptr<session::SessionStore> store,
-                       ToolRepetitionGuard* repetitionGuard)
+                       ToolRepetitionGuard* repetitionGuard,
+                       std::string receiver)
     : sessionId_(std::move(sessionId)),
       invocationRecordId_(std::move(invocationRecordId)),
       operation_(std::move(operation)),
@@ -43,6 +44,7 @@ ToolWorker::ToolWorker(std::string sessionId,
       arguments_(std::move(arguments)),
       registry_(registry),
       store_(std::move(store)),
+      receiver_(std::move(receiver)),
       repetitionGuard_(repetitionGuard)
 {
     state = worker::INITIALISE;
@@ -296,6 +298,7 @@ void ToolWorker::execute()
             // The session this worker executes for. Capabilities that resolve a
             // workspace use it through the project association (Mission 11.7, §5).
             request.sessionId = sessionId_;
+            request.receiver = receiver_;
             request.emitter = this;
 
             protocol::InvocationOutcome outcome;
@@ -305,6 +308,11 @@ void ToolWorker::execute()
             {
                 resultStatus_ = "refused";
                 resultContent_ = "capability invocation was refused: " + error.describe();
+                // A refusal that states nothing was executed commits no
+                // execution record: the refusal itself is the truthful record
+                // of the attempted invocation.
+                if (!error.executed)
+                    refusedBeforeExecution_ = true;
                 state = worker::PUBLISH_RESULT;
                 break;
             }
@@ -452,7 +460,8 @@ void ToolWorker::publishStep()
             // An intercepted invocation was never executed: no execution
             // record is committed for it. The corrective result stands as the
             // truthful correlated record and the worker finishes.
-            publishStep_ = repetitionIntercepted_ ? PublishStep::Done : PublishStep::Execution;
+            publishStep_ = (repetitionIntercepted_ || refusedBeforeExecution_)
+                ? PublishStep::Done : PublishStep::Execution;
         }
 
         break;
@@ -517,7 +526,7 @@ void ToolWorker::publishStep()
 // ---------------------------------------------------------------------------
 
 // The wall-clock time in epoch milliseconds, when one execution started.
-// Elapsed measurement uses the monotonic clock the execution owns; this is only
+// Elapsed measurement uses the monotonic clock the dispatch owns; this is only
 // the durable wall-clock stamp an outstanding invocation carries across a
 // restart.
 std::int64_t epochMillisNow()
@@ -530,17 +539,20 @@ BashSessionWorker::BashSessionWorker(std::string sessionId,
                                      std::shared_ptr<session::SessionStore> store,
                                      std::string workingDirectory,
                                      std::chrono::milliseconds pollInterval,
-                                     ToolRepetitionGuard* repetitionGuard,
-                                     const ::alice::engine::execution::ProcessSettings&
-                                         executionSettings)
+                                     const ::alice::engine::execution::ShellSessionSettings&
+                                         shellSettings,
+                                     session::NowTracker* nowTracker,
+                                     std::size_t maximumQueueDepth)
     : sessionId_(std::move(sessionId)),
       store_(std::move(store)),
-      workingDirectory_(std::move(workingDirectory)),
       pollInterval_(pollInterval),
-      repetitionGuard_(repetitionGuard),
-      // The one bounded, cancellable child execution every shell execution in
-      // the engine uses. This worker keeps its own lifecycle and settlement.
-      process_(executionSettings, workingDirectory_)
+      nowTracker_(nowTracker),
+      maximumQueueDepth_(maximumQueueDepth),
+      // The session's one genuine persistent shell process. This worker keeps
+      // its own lifecycle and settlement; the shell, its dispatches, its
+      // independently captured streams, its deadline, its cancellation and its
+      // reaping belong to the persistent shell session.
+      shell_(shellSettings, workingDirectory)
 {
     state = bash::WAIT;
 }
@@ -561,15 +573,11 @@ std::string BashSessionWorker::describeState(StateValue value) const
         case bash::WAIT:
             return "wait: awaiting the next command delivered to this session";
         case bash::EXECUTE:
-            return "execute: running the delivered command";
+            return "execute: admitting the delivered command into the persistent shell";
         case bash::RUNNING:
-            return "running: progressing one bounded increment of the delivered command";
-        case bash::PUBLISH_RESULT:
-            return "publish-result: committing the command's result";
-        case bash::ADMIT:
-            return "admit: observing the session's lookback-window actual tool executions";
+            return "running: progressing one bounded increment of the dispatch";
         case bash::SHUTDOWN:
-            return "shutdown: settling the session";
+            return "shutdown: settling the session and its queued commands";
         case system::SHUTDOWN:
             return "shutdown";
         case system::ERROR:
@@ -588,10 +596,15 @@ bool BashSessionWorker::submitWork(const BashWorkItem& item)
 
     {
         std::lock_guard<std::mutex> lock(workMutex_);
+
+        // The queue bound is an explicit resource boundary: a command beyond
+        // it is refused explicitly by the caller rather than accommodated,
+        // and the bound is never silently exceeded.
+        if (workQueue_.size() >= maximumQueueDepth_)
+            return false;
+
         workQueue_.push_back(item);
     }
-
-    workAvailable_.notify_one();
 
     return true;
 }
@@ -599,7 +612,6 @@ bool BashSessionWorker::submitWork(const BashWorkItem& item)
 void BashSessionWorker::requestShutdown()
 {
     shutdownRequested_.store(true);
-    workAvailable_.notify_all();
 }
 
 bool BashSessionWorker::shutdownRequested() const
@@ -610,6 +622,40 @@ bool BashSessionWorker::shutdownRequested() const
 std::size_t BashSessionWorker::commandsExecuted() const
 {
     return commandsExecuted_.load(std::memory_order_relaxed);
+}
+
+std::size_t BashSessionWorker::queueDepth() const
+{
+    std::lock_guard<std::mutex> lock(workMutex_);
+
+    return workQueue_.size();
+}
+
+std::vector<std::string> BashSessionWorker::queuedInvocations() const
+{
+    std::lock_guard<std::mutex> lock(workMutex_);
+
+    std::vector<std::string> identities;
+
+    for (const BashWorkItem& item : workQueue_)
+        identities.push_back(item.invocationRecordId);
+
+    return identities;
+}
+
+std::string BashSessionWorker::workingDirectory() const
+{
+    return shell_.workingDirectory();
+}
+
+int BashSessionWorker::shellProcessId() const
+{
+    return shell_.shellProcessId();
+}
+
+int BashSessionWorker::shellProcessGroup() const
+{
+    return shell_.shellProcessGroup();
 }
 
 bool BashSessionWorker::cancelExecution(const std::string& invocationRecordId,
@@ -623,54 +669,127 @@ bool BashSessionWorker::cancelExecution(const std::string& invocationRecordId,
         return false;
     }
 
-    std::string running;
-    std::int64_t startedAtMillis = 0;
-    std::int64_t elapsedMillis = 0;
-
-    // The named invocation must be the one actually executing: an identity that
-    // is not running is refused rather than reported as terminated.
-    if (!runningExecution(running, startedAtMillis, elapsedMillis) || running != invocationRecordId)
+    // The active dispatch: the request reaches the command's descendants;
+    // the shell survives wherever the command ends. It requests termination;
+    // it does not assert it, and the shell's own completion is reported
+    // through its control channel.
+    if (shell_.dispatchInFlight())
     {
-        report = "no command of this session is executing for that invocation";
-        return false;
+        std::string running;
+
+        {
+            std::lock_guard<std::mutex> lock(executionMutex_);
+            running = runningInvocationId_;
+        }
+
+        if (running == invocationRecordId)
+        {
+            shell_.requestCancellation();
+
+            report = "termination requested for the execution of " + running;
+            return true;
+        }
     }
 
-    // The request reaches the child's whole process group: the command's
-    // descendants hold its output open, so terminating the command alone would
-    // leave its output read waiting for output that never arrives. This requests
-    // termination; it does not assert it, and the execution reports what actually
-    // happened through its own committed result.
-    process_.requestCancellation();
+    // A command still queued is settled truthfully before it executes: its
+    // deferred identity receives a cancelled settlement, so the command is
+    // never later executed against a settlement that already committed and
+    // its real output is never lost to a duplicate-record refusal.
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
 
-    report = "termination requested for the execution of " + running;
-    return true;
+        for (std::size_t index = 0; index < workQueue_.size(); ++index)
+        {
+            if (workQueue_[index].invocationRecordId != invocationRecordId)
+                continue;
+
+            BashWorkItem item = std::move(workQueue_[index]);
+            workQueue_.erase(workQueue_.begin() + static_cast<std::ptrdiff_t>(index));
+
+            protocol::InvocationOutcome outcome;
+            outcome.succeeded = false;
+            outcome.error.failure = protocol::ProtocolFailure::Cancelled;
+            outcome.error.message = "the command was cancelled before it executed";
+            outcome.error.executed = false;
+            outcome.error.retryable = false;
+
+            if (item.emitter != nullptr && !item.correlationId.empty())
+                item.emitter->settle(item.correlationId, outcome);
+
+            report = "the queued command for that invocation was settled"
+                     " as cancelled before execution";
+            return true;
+        }
+    }
+
+    report = "no command of this session is executing for that invocation";
+    return false;
 }
 
 bool BashSessionWorker::runningExecution(std::string& invocationRecordId,
-                                         std::int64_t& startedAtMillis,
-                                         std::int64_t& elapsedMillis) const
+                                          std::int64_t& startedAtMillis,
+                                          std::int64_t& elapsedMillis) const
 {
     invocationRecordId.clear();
     startedAtMillis = 0;
     elapsedMillis = 0;
 
-    if (!process_.running())
+    if (!shell_.dispatchInFlight())
         return false;
 
     std::lock_guard<std::mutex> lock(executionMutex_);
 
     invocationRecordId = runningInvocationId_;
     startedAtMillis = executionStartedAtMillis_.load();
-    elapsedMillis = process_.elapsedMillis();
+    elapsedMillis = shell_.dispatchElapsedMillis();
 
     return !invocationRecordId.empty();
 }
 
 std::chrono::milliseconds BashSessionWorker::executionWait() const
 {
-    // The WAIT state performs its own bounded blocking wait; the interval
-    // between opportunities stays short.
-    return std::chrono::milliseconds(5);
+    // The WAIT state is non-blocking: an empty queue is a stay, and the
+    // interval between opportunities stays short.
+    return pollInterval_;
+}
+
+void BashSessionWorker::settleCurrent(const protocol::InvocationOutcome& outcome)
+{
+    // The command settles into the deferred invocation that produced it.
+    // The publication of its result and its execution evidence belongs to
+    // that invocation's worker, through the existing non-blocking persistence
+    // path; this worker commits nothing itself.
+    if (currentWork_.emitter != nullptr && !currentWork_.correlationId.empty())
+        currentWork_.emitter->settle(currentWork_.correlationId, outcome);
+
+    currentWork_ = BashWorkItem();
+}
+
+void BashSessionWorker::settleQueued(const std::string& reason, bool executed)
+{
+    // Every queued command is settled truthfully through its own deferred
+    // identity: nothing is orphaned silently and no invented settlement is
+    // committed for a command that never ran.
+    std::vector<BashWorkItem> queued;
+
+    {
+        std::lock_guard<std::mutex> lock(workMutex_);
+        queued = std::move(workQueue_);
+        workQueue_.clear();
+    }
+
+    for (const BashWorkItem& item : queued)
+    {
+        protocol::InvocationOutcome outcome;
+        outcome.succeeded = false;
+        outcome.error.failure = protocol::ProtocolFailure::Internal;
+        outcome.error.message = reason;
+        outcome.error.executed = executed;
+        outcome.error.retryable = false;
+
+        if (item.emitter != nullptr && !item.correlationId.empty())
+            item.emitter->settle(item.correlationId, outcome);
+    }
 }
 
 void BashSessionWorker::execute()
@@ -679,22 +798,19 @@ void BashSessionWorker::execute()
     {
         case bash::WAIT:
         {
+            if (shutdownRequested_.load())
+            {
+                state = bash::SHUTDOWN;
+                break;
+            }
+
             BashWorkItem item;
 
             {
-                std::unique_lock<std::mutex> lock(workMutex_);
+                std::lock_guard<std::mutex> lock(workMutex_);
 
-                workAvailable_.wait_for(lock, pollInterval_, [this]
-                {
-                    return shutdownRequested_.load() || !workQueue_.empty();
-                });
-
-                if (shutdownRequested_.load())
-                {
-                    state = bash::SHUTDOWN;
-                    break;
-                }
-
+                // The wait is non-blocking: an empty queue is a stay, and the
+                // instance's own bounded interval paces its opportunities.
                 if (workQueue_.empty())
                     break;
 
@@ -703,76 +819,6 @@ void BashSessionWorker::execute()
             }
 
             currentWork_ = std::move(item);
-            // The repetition admission boundary is consulted before execution
-            // when a guard is established; otherwise the command proceeds
-            // exactly as before.
-            state = (repetitionGuard_ != nullptr && store_ != nullptr)
-                ? bash::ADMIT : bash::EXECUTE;
-        }
-
-        break;
-
-        case bash::ADMIT:
-        {
-            if (!admissionSubmission_.submitted())
-            {
-                admissionOwner_ = "bash-admit-" + currentWork_.invocationRecordId + "-" +
-                                  std::to_string(++admissionSubmitCount_);
-
-                admissionSubmission_ = repetitionGuard_->observe(*store_, sessionId_,
-                                                               admissionOwner_);
-
-                if (!admissionSubmission_.submitted())
-                {
-                    // The admission retrieval could not be submitted; the
-                    // command proceeds and the failure is reported by its
-                    // absence, never accommodated.
-                    state = bash::EXECUTE;
-                    break;
-                }
-            }
-
-            database::CompletedOperation record;
-
-            if (!store_->scope()->takeCompletedFor(admissionOwner_, record))
-                return;
-
-            const bool observed = record.status == database::OperationStatus::Succeeded &&
-                                  admissionSubmission_.outcome != nullptr &&
-                                  admissionSubmission_.outcome->succeeded;
-
-            // The observed outcome is held before the submission is consumed;
-            // the next command submits its own observation.
-            const std::shared_ptr<session::RecentExecutionsOutcome> outcome =
-                admissionSubmission_.outcome;
-
-            admissionSubmission_ = session::Submitted<session::RecentExecutionsOutcome>{};
-
-            if (!observed)
-            {
-                // A retrieval that failed is reported by its absence: the
-                // command proceeds without interception.
-                state = bash::EXECUTE;
-                break;
-            }
-
-            const RepetitionDecision decision = repetitionGuard_->decide(
-                currentWork_.operation, currentWork_.arguments, outcome->executions);
-
-            if (decision.intercepted)
-            {
-                repetitionGuard_->publishIntervention(sessionId_, currentWork_.invocationRecordId,
-                                                      currentWork_.operation, decision);
-
-                repetitionIntercepted_ = true;
-
-                currentStatus_ = "refused";
-                currentContent_ = repetitionWarning;
-
-                state = bash::PUBLISH_RESULT;
-                break;
-            }
-
             state = bash::EXECUTE;
         }
 
@@ -780,29 +826,57 @@ void BashSessionWorker::execute()
 
         case bash::EXECUTE:
         {
-            // The command runs through the one bounded, cancellable child
-            // execution every shell execution in the engine uses. A resolved
-            // project workspace is its working directory (Mission 11.7 defect
-            // correction): the child chdirs before its exec, so the engine's
-            // process-wide working directory is never changed and another
-            // project's directory is never inherited.
-            //
-            // This state returns promptly after submission. The work is
-            // progressed in bounded increments across ordinary scheduling
-            // opportunities: a blocking read to end-of-file is not an acceptable
-            // representation of an operation, and inheriting an interactive
-            // stdin is how a command could block its own output read forever
-            // while its result was never committed.
+            // The session's one genuine persistent shell process is started
+            // once, on the first command: shell state, the working directory
+            // and the environment survive between invocations.
+            if (!shellStarted_)
+            {
+                std::string failureMessage;
+
+                if (!shell_.startShell(failureMessage))
+                {
+                    protocol::InvocationOutcome outcome;
+
+                    outcome.succeeded = false;
+                    outcome.error.failure = protocol::ProtocolFailure::Internal;
+                    outcome.error.message =
+                        "the persistent shell could not be started: " + failureMessage;
+                    outcome.error.executed = false;
+                    outcome.error.retryable = false;
+
+                    settleCurrent(outcome);
+
+                    state = bash::SHUTDOWN;
+                    break;
+                }
+
+                shellStarted_ = true;
+            }
+
+            // The deadline this command's execution is given, taken from the
+            // one authoritative deadline policy for its operation address.
+            shell_.setDispatchDeadline(currentWork_.deadline);
+
             std::string failureMessage;
 
-            // The deadline this command's execution is given, taken from the one
-            // authoritative deadline policy for its operation address.
-            process_.setDeadline(currentWork_.deadline);
-            if (!process_.start(currentWork_.command, failureMessage))
+            if (!shell_.dispatch(currentWork_.command, currentWork_.cwdOverride,
+                                 failureMessage))
             {
-                currentStatus_ = "failed";
-                currentContent_ = failureMessage;
-                state = bash::PUBLISH_RESULT;
+                protocol::InvocationOutcome outcome;
+
+                outcome.succeeded = false;
+                outcome.error.failure = protocol::ProtocolFailure::Internal;
+                outcome.error.message =
+                    "the command could not be dispatched: " + failureMessage;
+                outcome.error.executed = false;
+                outcome.error.retryable = false;
+
+                settleCurrent(outcome);
+
+                // A shell that is gone ends the session: every queued command
+                // is settled truthfully and nothing is orphaned silently.
+                state = shell_.shellAlive() ? bash::WAIT : bash::SHUTDOWN;
+
                 break;
             }
 
@@ -816,6 +890,9 @@ void BashSessionWorker::execute()
                 executionStartedAtMillis_.store(epochMillisNow());
             }
 
+            publishedStdoutBytes_ = 0;
+            publishedStderrBytes_ = 0;
+
             state = bash::RUNNING;
         }
 
@@ -823,34 +900,183 @@ void BashSessionWorker::execute()
 
         case bash::RUNNING:
         {
-            // One bounded, non-blocking pumping opportunity of the shared
-            // execution: it reads the output now available, reaps without
-            // blocking, applies a cancellation request and enforces the
-            // execution's own deadline.
-            process_.pump();
+            // One bounded, non-blocking pumping opportunity of the persistent
+            // shell: it reads the control channel and both output streams,
+            // applies a cancellation request and enforces the dispatch
+            // deadline. No blocking work occupies the processing context.
+            shell_.pump();
 
-            if (!process_.settled())
+            // A requested session close ends the running dispatch truthfully:
+            // its deferred identity receives a cancelled settlement and the
+            // shell is ended, so no obligation dangles and nothing is orphaned
+            // silently. The dispatch's settlement is committed exactly once.
+            if (shutdownRequested_.load() && shell_.dispatchInFlight())
+            {
+                protocol::InvocationOutcome outcome;
+                outcome.succeeded = false;
+                outcome.error.failure = protocol::ProtocolFailure::Cancelled;
+                outcome.error.message = "the session ended while the command was executing";
+                outcome.error.executed = true;
+                outcome.error.retryable = false;
+
+                settleCurrent(outcome);
+
+                shell_.terminate();
+
+                state = bash::SHUTDOWN;
+                break;
+            }
+
+            // Live output publication through NOW: bounded increments of what
+            // the dispatch has actually produced, published non-blocking. The
+            // settled record is unaffected by live consumers.
+            if (nowTracker_ != nullptr)
+            {
+                const ::alice::engine::execution::DispatchOutcome outcome =
+                    shell_.outcome();
+
+                std::string running;
+
+                {
+                    std::lock_guard<std::mutex> lock(executionMutex_);
+                    running = runningInvocationId_;
+                }
+
+                if (outcome.stdoutData.size() > publishedStdoutBytes_)
+                {
+                    nowTracker_->commandOutput(sessionId_, running, "stdout",
+                                              outcome.stdoutData.substr(publishedStdoutBytes_));
+
+                    publishedStdoutBytes_ = outcome.stdoutData.size();
+                }
+
+                if (outcome.stderrData.size() > publishedStderrBytes_)
+                {
+                    nowTracker_->commandOutput(sessionId_, running, "stderr",
+                                              outcome.stderrData.substr(publishedStderrBytes_));
+
+                    publishedStderrBytes_ = outcome.stderrData.size();
+                }
+            }
+
+            if (!shell_.settled())
                 break;
 
-            // The observed facts of the execution, reported truthfully.
-            const ::alice::engine::execution::ProcessOutcome process =
-                process_.outcome();
+            // The dispatch settled through its verified reuse boundary. The
+            // outcome is composed from the shell's observed facts, never
+            // invented: a cancellation, a timeout and a loss claim no exit
+            // status, because none was earned for them.
+            const ::alice::engine::execution::DispatchOutcome outcome =
+                shell_.outcome();
 
-            currentExitStatus_ = process.exitStatus;
-            currentExitedNormally_ = process.exitedNormally;
-            currentCancelled_ = process.cancelled;
-            currentTimedOut_ = process.timedOut;
-            currentIncompleteOutput_ = process.incompleteOutput;
-            currentBounded_ = process.bounded;
+            protocol::InvocationOutcome settledOutcome;
 
-            currentStatus_ = process.reaped && process.exitedNormally &&
-                              process.exitStatus == 0 && !process.cancelled &&
-                              !process.timedOut
-                              ? "succeeded" : "failed";
+            switch (outcome.disposition)
+            {
+                case ::alice::engine::execution::DispatchDisposition::Exited:
+                {
+                    if (outcome.exitStatusKnown && outcome.exitStatus == 0)
+                    {
+                        settledOutcome.succeeded = true;
+                        settledOutcome.resultType = "bash_run";
 
-            // The command's actual output. Nothing is fabricated for an
-            // execution whose outcome is unknown.
-            currentContent_ = process.output;
+                        protocol::Value result = protocol::Value::object();
+                        result.setMember("exitStatus", protocol::Value::integer(outcome.exitStatus));
+                        result.setMember("output", protocol::Value::text(outcome.stdoutData));
+                        result.setMember("stderr", protocol::Value::text(outcome.stderrData));
+
+                        // The durable retention bound is stated truthfully:
+                        // output beyond it was drained, and its discarded count
+                        // is reported rather than concealed.
+                        result.setMember("bounded",
+                                         protocol::Value::boolean(outcome.stdoutBounded
+                                                                  || outcome.stderrBounded));
+                        result.setMember("stdoutDiscarded",
+                                         protocol::Value::integer(static_cast<std::int64_t>(outcome.stdoutDiscarded)));
+                        result.setMember("stderrDiscarded",
+                                         protocol::Value::integer(static_cast<std::int64_t>(outcome.stderrDiscarded)));
+                        result.setMember("chunks",
+                                         protocol::Value::integer(static_cast<std::int64_t>(outcome.chunkCount)));
+
+                        if (outcome.capturePartial)
+                            result.setMember("capturePartial", protocol::Value::boolean(true));
+
+                        if (!outcome.cwd.empty())
+                            result.setMember("cwd", protocol::Value::text(outcome.cwd));
+
+                        // The shell's process identity where it is alive:
+                        // absence stays absence.
+                        if (shell_.shellProcessId() > 0)
+                            result.setMember("shellProcessId",
+                                             protocol::Value::integer(shell_.shellProcessId()));
+
+                        settledOutcome.result = std::move(result);
+                    }
+                    else
+                    {
+                        settledOutcome.succeeded = false;
+                        settledOutcome.error.failure = protocol::ProtocolFailure::Internal;
+                        settledOutcome.error.message = outcome.exitStatusKnown
+                            ? "the command exited with status " + std::to_string(outcome.exitStatus)
+                            : "the command ended without a reported exit status";
+                        settledOutcome.error.executed = true;
+                        settledOutcome.error.retryable = false;
+                    }
+
+                    break;
+                }
+
+                case ::alice::engine::execution::DispatchDisposition::Cancelled:
+                {
+                    settledOutcome.succeeded = false;
+                    settledOutcome.error.failure = protocol::ProtocolFailure::Cancelled;
+                    settledOutcome.error.message =
+                        "the command execution was terminated by cancellation";
+                    settledOutcome.error.executed = true;
+                    settledOutcome.error.retryable = false;
+
+                    break;
+                }
+
+                case ::alice::engine::execution::DispatchDisposition::TimedOut:
+                {
+                    settledOutcome.succeeded = false;
+                    settledOutcome.error.failure = protocol::ProtocolFailure::Internal;
+                    settledOutcome.error.message =
+                        "the command execution exceeded its deadline";
+                    settledOutcome.error.executed = true;
+                    settledOutcome.error.retryable = false;
+
+                    break;
+                }
+
+                case ::alice::engine::execution::DispatchDisposition::Lost:
+                {
+                    // The shell died or its control channel was lost. The
+                    // dispatch happened; the outcome is not claimed beyond it.
+                    settledOutcome.succeeded = false;
+                    settledOutcome.error.failure = protocol::ProtocolFailure::Internal;
+                    settledOutcome.error.message = outcome.failure.empty()
+                        ? "the command execution was lost"
+                        : "the command execution was lost: " + outcome.failure;
+                    settledOutcome.error.executed = true;
+                    settledOutcome.error.retryable = false;
+
+                    break;
+                }
+
+                default:
+                {
+                    settledOutcome.succeeded = false;
+                    settledOutcome.error.failure = protocol::ProtocolFailure::Internal;
+                    settledOutcome.error.message =
+                        "the command execution ended without a settled outcome";
+                    settledOutcome.error.executed = false;
+                    settledOutcome.error.retryable = false;
+
+                    break;
+                }
+            }
 
             {
                 std::lock_guard<std::mutex> lock(executionMutex_);
@@ -858,78 +1084,7 @@ void BashSessionWorker::execute()
                 executionStartedAtMillis_.store(0);
             }
 
-            state = shutdownRequested_.load() ? bash::SHUTDOWN : bash::PUBLISH_RESULT;
-        }
-
-        break;
-
-        case bash::PUBLISH_RESULT:
-        {
-            if (store_ != nullptr)
-            {
-                const std::string owner = "bash-result-" + currentWork_.invocationRecordId;
-
-                // Mission 11.8: the persistent Bash session executes natively in
-                // the engine; its execution origin and the project its working
-                // directory belongs to are recorded through the existing result
-                // metadata. Absence stays absence.
-                protocol::Value metadata = protocol::Value::object();
-                metadata.setMember("executionOrigin", protocol::Value::text("native-engine"));
-
-                // The truthful refusal marker: the repetition intervention
-                // refused this command before execution, and the result is the
-                // corrective warning delivered through the ordinary tool-result
-                // path.
-                if (repetitionIntercepted_)
-                    metadata.setMember("intervention",
-                                       protocol::Value::text("tool-repetition-refused"));
-
-                if (!workingDirectory_.empty())
-                {
-                    const std::string projectId = projects::projectIdForWorkspace(workingDirectory_);
-
-                    if (!projectId.empty())
-                        metadata.setMember("executionProject", protocol::Value::text(projectId));
-                }
-
-                // Cancellation and an expired deadline are distinct causes and
-                // are reported as such, never collapsed into one outcome.
-                if (currentCancelled_)
-                    metadata.setMember("termination",
-                                       protocol::Value::text("operator-cancellation"));
-                else if (currentTimedOut_)
-                    metadata.setMember("termination",
-                                       protocol::Value::text("execution-deadline"));
-
-                if (currentIncompleteOutput_)
-                    metadata.setMember("incompleteOutput", protocol::Value::boolean(true));
-
-                if (currentBounded_)
-                    metadata.setMember("outputBounded", protocol::Value::boolean(true));
-
-                auto submitted = store_->recordToolResult(sessionId_, currentWork_.invocationRecordId,
-                                                           currentStatus_, currentContent_, metadata.serialize(), owner);
-
-                if (submitted.submitted())
-                {
-                    database::CompletedOperation record;
-                    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
-
-                    while (std::chrono::steady_clock::now() < deadline)
-                    {
-                        if (store_->scope()->takeCompletedFor(owner, record))
-                            break;
-
-                        std::this_thread::yield();
-                        std::this_thread::sleep_for(std::chrono::milliseconds(5));
-                    }
-                }
-            }
-
-            currentWork_ = BashWorkItem();
-            currentStatus_.clear();
-            currentContent_.clear();
-            repetitionIntercepted_ = false;
+            settleCurrent(settledOutcome);
 
             state = shutdownRequested_.load() ? bash::SHUTDOWN : bash::WAIT;
         }
@@ -938,10 +1093,28 @@ void BashSessionWorker::execute()
 
         case bash::SHUTDOWN:
         {
-            // Cleanup still receives its opportunities: a command still
-            // executing is ended so nothing outlives its session.
-            if (process_.running())
-                process_.terminate();
+            // The running dispatch is settled truthfully: its deferred identity
+            // receives a cancelled settlement, so no obligation dangles and no
+            // fabricated settlement is committed for it.
+            if (shell_.dispatchInFlight())
+            {
+                protocol::InvocationOutcome outcome;
+                outcome.succeeded = false;
+                outcome.error.failure = protocol::ProtocolFailure::Cancelled;
+                outcome.error.message = "the session ended while the command was executing";
+                outcome.error.executed = true;
+                outcome.error.retryable = false;
+                settleCurrent(outcome);
+            }
+
+            // Every queued command is settled truthfully through its own
+            // deferred identity: nothing is orphaned silently.
+            settleQueued("the session ended before the command executed", false);
+
+            // Cleanup still receives its opportunities: the shell is ended and
+            // reaped, so no command or descendant outlives its session.
+            if (shellStarted_)
+                shell_.terminate();
 
             state = system::FINISHED;
         }
@@ -950,6 +1123,25 @@ void BashSessionWorker::execute()
 
         case system::SHUTDOWN:
         {
+            // The running dispatch is settled truthfully: its deferred identity
+            // receives a cancelled settlement, so no obligation dangles and no
+            // fabricated settlement is committed for it.
+            if (shell_.dispatchInFlight())
+            {
+                protocol::InvocationOutcome outcome;
+                outcome.succeeded = false;
+                outcome.error.failure = protocol::ProtocolFailure::Cancelled;
+                outcome.error.message = "the session ended while the command was executing";
+                outcome.error.executed = true;
+                outcome.error.retryable = false;
+                settleCurrent(outcome);
+            }
+
+            settleQueued("the session ended before the command executed", false);
+
+            if (shellStarted_)
+                shell_.terminate();
+
             state = system::FINISHED;
         }
 
@@ -957,6 +1149,26 @@ void BashSessionWorker::execute()
 
         case system::ERROR:
         {
+            // The running dispatch is settled truthfully: its deferred identity
+            // receives a cancelled settlement, so no obligation dangles and no
+            // fabricated settlement is committed for it.
+            if (shell_.dispatchInFlight())
+            {
+                protocol::InvocationOutcome outcome;
+                outcome.succeeded = false;
+                outcome.error.failure = protocol::ProtocolFailure::Cancelled;
+                outcome.error.message = "the session entered error handling while the command was executing";
+                outcome.error.executed = true;
+                outcome.error.retryable = false;
+                settleCurrent(outcome);
+            }
+
+            settleQueued("the session entered error handling before the command executed",
+                        false);
+
+            if (shellStarted_)
+                shell_.terminate();
+
             state = system::FINISHED;
         }
 
@@ -970,5 +1182,6 @@ void BashSessionWorker::execute()
         break;
     }
 }
+
 
 }

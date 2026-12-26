@@ -414,6 +414,19 @@ int runProductionEngine(const ProductionEnginePaths& paths)
                   << "\n; the documented defaults are used.\n";
 
     bashSettings.deadlinePolicy = deadlinePolicy;
+
+    // Live command output increments publish through the existing NOW authority:
+    // bounded, non-blocking increments keyed by invocation identity.
+    bashSettings.nowTracker = &nowTracker;
+
+    // Committed execution evidence retrieval resolves through the existing
+    // readiness publication, exactly as the source capability's
+    // stale-fingerprint recovery does. No second evidence database exists.
+    bashSettings.storeResolver = [&sessionStoreReadiness](const std::string& sessionId)
+    {
+        (void)sessionId;
+        return sessionStoreReadiness.tryAcquire(database::engineScopeName);
+    };
     auto bashCapability = std::make_unique<capabilities::NativeBashCapability>(
         machines, bashSettings);
 
@@ -670,6 +683,12 @@ int runProductionEngine(const ProductionEnginePaths& paths)
         // cancellation is requested so running transfers abort promptly.
         if (inferenceCapability)
             inferenceCapability->cancelAllExecutions();
+        // Every persistent bash session settles through its own states: its
+        // shell is ended and its queued commands are settled truthfully through
+        // their own deferred identities, so no session outlives the engine
+        // silently.
+        if (bashCapability)
+            bashCapability->requestShutdown();
 
         for (const transport::ConnectionStatus& status : directory->statuses())
         {

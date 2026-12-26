@@ -263,16 +263,69 @@ bool CapabilityRegistry::registerLocal(const std::string& participant, const Cap
 
     std::vector<LocalEntry>& entries = localByParticipant_[participant];
 
-    for (LocalEntry& existing : entries)
-        if (existing.declaration.namespaceName == declaration.namespaceName)
-        {
-            // Re-registration of the same namespace replaces the declaration and
-            // its implementation, so a reconnected participant establishes its
-            // current state rather than accumulating duplicates.
-            existing.declaration = declaration;
-            existing.implementation = implementation;
-            return true;
-        }
+    // Mission 7 Stage 1: an operation address is a global identity within the
+    // local registry. A duplicate operation registration is detected and
+    // reported explicitly rather than silently replacing an established
+    // capability. The collision that removed file.read when file.search
+    // registered was a silent replacement of one namespace entry by another;
+    // replacement is never correct for two distinct operations of one
+    // namespace, and a re-registration that carries an already-registered
+    // operation is a duplicate, not a re-establishment.
+    std::vector<std::string> offeredAddresses;
+
+    for (const OperationDeclaration& declared : declaration.operations)
+        offeredAddresses.push_back(declaration.namespaceName + "." + declared.name);
+
+    for (const ResourceDeclaration& resource : declaration.resources)
+        for (const OperationDeclaration& declared : resource.operations)
+            offeredAddresses.push_back(declaration.namespaceName + "." + resource.name
+                                      + "." + declared.name);
+
+    for (const auto& participantEntry : localByParticipant_)
+        for (const LocalEntry& existing : participantEntry.second)
+            for (const OperationDeclaration& declared : existing.declaration.operations)
+            {
+                const std::string address = existing.declaration.namespaceName + "." + declared.name;
+
+                for (const std::string& offered : offeredAddresses)
+                    if (address == offered)
+                    {
+                        error.failure = ProtocolFailure::InvalidMessage;
+                        error.message = "the operation " + address + " is already registered"
+                                        + " by participant '" + participantEntry.first + "'";
+                        error.message += "; a duplicate operation registration is refused";
+                        error.executed = false;
+                        error.retryable = false;
+                        return false;
+                    }
+            }
+
+    for (const auto& participantEntry : localByParticipant_)
+        for (const LocalEntry& existing : participantEntry.second)
+            for (const ResourceDeclaration& resource : existing.declaration.resources)
+                for (const OperationDeclaration& declared : resource.operations)
+                {
+                    const std::string address = existing.declaration.namespaceName + "." + resource.name
+                                             + "." + declared.name;
+
+                    for (const std::string& offered : offeredAddresses)
+                        if (address == offered)
+                        {
+                            error.failure = ProtocolFailure::InvalidMessage;
+                            error.message = "the operation " + address + " is already registered"
+                                            + " by participant '" + participantEntry.first + "'";
+                            error.message += "; a duplicate operation registration is refused";
+                            error.executed = false;
+                            error.retryable = false;
+                            return false;
+                        }
+                }
+
+    // Mission 7 Stage 1: capabilities of one namespace coexist. Registering a
+    // second capability in an established namespace adds it beside the first
+    // rather than replacing it, so file.read and file.search both survive
+    // registration under one participant, both appear in the catalog and both
+    // resolve to their own implementation.
 
     LocalEntry entry;
     entry.participant = participant;

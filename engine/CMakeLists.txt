@@ -130,6 +130,8 @@ add_library(alice_engine_core
     src/web_socket.cpp
     src/web_session.cpp
     src/process_execution.cpp
+    src/command_policy.cpp
+    src/persistent_shell.cpp
     src/execution_deadlines.cpp
     src/execution_monitor.cpp
     src/native_capabilities.cpp
@@ -503,7 +505,16 @@ set(NATIVE_CAPABILITY_CHECKS
     native-file-search-gitignore-and-utf8
     native-file-search-result-bounds-and-continuation
     native-file-search-cancellation
-    native-file-search-provider-presentation)
+    native-file-search-provider-presentation
+    capability-file-namespace-catalog
+    bash-policy-refusals
+    bash-session-persistent-state
+    bash-session-concurrent-independent
+    bash-queued-command-cancel
+    bash-session-close-settles-queued
+    model-catalog-policy-guidance
+    bash-now-live-output-increments
+    bash-session-concurrency-bound)
 
 foreach(check IN LISTS NATIVE_CAPABILITY_CHECKS)
     add_test(NAME ${check} COMMAND engine_native_capabilities_test ${check})
@@ -697,6 +708,7 @@ set(AGENT_LOOP_CHECKS
     agent-loop-settled-results-are-history
     agent-loop-bash-run
     agent-loop-bash-project-workspace
+    agent-loop-bash-output-retrieval
     agent-loop-project-capability-routing
     agent-loop-legacy-session-routing
     agent-loop-source-edit-cycle
@@ -742,7 +754,8 @@ set(MISSION_COMMANDER_CHECKS
     commander-origin-session-cycle
     commander-repetition-corrective
     commander-rejected-tool-corrective
-    commander-auto-continue-default)
+    commander-auto-continue-default
+    commander-disposition-instruction-advertising)
 
 foreach(check IN LISTS MISSION_COMMANDER_CHECKS)
     add_test(NAME ${check} COMMAND engine_mission_commander_test ${check})

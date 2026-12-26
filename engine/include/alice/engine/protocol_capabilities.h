@@ -263,6 +263,13 @@ public:
     CapabilityRegistry& operator=(const CapabilityRegistry&) = delete;
 
     // Register a locally implemented capability under a participant identity.
+    // Mission 7 Stage 1: capabilities of one namespace coexist — a second
+    // capability registered in an established namespace is added beside the
+    // first rather than replacing it. A registration carrying an operation
+    // address that is already registered is a duplicate and is refused with an
+    // explicit report naming the operation and its existing participant; the
+    // loss of file.read to file.search was silent replacement, which this
+    // semantics no longer performs.
     bool registerLocal(const std::string& participant, const CapabilityDeclaration& declaration,
                        CapabilityImplementation* implementation, ProtocolError& error);
 
