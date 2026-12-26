@@ -1,0 +1,108 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Moriarty native engine</title>
+    <link rel="stylesheet" href="css/style.css?v=sess1">
+</head>
+<body>
+    <header id="topbar">
+        <span id="brand">Moriarty native engine</span>
+        <span id="connection-status" class="status">connecting…</span>
+        <span id="notice" class="notice"></span>
+    </header>
+
+    <main id="canvas">
+        <section class="panel" id="panel-providers" data-panel="providers">
+            <h2 class="panel-title">Provider &amp; model</h2>
+            <div class="panel-body" id="providers-body"></div>
+        </section>
+
+        <section class="panel" id="panel-sessions" data-panel="sessions">
+            <h2 class="panel-title">Sessions</h2>
+            <div class="panel-body" id="sessions-body"></div>
+        </section>
+
+        <section class="panel" id="panel-projects" data-panel="projects">
+            <h2 class="panel-title">Projects</h2>
+            <div class="panel-body" id="projects-body"></div>
+        </section>
+
+        <section class="panel" id="panel-source_control" data-panel="source_control">
+            <h2 class="panel-title">Source Control</h2>
+            <div class="panel-body" id="source-control-body"></div>
+        </section>
+        <section class="panel" id="panel-conversation" data-panel="conversation">
+            <h2 class="panel-title">WAS — Conversation History</h2>
+            <div class="panel-controls" id="conversation-controls"></div>
+            <div class="panel-body" id="conversation-body"></div>
+        </section>
+
+        <section class="panel" id="panel-flextool" data-panel="flextool">
+            <h2 class="panel-title">FlexTool — Selected record</h2>
+            <div class="panel-body" id="flextool-body"></div>
+        </section>
+
+        <section class="panel" id="panel-current_activity" data-panel="current_activity">
+            <h2 class="panel-title">NOW — Current Activity</h2>
+            <div class="panel-body" id="current-activity-body"></div>
+        </section>
+
+        <section class="panel" id="panel-composer" data-panel="composer">
+            <h2 class="panel-title">Mission &amp; composer</h2>
+            <div class="panel-body" id="composer-body"></div>
+        </section>
+
+        <section class="panel" id="panel-agent" data-panel="agent">
+            <h2 class="panel-title">Agent controls</h2>
+            <div class="panel-body" id="agent-body"></div>
+        </section>
+
+        <section class="panel" id="panel-status" data-panel="status">
+            <h2 class="panel-title">Live status</h2>
+            <div class="panel-body" id="status-body"></div>
+        </section>
+
+        <section class="panel" id="panel-diagnostics" data-panel="diagnostics">
+            <h2 class="panel-title">Engine diagnostics</h2>
+            <div class="panel-body" id="diagnostics-body"></div>
+        </section>
+
+        <section class="panel" id="panel-context" data-panel="context">
+            <h2 class="panel-title">Context</h2>
+            <div class="panel-body" id="context-body"></div>
+        </section>
+
+        <section class="panel" id="panel-todo" data-panel="todo">
+            <h2 class="panel-title">TODO</h2>
+            <div class="panel-body" id="todo-body"></div>
+        </section>
+    </main>
+
+    <script src="js/vendor/interact.min.js?v=live6"></script>
+    <script src="js/protocol.js?v=ts1"></script>
+    <script src="js/time-format.js?v=ts1"></script>
+    <script src="js/widgets/providers.js?v=live7"></script>
+        <script src="js/widgets/sessions.js?v=list1"></script>
+    <script src="js/widgets/projects.js?v=proj1"></script>
+    <script src="js/widgets/loading-overlay.js?v=load1"></script>
+    <script src="js/widgets/conversation.js?v=ts2"></script>
+    <script src="js/widgets/flextool-registry.js?v=host1"></script>
+    <script src="js/widgets/content-subject.js?v=ts1"></script>
+    <script src="js/widgets/prefill-progress.js?v=prefill1"></script>
+    <script src="js/widgets/reasoning-content.js?v=reason1"></script>
+    <script src="js/widgets/content-default.js?v=ts1"></script>
+    <script src="js/widgets/content-host.js?v=host1"></script>
+    <script src="js/widgets/flextool.js?v=host1"></script>
+    <script src="js/widgets/current_activity.js?v=host1"></script>
+    <script src="js/widgets/composer.js?v=live6"></script>
+    <script src="js/widgets/agent.js?v=ctrl2"></script>
+    <script src="js/widgets/live-status.js?v=live6"></script>
+        <script src="js/widgets/diagnostics.js?v=part1"></script>
+    <script src="js/widgets/todo.js?v=todo1"></script>
+    <script src="js/widgets/context.js?v=charts2"></script>
+    <script src="js/widgets/source-control.js?v=sc3"></script>
+        <script src="js/app.js?v=proj2"></script>
+</body>
+</html>

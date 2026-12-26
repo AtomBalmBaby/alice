@@ -1,0 +1,1171 @@
+/*
+ * style.css — the Moriarty native engine browser interface.
+ *
+ * Original, functional styling: readability and usability over decoration.
+ * Panels are positioned by the canvas manager (interact.js) and their layout
+ * is persisted in browser local storage. No framework, no compilation step.
+ */
+
+:root
+{
+    --bg: #14161a;
+    --panel: #1d2127;
+    --panel-border: #2c333d;
+    --text: #d7dde4;
+    --text-dim: #8a93a0;
+    --accent: #4f8eda;
+    --reasoning: #9a7fd0;
+    --response: #d7dde4;
+    --tool-call: #d9a441;
+    --tool-result: #6fbf8f;
+    --error: #e06767;
+    --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+}
+
+*
+{
+    box-sizing: border-box;
+}
+
+body
+{
+    margin: 0;
+    background: var(--bg);
+    color: var(--text);
+    font: 14px/1.45 system-ui, "Segoe UI", Roboto, sans-serif;
+}
+
+#topbar
+{
+    display: flex;
+    align-items: baseline;
+    gap: 16px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--panel-border);
+    background: var(--panel);
+    position: sticky;
+    top: 0;
+    z-index: 50;
+}
+
+#brand
+{
+    font-weight: 600;
+    font-size: 15px;
+}
+
+.status
+{
+    color: var(--text-dim);
+    font-size: 13px;
+}
+
+.status.connected
+{
+    color: var(--tool-result);
+}
+
+.status.disconnected,
+.status.error
+{
+    color: var(--error);
+}
+
+.notice
+{
+    color: var(--tool-call);
+    font-size: 13px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    max-width: 60vw;
+}
+
+#canvas
+{
+    position: relative;
+    min-height: calc(100vh - 44px);
+    padding: 12px;
+}
+
+.panel
+{
+    position: absolute;
+    background: var(--panel);
+    border: 1px solid var(--panel-border);
+    border-radius: 6px;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    min-width: 260px;
+    min-height: 120px;
+}
+
+.panel-title
+{
+    margin: 0;
+    padding: 8px 12px;
+    font-size: 13px;
+    font-weight: 600;
+    background: #232830;
+    border-bottom: 1px solid var(--panel-border);
+    cursor: grab;
+    user-select: none;
+    flex: 0 0 auto;
+}
+
+.panel-title:active
+{
+    cursor: grabbing;
+}
+
+.panel-body
+{
+    padding: 10px 12px;
+    overflow: auto;
+    flex: 1 1 auto;
+}
+
+/* --- Panel controls --------------------------------------------------------- */
+/* Controls live above the scrolling panel body, so they stay visible and never
+   scroll away with the information they control. */
+
+.panel-controls
+{
+    flex: 0 0 auto;
+    padding: 6px 12px;
+    border-bottom: 1px solid var(--panel-border);
+    background: #1a1f26;
+}
+
+.resize-handle
+{
+    position: absolute;
+    right: 0;
+    bottom: 0;
+    width: 14px;
+    height: 14px;
+    cursor: nwse-resize;
+    background:
+        linear-gradient(135deg, transparent 50%, var(--panel-border) 50%);
+}
+
+/* --- Forms and controls --------------------------------------------------- */
+
+label
+{
+    display: block;
+    margin: 8px 0 4px;
+    color: var(--text-dim);
+    font-size: 12px;
+}
+
+select,
+input[type="text"],
+textarea
+{
+    width: 100%;
+    background: #12151a;
+    color: var(--text);
+    border: 1px solid var(--panel-border);
+    border-radius: 4px;
+    padding: 6px 8px;
+    font: inherit;
+}
+
+textarea
+{
+    min-height: 90px;
+    resize: vertical;
+    font-family: var(--mono);
+    font-size: 13px;
+}
+
+button
+{
+    background: #2a313b;
+    color: var(--text);
+    border: 1px solid var(--panel-border);
+    border-radius: 4px;
+    padding: 6px 12px;
+    font: inherit;
+    cursor: pointer;
+    margin: 6px 6px 0 0;
+}
+
+button:hover
+{
+    background: #343d49;
+}
+
+button:disabled
+{
+    opacity: 0.5;
+    cursor: default;
+}
+
+button.primary
+{
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+}
+
+button.issued
+{
+    background: var(--accent);
+    border-color: var(--accent);
+    color: #fff;
+}
+
+.row
+{
+    display: flex;
+    gap: 8px;
+    align-items: center;
+    flex-wrap: wrap;
+}
+
+.hint
+{
+    color: var(--text-dim);
+    font-size: 12px;
+    margin-top: 6px;
+}
+
+.context-donuts
+{
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px;
+    align-items: start;
+}
+
+.context-donut
+{
+    min-width: 0;
+    text-align: center;
+}
+
+.context-donut-title
+{
+    font-weight: 600;
+    margin-bottom: 2px;
+}
+
+/*
+ * The chart is an SVG element in the SVG namespace. It is sized from its own
+ * viewBox ratio so both charts stay equal-sized circles inside their columns.
+ */
+
+.context-donut svg
+{
+    display: block;
+    width: 100%;
+    height: auto;
+    max-width: 220px;
+    aspect-ratio: 1 / 1;
+    margin: 0 auto;
+    overflow: visible;
+}
+
+.context-center-value
+{
+    fill: var(--text);
+    font-size: 18px;
+    font-weight: 700;
+    font-variant-numeric: tabular-nums;
+}
+
+.context-center-total
+{
+    fill: var(--text-dim);
+    font-size: 10px;
+    font-variant-numeric: tabular-nums;
+}
+
+.context-center-percent
+{
+    fill: var(--text);
+    font-size: 11px;
+    font-weight: 600;
+}
+
+.context-center-promote
+{
+    fill: #ffb86c;
+    font-size: 12px;
+    font-weight: 700;
+    letter-spacing: 0.04em;
+}
+
+.context-donut svg[role="button"]
+{
+    cursor: pointer;
+    outline: none;
+}
+
+.context-donut svg[role="button"]:focus
+{
+    filter: brightness(1.2);
+}
+
+.context-donut svg[aria-disabled="true"]
+{
+    cursor: not-allowed;
+    opacity: 0.6;
+}
+
+.context-reduction
+{
+    font-weight: 600;
+    text-align: center;
+    font-variant-numeric: tabular-nums;
+}
+
+.context-donut .context-center-promote
+{
+    pointer-events: none;
+}
+/*
+ * Context charts. Two equal-sized circular donuts side by side: the active and
+ * the candidate context. Each accounted category keeps one consistent colour and
+ * unused capacity is dark grey, so the same colour means the same category in
+ * both charts and in the legend.
+ */
+
+.context-legend
+{
+    margin-top: 8px;
+    font-size: 11px;
+    color: var(--text-dim);
+    font-variant-numeric: tabular-nums;
+}
+
+.context-legend-item
+{
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-top: 3px;
+    word-break: break-word;
+}
+
+.context-legend-swatch
+{
+    flex: 0 0 auto;
+    width: 10px;
+    height: 10px;
+    border-radius: 2px;
+    border: 1px solid var(--panel-border);
+}
+
+/* Occupied tokens, the effective admission budget and the provider's physical
+   context capacity are stated separately so they are never conflated. */
+
+.context-quantities
+{
+    margin-top: 6px;
+    font-size: 11px;
+    color: var(--text-dim);
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    word-break: break-word;
+}
+
+
+@media (max-width: 520px)
+{
+    .context-donuts
+    {
+        grid-template-columns: 1fr;
+    }
+}
+
+.error-text
+{
+    color: var(--error);
+    font-size: 12px;
+    margin-top: 6px;
+    white-space: pre-wrap;
+}
+
+/* --- Conversation --------------------------------------------------------- */
+
+.message
+{
+    margin: 0 0 10px;
+    padding: 8px 10px;
+    border-radius: 5px;
+    border-left: 3px solid var(--panel-border);
+    background: #171b21;
+}
+
+.message .message-head
+{
+    font-size: 11px;
+    color: var(--text-dim);
+    margin-bottom: 4px;
+    font-family: var(--mono);
+}
+
+.message .message-body
+{
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 13px;
+}
+
+.message.kind-user_message
+{
+    border-left-color: var(--accent);
+}
+
+.message.kind-mission_instruction
+{
+    border-left-color: var(--accent);
+}
+
+.message.kind-assistant_response
+{
+    border-left-color: var(--response);
+}
+
+.message.kind-thinking
+{
+    border-left-color: var(--reasoning);
+}
+
+.message.kind-thinking .message-body
+{
+    color: var(--reasoning);
+}
+
+.message.kind-tool_invocation
+{
+    border-left-color: var(--tool-call);
+}
+
+.message.kind-tool_invocation .message-head
+{
+    color: var(--tool-call);
+}
+
+.message.kind-tool_result
+{
+    border-left-color: var(--tool-result);
+}
+
+.message.kind-tool_result .message-head
+{
+    color: var(--tool-result);
+}
+
+.message.kind-error
+{
+    border-left-color: var(--error);
+}
+
+.message.kind-error .message-body,
+.message.kind-error .message-head
+{
+    color: var(--error);
+}
+
+/* Verbal reasoning and responses are presented complete and bold; the class is
+   presentation only and never alters the committed record. */
+.message .message-body.verbal
+{
+    font-weight: 600;
+}
+
+/* --- Per-item copy control -------------------------------------------------- */
+
+/* The copy control is revealed by hover and keyboard focus, never by layout. */
+.message .message-copy-button
+{
+    float: right;
+    margin-left: 6px;
+    background: none;
+    border: 1px solid var(--panel-border);
+    border-radius: 4px;
+    color: var(--text-dim);
+    cursor: pointer;
+    font-size: 12px;
+    padding: 1px 6px;
+    opacity: 0;
+}
+
+.message:hover .message-copy-button,
+.message:focus-within .message-copy-button
+{
+    opacity: 1;
+}
+
+.message .message-copy-button:hover
+{
+    color: var(--accent);
+    border-color: var(--accent);
+}
+
+/* The copy feedback belongs to its own entry: a confirmation or a clear failure. */
+.message .copy-feedback
+{
+    font-size: 11px;
+    font-family: var(--mono);
+    margin-top: 4px;
+}
+
+.message .copy-feedback.copy-confirmation
+{
+    color: var(--tool-result);
+}
+
+/* --- Lists and tables ------------------------------------------------------ */
+
+.list-item
+{
+    padding: 6px 8px;
+    border: 1px solid var(--panel-border);
+    border-radius: 4px;
+    margin-bottom: 6px;
+    cursor: pointer;
+    font-size: 13px;
+}
+
+.list-item:hover
+{
+    background: #232830;
+}
+
+.list-item.selected
+{
+    border-color: var(--accent);
+    background: #1c2430;
+}
+
+.list-item .item-title
+{
+    font-weight: 600;
+}
+
+.list-item .item-meta
+{
+    color: var(--text-dim);
+    font-size: 11px;
+    font-family: var(--mono);
+}
+
+/* --- Session clipboard control --------------------------------------------- */
+
+.list-item .clipboard-button
+{
+    float: right;
+    margin-left: 6px;
+    background: none;
+    border: 1px solid var(--panel-border);
+    border-radius: 4px;
+    color: var(--text-dim);
+    cursor: pointer;
+    font-size: 12px;
+    padding: 1px 6px;
+}
+
+.list-item .clipboard-button:hover
+{
+    color: var(--accent);
+    border-color: var(--accent);
+}
+
+.list-item .clipboard-menu
+{
+    margin-top: 6px;
+    display: flex;
+    gap: 6px;
+}
+
+.list-item .clipboard-action
+{
+    background: #1c2430;
+    border: 1px solid var(--panel-border);
+    border-radius: 4px;
+    color: var(--text);
+    cursor: pointer;
+    font-size: 11px;
+    padding: 3px 8px;
+}
+
+.list-item .clipboard-action:hover
+{
+    border-color: var(--accent);
+}
+
+.list-item .copy-confirmation
+{
+    color: var(--tool-result);
+}
+
+/* --- Sessions panel layout ------------------------------------------------- */
+/*
+ * The controls are pinned at the top of the sessions panel and the session
+ * list occupies all the remaining height of the panel, scrolling inside
+ * itself. The panel body no longer scrolls as a whole, so the controls stay
+ * visible while the list is scrolled.
+ */
+#sessions-body
+{
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+}
+
+.sessions-controls
+{
+    flex: 0 0 auto;
+}
+
+.sessions-list
+{
+    flex: 1 1 auto;
+    min-height: 0;
+    overflow-y: auto;
+}
+
+
+table
+{
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+}
+
+th,
+td
+{
+    text-align: left;
+    padding: 4px 6px;
+    border-bottom: 1px solid var(--panel-border);
+    font-family: var(--mono);
+}
+
+th
+{
+    color: var(--text-dim);
+    font-weight: 600;
+}
+
+.metric
+{
+    display: flex;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 3px 0;
+    font-size: 13px;
+    border-bottom: 1px solid var(--panel-border);
+}
+
+.metric .metric-name
+{
+    color: var(--text-dim);
+}
+
+.metric .metric-value
+{
+    font-family: var(--mono);
+}
+
+.badge
+{
+    display: inline-block;
+    padding: 1px 6px;
+    border-radius: 3px;
+    font-size: 11px;
+    font-family: var(--mono);
+}
+
+.badge.paused
+{
+    background: var(--tool-call);
+    color: #14161a;
+}
+
+.badge.stopped
+{
+    background: var(--error);
+    color: #fff;
+}
+
+.badge.active
+{
+    background: var(--tool-result);
+    color: #14161a;
+}
+
+/*
+ * The TODO widget (Mission 14 follow-up). The entry box is pinned at the top
+ * of the panel and the list scrolls below it. The add control is a "+" icon
+ * and the refresh control a circular refresh icon. Each item defaults to
+ * collapsed — title and controls visible, an expand button revealing the full
+ * details — and unfinished items carry a button marking them complete. The eye
+ * icon in the titlebar hides and reveals completed TODOs; hiding a TODO never
+ * alters its committed record.
+ */
+.todo-entry
+{
+    display: flex;
+    gap: 6px;
+    align-items: center;
+    position: sticky;
+    top: 0;
+    z-index: 2;
+    background: var(--panel);
+    padding-bottom: 6px;
+    margin-bottom: 6px;
+}
+
+.todo-entry input
+{
+    flex: 1 1 auto;
+    min-width: 0;
+}
+
+.todo-entry button,
+.todo-eye
+{
+    flex: 0 0 auto;
+    background: none;
+    border: 1px solid var(--panel-border);
+    border-radius: 50%;
+    color: var(--text-dim);
+    cursor: pointer;
+    font-size: 13px;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    line-height: 1;
+}
+
+.todo-entry button:hover,
+.todo-eye:hover
+{
+    color: var(--text);
+    border-color: var(--accent);
+}
+
+.todo-eye.revealed
+{
+    color: var(--tool-result);
+}
+
+.todo-progress
+{
+    flex: 0 0 auto;
+    margin-left: auto;
+    color: var(--text-dim);
+    font-size: 12px;
+    font-weight: 400;
+    user-select: none;
+}
+
+.todo-item
+{
+    padding: 6px 8px;
+    border: 1px solid var(--panel-border);
+    border-radius: 4px;
+    margin-bottom: 6px;
+    font-size: 13px;
+}
+
+.todo-row
+{
+    display: flex;
+    gap: 6px;
+    align-items: center;
+}
+
+.todo-row .todo-title
+{
+    flex: 1 1 auto;
+    min-width: 0;
+    word-break: break-word;
+}
+
+.todo-row button
+{
+    flex: 0 0 auto;
+    background: none;
+    border: 1px solid var(--panel-border);
+    border-radius: 4px;
+    color: var(--text-dim);
+    cursor: pointer;
+    font-size: 12px;
+    padding: 1px 6px;
+}
+
+.todo-row button:hover
+{
+    color: var(--text);
+    border-color: var(--accent);
+}
+
+.todo-details
+{
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-dim);
+    margin-top: 4px;
+    word-break: break-word;
+}
+
+.todo-item.done .todo-title
+{
+    text-decoration: line-through;
+    color: var(--text-dim);
+}
+
+/* --- Conversation selection ------------------------------------------------- */
+/* Clicking a history entry pins it for presentation in FlexTool. The pinned
+   entry is visually distinguishable from the others; selecting text inside an
+   entry stays ordinary text selection. */
+
+.message
+{
+    cursor: pointer;
+}
+
+.message.selected
+{
+    background: #1c2430;
+    border-left-color: var(--accent);
+    outline: 1px solid var(--accent);
+}
+
+/* --- Content hosts --------------------------------------------------------- */
+/* FlexTool and NOW share the content-widget hosting interface, so these styles
+   belong to the shared host and to the renderers it mounts, not to either panel.
+   Presented contents scroll inside the panel body, so long information is
+   reachable without truncation. */
+
+.content-host-label
+{
+    font-size: 11px;
+    color: var(--text-dim);
+    font-family: var(--mono);
+    margin-bottom: 6px;
+    word-break: break-word;
+}
+
+.content-subject-head
+{
+    font-size: 11px;
+    color: var(--text-dim);
+    font-family: var(--mono);
+    margin-bottom: 6px;
+    word-break: break-word;
+}
+
+/* The operation name presented with the purpose it states. Presented only when the
+   information carries one, so an absent purpose states nothing. */
+
+.content-subject-identity
+{
+    font-size: 13px;
+    font-family: var(--mono);
+    margin-bottom: 6px;
+    word-break: break-word;
+}
+/* The item's own originating creation timestamp, formatted in the operator's
+   browser-local timezone at the presentation boundary. Presented only when an
+   originating timestamp was actually captured; an absent one states nothing. */
+
+.content-subject-timestamp
+{
+    font-size: 11px;
+    color: var(--text-dim);
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 6px;
+    word-break: break-word;
+}
+
+/* The originating timestamps of the item's own constituents: reasoning, the
+   response, prefill, every tool call and its result, and the settlement. */
+
+.content-subject-timestamps
+{
+    font-size: 11px;
+    color: var(--text-dim);
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 6px;
+    word-break: break-word;
+}
+
+
+.content-subject-text
+{
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 13px;
+    font-family: var(--mono);
+}
+
+.content-subject-payload
+{
+    margin-top: 8px;
+    padding: 8px 10px;
+    border: 1px solid var(--panel-border);
+    border-radius: 5px;
+    background: #171b21;
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 12px;
+    font-family: var(--mono);
+}
+
+.content-host-body
+{
+    min-width: 0;
+}
+
+/*
+ * Prompt-prefill progress bar. It mirrors the extension's live prefill bar:
+ * a subtle track, an absolutely positioned fill whose width is the
+ * percentage the provider's reported counters support, and the counts over
+ * the bar. The fill colour and opacity are configurable through these custom
+ * properties, defaulting to the interface accent at the extension's opacity.
+ */
+.prefill-progress
+{
+    position: relative;
+    overflow: hidden;
+    border-radius: 3px;
+    height: 18px;
+    margin: 6px 0;
+    background: color-mix(in srgb, var(--text) 6%, var(--bg));
+}
+
+.prefill-progress-fill
+{
+    position: absolute;
+    inset: 0 auto 0 0;
+    min-width: 0;
+    border-radius: 3px;
+    background: var(--prefill-progress-fill, var(--accent));
+    opacity: var(--prefill-progress-fill-opacity, 0.32);
+    transition: width 240ms ease-out;
+    pointer-events: none;
+}
+
+.prefill-progress-text
+{
+    position: relative;
+    z-index: 1;
+    height: 18px;
+    display: flex;
+    align-items: center;
+    overflow: hidden;
+    padding: 0 6px;
+    color: var(--text);
+    font-variant-numeric: tabular-nums;
+    text-shadow: 0 1px 1px var(--bg), 1px 0 1px var(--bg), -1px 0 1px var(--bg);
+    white-space: nowrap;
+    text-overflow: ellipsis;
+}
+
+@media (prefers-reduced-motion: reduce)
+{
+    .prefill-progress-fill
+    {
+        transition: none;
+    }
+}
+
+/*
+ * The dedicated reasoning content widget. The complete reasoning content is
+ * presented with its formatting, whitespace and line breaks intact, in the
+ * bold purple proportional typography the WAS conversation reasoning entries
+ * use, and it scrolls inside its own box so long reasoning is reachable. The
+ * record metadata line states the sequence, timestamp, character count and
+ * any reported duration — only what was reported — and stays visually distinct
+ * from the reasoning content.
+ */
+.reasoning-stats
+{
+    font-size: 11px;
+    color: var(--text-dim);
+    font-family: var(--mono);
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 6px;
+    word-break: break-word;
+}
+
+.reasoning-content
+{
+    white-space: pre-wrap;
+    word-break: break-word;
+    font-size: 13px;
+    font-weight: 600;
+    color: var(--reasoning);
+    max-height: 420px;
+    overflow-y: auto;
+}
+
+/*
+ * The compact single-line reasoning transaction (Mission 14). The whole entry
+ * is one horizontal line: the record type and sequence number render inline
+ * beside the preview, and the metadata head stays empty so the transaction
+ * occupies one line, not two. The vertical padding is reduced to suit the
+ * single-line transaction. The entry is truncated visually when the line is
+ * longer than the panel. The purple reasoning colour and the bold verbal
+ * typography stay exactly as they were; clicking the entry displays its
+ * complete unabridged content in FlexTool, and the copy control copies the
+ * complete original reasoning.
+ */
+.message.kind-thinking.compact
+{
+    padding: 3px 10px;
+}
+
+.message.kind-thinking.compact .message-head
+{
+    display: none;
+}
+
+.message.kind-thinking.compact .message-body
+{
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--reasoning);
+}
+
+/*
+ * The compact single-line tool-invocation transaction (Mission 17). The whole
+ * entry is one horizontal line: the "Tool" prefix, its sequence number, the
+ * operation name and a concise argument preview render inline together, and
+ * the metadata head stays empty so the transaction occupies one line, not two.
+ * The vertical padding is reduced to suit the single-line transaction, matching
+ * the reasoning transaction's compact padding. The existing tool-call colour
+ * (the amber --tool-call) and the coloured left border stay exactly as they
+ * were; clicking the entry displays its complete invocation details in
+ * FlexTool, and the hover copy control copies the complete original content.
+ */
+.message.kind-tool_invocation.compact
+{
+    padding: 3px 10px;
+}
+
+.message.kind-tool_invocation.compact .message-head
+{
+    display: none;
+}
+
+.message.kind-tool_invocation.compact .message-body
+{
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--tool-call);
+}
+
+/*
+ * The compact single-line tool-result transaction (Mission 18). The whole entry
+ * is one horizontal line: the "Result" prefix, its sequence number, the
+ * associated operation, its outcome indicator and a concise preview render
+ * inline together, and the metadata head stays empty so the transaction occupies
+ * one line, not two. The vertical padding is reduced to suit the single-line
+ * transaction, matching the reasoning and tool-invocation compact padding. The
+ * existing tool-result colour (the green --tool-result) and the coloured left
+ * border stay exactly as they were; clicking the entry displays its complete
+ * original content and metadata in FlexTool, and the hover copy control copies
+ * the complete original content.
+ */
+.message.kind-tool_result.compact
+{
+    padding: 3px 10px;
+}
+
+.message.kind-tool_result.compact .message-head
+{
+    display: none;
+}
+
+.message.kind-tool_result.compact .message-body
+{
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    color: var(--tool-result);
+}
+
+/*
+ * The outcome indicator of a compact tool-result transaction, derived only from
+ * the status the engine committed. A successful result is ✓, a failed result is
+ * ✗ and a refused result is ⊘; a repetition refusal is stated truthfully beside
+ * its indicator so a warning and a repetition refusal stay readily identifiable.
+ * The indicator colour is presentation only and never alters the committed record.
+ */
+.message.kind-tool_result.compact .message-body .result-indicator-success
+{
+    color: var(--tool-result);
+}
+
+.message.kind-tool_result.compact .message-body .result-indicator-failed
+{
+    color: var(--error);
+}
+
+.message.kind-tool_result.compact .message-body .result-indicator-refused
+{
+    color: var(--tool-call);
+}
+
+/*
+ * The reusable widget loading overlay (Mission 12). It is confined to the
+ * widget that owns it: it renders inside the widget's own panel body, so the
+ * rest of the dashboard stays responsive and the widget's dragging and
+ * resizing are unaffected. Determinate progress states the actually reported
+ * received count against the reported total; indeterminate progress states
+ * that no total is reported rather than inventing a percentage. The states
+ * loading, empty, unavailable and failed are visually distinct, and a failed
+ * or unsettled protocol request is never concealed.
+ */
+.loading-overlay
+{
+    font-family: var(--mono);
+    font-size: 12px;
+    color: var(--text-dim);
+    white-space: pre-line;
+    padding: 8px 10px;
+    margin: 6px 0;
+    border: 1px solid var(--border, #444);
+    border-radius: 4px;
+    font-variant-numeric: tabular-nums;
+    word-break: break-word;
+}
+
+.loading-overlay.state-loading.indeterminate
+{
+    animation: loading-pulse 1.2s ease-in-out infinite;
+}
+
+.loading-overlay.state-failed
+{
+    color: var(--error, #e06c75);
+    border-color: var(--error, #e06c75);
+}
+
+@keyframes loading-pulse
+{
+    0%, 100% { opacity: 0.55; }
+    50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce)
+{
+    .loading-overlay.state-loading.indeterminate
+    {
+        animation: none;
+    }
+}
