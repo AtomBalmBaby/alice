@@ -114,8 +114,14 @@ constexpr const char* repetitionCorrectiveInstruction =
 // refused the model's tool call, the model must identify it from the occurrence
 // and retry using a valid declared capability. The occurrence names the rejected
 // tool and its reported reason in the committed instruction payload; this text
-// states the direction. It is committed as a supervisor-authored mission
-// instruction through the existing instruction delivery mechanism.
+// states the direction. When the rejected name is a superseded model-facing
+// reader name (filesystem_read, filesystem.read, source_read, source.read), the
+// committed instruction text extends this direction with its explicit valid
+// replacement (file_read) and advertises native file reading and searching as
+// the preferred mechanisms for source inspection; the payload additionally
+// carries the replacement as its "validReplacement" member. It is committed as
+// a supervisor-authored mission instruction through the existing instruction
+// delivery mechanism.
 constexpr const char* rejectedToolCorrectiveInstruction =
     "The provider rejected one of your tool invocations as malformed or "
     "undeclared. The rejected tool is named in the rejection evidence committed "
@@ -327,7 +333,8 @@ public:
     // establishes a corrective supervisor instruction through the existing
     // mission_instruction delivery mechanism: the instruction identifies the
     // rejected tool and directs the model to retry using a valid declared
-    // capability. Duplicate notifications of the same rejection event are
+    // capability, naming the explicit valid replacement when the rejected name
+    // is superseded. Duplicate notifications of the same rejection event are
     // coalesced and the same outstanding corrective instruction is never
     // injected repeatedly. Nothing is automatically executed or translated:
     // the rejected call is evidence and a recovery direction. The recovery is

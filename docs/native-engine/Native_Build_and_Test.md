@@ -277,12 +277,19 @@ shutdown through its own states.
 ctest --test-dir engine/build --output-on-failure
 ```
 
-Two hundred and fifty-four CTest entries are registered: the two hundred and forty-one
-pre-existing entries described in detail below (which have grown across assignments and
-missions), plus the thirteen Mission 11.7 entries — eleven `engine_project_test` project
-identity, configuration and workspace resolution checks, the
+Three hundred and fifty CTest entries are registered as observed by
+`ctest --test-dir engine/build`: the entries described in detail below, which have grown across
+assignments and missions — including the thirteen Mission 11.7 entries (eleven
+`engine_project_test` project identity, configuration and workspace resolution checks, the
 `web-ws-projects-without-vscode` browser-interface check, and the
-`agent-loop-bash-project-workspace` agent-loop Bash working-directory regression check.
+`agent-loop-bash-project-workspace` agent-loop Bash working-directory regression check), plus the
+six Mission 5 inference-scheduling and delivery-correctness agent-loop entries:
+`agent-loop-slow-provider-single-request`, `agent-loop-multiple-invocations-settle`,
+`agent-loop-pause-preserves-outstanding`, `agent-loop-failed-request-preserves-outstanding`,
+`agent-loop-supervisory-instruction-pending` and `agent-loop-independent-sessions-concurrent`. Each
+Mission 5 entry asserts the actual provider-facing request contents through the real AgentLoop,
+provider connection, tool workers and native capabilities, not internal queue accounting. See
+`docs/bug-reports/2026-12-26-mission5-inference-scheduling-delivery-defect.md`.
 
 - the twelve Assignment 8 `engine_native_capabilities_test` checks, each with its own named
   entry and its own real exit code, covering real write and read with exact Unicode
@@ -384,19 +391,10 @@ ports. The separate-process check starts a genuinely new process over real TCP a
 never binds an interface other than loopback. No check contacts an inference endpoint,
 modifies a firewall or alters production network configuration.
 
-The complete native suite is two hundred and fifty-four entries: the two hundred and
-forty-one pre-existing entries plus the thirteen Mission 11.7 entries — eleven
-`engine_project_test` checks (default permanent configuration, configuration-file and
-command-line precedence, actionable invalid-configuration rejection, explicitly isolated
-engine storage, two distinct worktrees registered, project identity persisted across restart,
-session-to-project association persisted, workspace-relative filesystem operations in both
-projects, bootstrap Bash in the correct project directory, no cross-project working-directory
-contamination, continued access to existing unassociated sessions), the
-`web-ws-projects-without-vscode` browser check, and the
-`agent-loop-bash-project-workspace` agent-loop Bash working-directory regression check (real
-AgentLoop, two project-associated sessions, engine launched from an unrelated working
-directory) — each with its own real exit code. The pre-existing entries are unchanged in
-count and coverage. Every Mission 11.7 configuration, database and workspace lives in an
+The complete suite is three hundred and fifty entries as observed by
+`ctest --test-dir engine/build --output-on-failure`, which reported 100% passed and 0 failed. Every
+Mission 5 inference-scheduling entry described above is included, and the pre-existing entries are
+unchanged in count and coverage. Every Mission 11.7 configuration, database and workspace lives in an
 isolated temporary directory created by the test itself; the operator's real configuration,
 projects and databases are never touched.
 

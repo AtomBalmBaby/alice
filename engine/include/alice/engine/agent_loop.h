@@ -143,6 +143,18 @@ struct AgentStatus
     // Count of arranged outgoing inference requests. Orthogonal accounting.
     std::size_t deliveredRequestCount = 0;
 
+    // The one outstanding inference request identity this session has: queued,
+    // executing or settling. Empty when none stands outstanding. At most one
+    // outstanding inference request per session at a time.
+    std::string outstandingRequestId;
+
+    // Invocation identities included in the request that stands outstanding:
+    // accepted into the outgoing queue while it is queued, executing or
+    // settling, but not yet settled by its committed outcome. Inclusion and
+    // acceptance are not delivery: these obligations stay outstanding until the
+    // outcome event's own evidence names them.
+    std::vector<std::string> includedDeliveryIds;
+
     // The immutable context revision the last arranged request carried.
     std::int64_t lastDeliveredContextRevision = 0;
 
@@ -356,6 +368,19 @@ private:
     // authoritative committed record; restart has an empty set.
     std::unordered_set<std::string> outstandingUserRecordIds_;
     std::unordered_set<std::string> deliveredRequestIds_;
+    // The identities of arranged requests that have not yet been committed as
+    // settled outcomes: queued, executing or settling. At most one identity
+    // stands outstanding per session at a time. An identity is retired only
+    // when the session's authoritative records carry that request's committed
+    // outcome event, so information arriving during an outstanding request
+    // remains pending for the next eligible delivery, and a failed request
+    // never falsely settles an outstanding delivery obligation.
+    std::unordered_set<std::string> arrangedRequestIds_;
+    // Invocation identities included in the one request that stands
+    // outstanding: accepted into the outgoing queue with it, not yet settled by
+    // its committed outcome. Inclusion accounting is retired together with the
+    // request standing and is never retained for a request that has settled.
+    std::unordered_set<std::string> includedDeliveryIds_;
     std::unordered_set<std::string> dispatchedInvocationIds_;
     // Invocations whose work was actually requested: a worker created or work
     // submitted to a persistent worker. Delivery gating reads this set, so a

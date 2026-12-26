@@ -458,6 +458,12 @@ AgentStatus AgentLoop::status() const
     status.interventionReason = interventionReason_;
     status.deliveredRequestCount = deliveredRequestIds_.size();
     status.lastDeliveredContextRevision = lastDeliveredContextRevision_;
+    if (!arrangedRequestIds_.empty())
+        status.outstandingRequestId = *arrangedRequestIds_.begin();
+    // The identities the outstanding request includes while its outcome has
+    // not yet settled: inclusion and acceptance, not delivery.
+    status.includedDeliveryIds.assign(includedDeliveryIds_.begin(),
+                                    includedDeliveryIds_.end());
     status.reasoningBudgetTokens = reasoningBudgetTokens_;
 
     // The wall-clock time outstanding ages are measured against: a durable
@@ -865,14 +871,33 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
         }
         else if (record.kind == session::recordEvent)
         {
+            // The committed outcome settles this request's outstanding
+            // delivery standing: the identity stops gating the next request
+            // construction. Whether its tool-result obligations were actually
+            // delivered is accounted separately below, from the outcome's own
+            // delivery evidence. A failed outcome retires only the request
+            // standing; it never settles the obligations it carried.
+            arrangedRequestIds_.erase(record.requestId);
             json::Document payloadDocument;
             std::string parseMessage;
+            bool succeeded = false;
 
             if (json::Document::parse(record.payload, payloadDocument, parseMessage))
             {
-                const json::Node* delivered = payloadDocument.root().member("deliveredToolResultIds");
+                const json::Node& root = payloadDocument.root();
 
-                if (delivered != nullptr && delivered->isArray())
+                if (const json::Node* success = root.member("succeeded"))
+                    readNodeBoolean(*success, succeeded);
+
+                // Inclusion in a constructed request and acceptance into the
+                // outgoing queue are not delivery. Only a succeeded outcome's
+                // own delivery evidence settles the obligations that request
+                // carried; a failed outcome retires the request standing and
+                // leaves every obligation it carried outstanding for the next
+                // eligible delivery boundary.
+                const json::Node* delivered = root.member("deliveredToolResultIds");
+
+                if (succeeded && delivered != nullptr && delivered->isArray())
                 {
                     for (const json::Node& entry : delivered->children())
                     {
@@ -895,6 +920,12 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
                     }
                 }
             }
+
+            // At most one request stands outstanding per session, so retiring
+            // it also retires the identities it included: inclusion accounting
+            // is never retained for a request that has settled.
+            if (arrangedRequestIds_.empty())
+                includedDeliveryIds_.clear();
 
         }
     }
@@ -1010,9 +1041,19 @@ bool AgentLoop::deliveryReady() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    // One outstanding inference request per session: while an arranged request
+    // is queued, executing or settling, no further request is constructed.
+    // The next request waits for that settlement, and every eligible
+    // information committed in the meantime — operator directions, completed
+    // tool results and supervisory instructions — is collected and delivered
+    // together through the ordinary path at the next eligible delivery
+    // boundary.
+    if (!arrangedRequestIds_.empty())
+        return false;
+
     // A dispatched invocation whose result is not yet committed must not be
     // followed by a request before its necessary tool result is available.
-        for (const std::string& invocationId : dispatchedForExecution_)
+    for (const std::string& invocationId : dispatchedForExecution_)
         if (knownResultInvocations_.count(invocationId) == 0)
             return false;
 
@@ -1186,20 +1227,18 @@ void AgentLoop::arrangeDelivery()
         std::lock_guard<std::mutex> lock(mutex_);
 
         deliveredRequestIds_.insert(requestId);
-
-        // Only the tool-result identities actually present in this request are
-        // settled. A result omitted by context projection or operator withhold
-        // remains an outstanding or withheld obligation.
-        for (const std::string& invocationId : deliveredResultIds)
-        {
-            settledDeliveredResultIds_.insert(invocationId);
-
-            const auto disposition = pendingDispositions_.find(invocationId);
-            if (disposition == pendingDispositions_.end() ||
-                disposition->second == PendingDisposition::Send ||
-                disposition->second == PendingDisposition::Undecided)
-                deliveredResults_.insert(invocationId);
-        }
+        // The request is accepted into the outgoing queue: it stands outstanding
+        // until its committed outcome event retires it, so no further request
+        // is constructed for this session before that settlement is observed.
+        arrangedRequestIds_.insert(requestId);
+        // Acceptance into the outgoing queue records inclusion, not delivery:
+        // these identities are the information this request carries while it
+        // stands outstanding. Their delivery obligations are settled only by
+        // that request's committed outcome evidence, so a request that fails or
+        // is refused never falsely settles what it carried.
+        includedDeliveryIds_.clear();
+        includedDeliveryIds_.insert(deliveredResultIds.begin(),
+                                    deliveredResultIds.end());
 
     }
     else if (submission == queue::QueueSubmission::Refused)

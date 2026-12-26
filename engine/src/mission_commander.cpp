@@ -10,6 +10,8 @@
 
 #include <chrono>
 #include <optional>
+#include <string_view>
+#include <unordered_map>
 
 #include "alice/engine/json.h"
 
@@ -43,6 +45,27 @@ std::uint64_t currentMillis()
     return static_cast<std::uint64_t>(
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
+}
+
+// The superseded model-facing reader names and their valid replacements. The
+// filesystem reader (filesystem_read / filesystem.read) and the source reader
+// (source_read / source.read) were superseded by the one authoritative native
+// file-reading capability offered as file_read / file.read; no implementation
+// exists under the superseded names, so a provider rejection of one of them is
+// corrected by naming its replacement explicitly. This table is that statement;
+// historical records keep their original names untouched.
+std::string validReplacementForTool(std::string_view functionName)
+{
+    static const std::unordered_map<std::string, std::string> replacements = {
+        { "filesystem_read", "file_read" },
+        { "filesystem.read", "file_read" },
+        { "source_read", "file_read" },
+        { "source.read", "file_read" }
+    };
+
+    const auto found = replacements.find(std::string(functionName));
+
+    return found == replacements.end() ? std::string() : found->second;
 }
 
 }
@@ -1451,6 +1474,13 @@ void MissionCommander::settleCorrectiveInstructions()
     payload.setMember("cause", protocol::Value::text(correctiveReason_));
     payload.setMember("obligationId", protocol::Value::text(correctiveId_));
 
+    // A superseded rejected name names its valid replacement explicitly, so
+    // the committed evidence and instruction carry the replacement direction
+    // rather than only the rejection fact.
+    const std::string replacement = rejectedTool
+        ? validReplacementForTool(correctiveFunctionName_)
+        : std::string();
+
     if (rejectedTool)
     {
         payload.setMember("eventId", protocol::Value::text(correctiveEventId_));
@@ -1459,12 +1489,29 @@ void MissionCommander::settleCorrectiveInstructions()
 
         if (!correctiveArguments_.empty())
             payload.setMember("arguments", protocol::Value::text(correctiveArguments_));
+
+        if (!replacement.empty())
+            payload.setMember("validReplacement", protocol::Value::text(replacement));
     }
+
+    // The committed instruction text. A superseded rejected name extends the
+    // generic recovery direction with its explicit valid replacement and the
+    // advertised preferred source-inspection capabilities, so the model
+    // receives the replacement instead of only the rejection fact.
+    std::string correctiveText = rejectedTool
+        ? std::string(rejectedToolCorrectiveInstruction)
+        : std::string(repetitionCorrectiveInstruction);
+
+    if (!replacement.empty())
+        correctiveText += " The rejected tool \"" + correctiveFunctionName_
+            + "\" is a superseded name with no implementation. Its valid replacement is \""
+            + replacement + "\", declared in the current tool list. Native file reading and "
+              "searching are the preferred mechanisms for source inspection: file_read reads "
+              "files and file_search searches them.";
 
     correctiveSubmission_ = store_->appendRecord(sessionId_, correctiveId_,
         session::recordMissionInstruction, supervisorRole, "", "",
-        rejectedTool ? rejectedToolCorrectiveInstruction : repetitionCorrectiveInstruction,
-        payload.serialize(), correctiveOwner_);
+        correctiveText, payload.serialize(), correctiveOwner_);
 
     correctiveSubmitted_ = correctiveSubmission_.submitted();
 

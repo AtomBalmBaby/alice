@@ -682,6 +682,12 @@ set(AGENT_LOOP_CHECKS
     agent-loop-restart-recovery
     agent-loop-incomplete-tool-call
     agent-loop-failed-request
+    agent-loop-slow-provider-single-request
+    agent-loop-multiple-invocations-settle
+    agent-loop-pause-preserves-outstanding
+    agent-loop-failed-request-preserves-outstanding
+    agent-loop-supervisory-instruction-pending
+    agent-loop-independent-sessions-concurrent
     agent-loop-request-identity-uniqueness
     agent-loop-existing-session-instruction
     agent-loop-recovery-cycle

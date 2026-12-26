@@ -4289,7 +4289,8 @@ const protocol::CapabilityDeclaration& NativeFileReadCapability::declaration() c
             "path, whole-document content fingerprint, total line count and the actual returned "
             "line range. Omit start_line and end_line to read the whole file; supply them for an "
             "inclusive range. Truncation, invalid ranges, missing files and other read failures "
-            "are reported truthfully with actionable guidance. Example: "
+            "are reported truthfully with actionable guidance. Native file reading is the "
+            "preferred mechanism for source inspection. Example: "
             "{\"path\":\"src/app.py\",\"start_line\":10,\"end_line\":30}.",
             "file_read",
             {
@@ -5750,6 +5751,7 @@ const protocol::CapabilityDeclaration& NativeFileSearchCapability::declaration()
             "selects case-sensitive literal matching (default true), glob filters filenames, "
             "context_lines captures surrounding lines, limit bounds the result count and "
             "after_line continues a previous result without repeating the whole search. "
+            "Native file searching is the preferred mechanism for source discovery. "
             "Example: {\"path\":\"engine/src\",\"pattern\":\"TODO\",\"glob\":\"*.cpp\"}.",
             "file_search",
             {

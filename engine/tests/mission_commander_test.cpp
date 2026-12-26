@@ -2650,9 +2650,36 @@ void checkRejectedToolCorrective()
     require(fixture.waitForRecordCount(sessionId, recordMissionInstruction, 3, 10000),
             "the corrective instruction is established with auto-continue enabled");
 
-    require(fixture.notifyCount("rejected-tool-call") == 5,
+    // A superseded rejected name: the corrective instruction explicitly names
+    // its valid replacement in the instruction text and carries it in the
+    // committed payload, so the model receives the replacement direction.
+    commander->observeRejectedToolCall(occurrenceFor("call-rej-4", "filesystem_read", "call-rej-4",
+                                                    "the function is not declared",
+                                                    "{\"path\":\"notes.txt\"}", 6000));
+
+    require(fixture.waitForRecordCount(sessionId, recordMissionInstruction, 4, 10000),
+            "the superseded rejection establishes its own corrective instruction");
+
+    bool supersededInstructionFound = false;
+
+    for (const SessionRecord& record : fixture.recordsOf(sessionId, recordMissionInstruction))
+    {
+        if (record.payload.find("\"functionName\":\"filesystem_read\"") != std::string::npos)
+        {
+            supersededInstructionFound = true;
+            require(record.content.find("file_read") != std::string::npos
+                        && record.content.find("superseded") != std::string::npos,
+                    "the superseded rejection names its valid replacement explicitly");
+            require(record.payload.find("\"validReplacement\":\"file_read\"") != std::string::npos,
+                    "the committed payload carries the valid replacement");
+        }
+    }
+
+    require(supersededInstructionFound, "the superseded rejection's corrective instruction was committed");
+
+    require(fixture.notifyCount("rejected-tool-call") == 6,
             "every occurrence — including each coalesced duplicate — was published");
-    require(fixture.notifyCount("corrective-instruction-established") == 3,
+    require(fixture.notifyCount("corrective-instruction-established") == 4,
             "exactly one establishment notification per rejection event");
 
     const CommanderStatus status = commander->status();
@@ -2677,10 +2704,10 @@ void checkRejectedToolCorrective()
         }
     }
 
-    require(observedCount == 3, "each distinct rejection occurrence is recorded");
+    require(observedCount == 4, "each distinct rejection occurrence is recorded");
     require(coalescedCount == 2, "each duplicate notification is recorded as coalesced");
-    require(establishedCount == 3, "each establishment is recorded");
-    require(rejectedProvenanceCount == 3,
+    require(establishedCount == 4, "each establishment is recorded");
+    require(rejectedProvenanceCount == 4,
             "each establishment is recorded under its own rejected-tool-call provenance");
 
     // The intervention establishes no continuation obligation and no
