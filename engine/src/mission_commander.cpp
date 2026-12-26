@@ -2,18 +2,18 @@
 // The Mission Commander (Mission 13.2).
 //
 // An independent registered state machine evaluating and establishing
-// continuation obligations. See engine/include/moriarty/engine/mission_commander.h
+// continuation obligations. See engine/include/alice/engine/mission_commander.h
 // for the governing contract.
 //
 
-#include "moriarty/engine/mission_commander.h"
+#include "alice/engine/mission_commander.h"
 
 #include <chrono>
 #include <optional>
 
-#include "moriarty/engine/json.h"
+#include "alice/engine/json.h"
 
-namespace moriarty::engine::commander
+namespace alice::engine::commander
 {
 
 bool MissionCommanderSettings::validate(std::string& message) const
@@ -1627,7 +1627,7 @@ void MissionCommander::execute()
 // The model-facing mission capability.
 // ---------------------------------------------------------------------------
 
-namespace moriarty::engine::capabilities
+namespace alice::engine::capabilities
 {
 
 NativeMissionCapability::NativeMissionCapability(commander::MissionCommanderRegistry* commanders)

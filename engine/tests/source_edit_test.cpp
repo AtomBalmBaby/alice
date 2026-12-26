@@ -25,26 +25,26 @@
 #include <thread>
 #include <unistd.h>
 
-#include "moriarty/engine/database.h"
-#include "moriarty/engine/json.h"
-#include "moriarty/engine/model_tool_adapter.h"
-#include "moriarty/engine/native_capabilities.h"
-#include "moriarty/engine/project_registry.h"
-#include "moriarty/engine/protocol.h"
-#include "moriarty/engine/protocol_capabilities.h"
-#include "moriarty/engine/session.h"
-#include "moriarty/engine/sqlite.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/database.h"
+#include "alice/engine/json.h"
+#include "alice/engine/model_tool_adapter.h"
+#include "alice/engine/native_capabilities.h"
+#include "alice/engine/project_registry.h"
+#include "alice/engine/protocol.h"
+#include "alice/engine/protocol_capabilities.h"
+#include "alice/engine/session.h"
+#include "alice/engine/sqlite.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::protocol;
-using namespace moriarty::engine::capabilities;
-using namespace moriarty::engine::projects;
-using namespace moriarty::engine::inference;
-using namespace moriarty::engine::database;
-using namespace moriarty::engine::session;
-using namespace moriarty::engine::sqlite;
+using namespace alice::engine;
+using namespace alice::engine::protocol;
+using namespace alice::engine::capabilities;
+using namespace alice::engine::projects;
+using namespace alice::engine::inference;
+using namespace alice::engine::database;
+using namespace alice::engine::session;
+using namespace alice::engine::sqlite;
 
 namespace
 {
@@ -87,7 +87,7 @@ bool progressUntil(StateMachineList& machines, const std::function<bool()>& cond
 std::string isolatedRoot()
 {
     const std::string pattern =
-        (std::filesystem::temp_directory_path() / "moriarty-source-edit-XXXXXX").string();
+        (std::filesystem::temp_directory_path() / "alice-source-edit-XXXXXX").string();
 
     std::string buffer = pattern;
     char* created = ::mkdtemp(&buffer[0]);
@@ -142,7 +142,7 @@ bool directoryHasTemporaryFile(const std::string& root)
 
     for (const std::filesystem::directory_entry& entry :
          std::filesystem::directory_iterator(root, ignored))
-        if (entry.path().filename().string().find(".moriarty-source-edit-") != std::string::npos)
+        if (entry.path().filename().string().find(".alice-source-edit-") != std::string::npos)
             return true;
 
     return false;

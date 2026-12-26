@@ -16,8 +16,8 @@
 // indefinitely.
 //
 
-const AUTOSCROLL_STORAGE_KEY = "moriarty-autoscroll";
-const SYSTEM_EVENTS_STORAGE_KEY = "moriarty-show-system-events";
+const AUTOSCROLL_STORAGE_KEY = "alice-autoscroll";
+const SYSTEM_EVENTS_STORAGE_KEY = "alice-show-system-events";
 
 const KIND_LABELS =
 {

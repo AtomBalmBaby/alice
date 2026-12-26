@@ -12,9 +12,9 @@
 // machines and never blocks the processing context.
 //
 
-#include "moriarty/engine/native_capabilities.h"
-#include "moriarty/engine/process_execution.h"
-#include "moriarty/engine/text_sanitize.h"
+#include "alice/engine/native_capabilities.h"
+#include "alice/engine/process_execution.h"
+#include "alice/engine/text_sanitize.h"
 #include <fstream>
 
 #include <atomic>
@@ -35,7 +35,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-namespace moriarty::engine::capabilities
+namespace alice::engine::capabilities
 {
 
 namespace
@@ -290,13 +290,13 @@ std::string FilesystemWorker::describeState(StateValue value) const
         case filesystem::SETTLE:
             return "filesystem:SETTLE";
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
             return "system:SHUTDOWN";
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
             return "system:ERROR";
 
-        case moriarty::engine::system::FINISHED:
+        case alice::engine::system::FINISHED:
             return "system:FINISHED";
 
         default:
@@ -872,12 +872,12 @@ void FilesystemWorker::execute()
         {
             settle(outcome_);
 
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
         {
             // Shutdown does not relieve an execution of settling its responsibilities.
             if (!settled_)
@@ -894,7 +894,7 @@ void FilesystemWorker::execute()
 
         break;
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
         {
             if (!settled_)
             {
@@ -912,7 +912,7 @@ void FilesystemWorker::execute()
 
         default:
         {
-            state = moriarty::engine::system::ERROR;
+            state = alice::engine::system::ERROR;
         }
 
         break;
@@ -1263,13 +1263,13 @@ std::string BashExecutionWorker::describeState(StateValue value) const
         case bashExecution::SETTLE:
             return "settle: reporting the known outcome and releasing owned resources";
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
             return "shutdown";
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
             return "error";
 
-        case moriarty::engine::system::FINISHED:
+        case alice::engine::system::FINISHED:
             return "finished";
 
         default:
@@ -1500,12 +1500,12 @@ void BashExecutionWorker::execute()
 
             settle(settledOutcome);
 
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
         {
             // Shutdown does not relieve an execution of settling its
             // responsibilities.
@@ -1526,12 +1526,12 @@ void BashExecutionWorker::execute()
                 settle(settledOutcome);
             }
 
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
         {
             if (!settled_)
             {
@@ -1546,14 +1546,14 @@ void BashExecutionWorker::execute()
                 settle(settledOutcome);
             }
 
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
         default:
         {
-            state = moriarty::engine::system::ERROR;
+            state = alice::engine::system::ERROR;
         }
 
         break;
@@ -2739,7 +2739,7 @@ bool writeAtomically(const std::string& path, const std::string& content, std::s
 {
     message.clear();
 
-    const std::string temporary = path + ".moriarty-source-edit-" +
+    const std::string temporary = path + ".alice-source-edit-" +
         std::to_string(static_cast<unsigned long>(::getpid())) + "-" +
         std::to_string(temporarySequence.fetch_add(1));
 
@@ -2887,13 +2887,13 @@ std::string SourceEditWorker::describeState(StateValue value) const
         case sourceEdit::SETTLE:
             return "source:SETTLE";
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
             return "system:SHUTDOWN";
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
             return "system:ERROR";
 
-        case moriarty::engine::system::FINISHED:
+        case alice::engine::system::FINISHED:
             return "system:FINISHED";
 
         default:
@@ -3667,12 +3667,12 @@ void SourceEditWorker::execute()
         {
             settle(outcome_);
 
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
         {
             // Shutdown does not relieve an execution of settling its
             // responsibilities.
@@ -3689,7 +3689,7 @@ void SourceEditWorker::execute()
 
         break;
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
         {
             if (!settled_)
             {
@@ -3706,7 +3706,7 @@ void SourceEditWorker::execute()
 
         default:
         {
-            state = moriarty::engine::system::ERROR;
+            state = alice::engine::system::ERROR;
         }
 
         break;
@@ -4285,7 +4285,7 @@ std::string gitProjectSnapshot(const std::string& root)
         {
             if (error) break;
             const std::string name = entry.path().filename().string();
-            if (name == ".moriarty") continue;
+            if (name == ".alice") continue;
             const bool gitMetadata = name == ".git" || entry.path().string().find("/.git/") != std::string::npos;
             if (name == ".git" && entry.is_regular_file())
             {

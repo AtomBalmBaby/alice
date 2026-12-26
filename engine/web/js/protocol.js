@@ -114,7 +114,7 @@ function frameMessage(payloadText)
 //
 class ProtocolClient
 {
-    constructor(participant = "moriarty-browser")
+    constructor(participant = "alice-browser")
     {
         this.participant = participant;
         this.socket = null;

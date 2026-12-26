@@ -19,19 +19,19 @@
 #include <thread>
 #include <vector>
 
-#include "moriarty/engine/configuration.h"
-#include "moriarty/engine/configuration_loader.h"
-#include "moriarty/engine/diagnostic.h"
-#include "moriarty/engine/provider_configuration.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/configuration.h"
+#include "alice/engine/configuration_loader.h"
+#include "alice/engine/diagnostic.h"
+#include "alice/engine/provider_configuration.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 
-#ifndef MORIARTY_ENGINE_FIXTURE_DIR
-#define MORIARTY_ENGINE_FIXTURE_DIR "engine/tests/fixtures"
+#ifndef ALICE_ENGINE_FIXTURE_DIR
+#define ALICE_ENGINE_FIXTURE_DIR "engine/tests/fixtures"
 #endif
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::configuration;
+using namespace alice::engine;
+using namespace alice::engine::configuration;
 
 namespace
 {
@@ -56,7 +56,7 @@ constexpr std::size_t settlementPassLimit = 2000;
 
 std::string fixturePath(const std::string& name)
 {
-    return std::string(MORIARTY_ENGINE_FIXTURE_DIR) + "/" + name;
+    return std::string(ALICE_ENGINE_FIXTURE_DIR) + "/" + name;
 }
 
 namespace fixture

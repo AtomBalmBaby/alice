@@ -9,11 +9,11 @@
 // specification's own multi-line data rule.
 //
 
-#include "moriarty/engine/sse_parser.h"
+#include "alice/engine/sse_parser.h"
 
 #include <string_view>
 
-namespace moriarty::engine::sse
+namespace alice::engine::sse
 {
 
 SseParser::SseParser(std::size_t maximumPendingBytes)

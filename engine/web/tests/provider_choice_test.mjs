@@ -162,8 +162,8 @@ test("the single usable provider is selected and its models are discovered autom
     assert.equal(selectedOptionValue(modelSelect(dom)), "gpt-4o-mini");
 
     // The choice is remembered as an interface preference.
-    assert.equal(dom.storage.getItem("moriarty-provider"), "primary");
-    assert.deepEqual(JSON.parse(dom.storage.getItem("moriarty-models")), { primary: "gpt-4o-mini" });
+    assert.equal(dom.storage.getItem("alice-provider"), "primary");
+    assert.deepEqual(JSON.parse(dom.storage.getItem("alice-models")), { primary: "gpt-4o-mini" });
 });
 
 test("the chosen provider is remembered across a reload", async () =>
@@ -180,7 +180,7 @@ test("the chosen provider is remembered across a reload", async () =>
     // The operator chooses the other provider.
     chooseProvider(first.dom, "secondary");
     assert.equal(first.app.state.selectedProvider, "secondary");
-    assert.equal(first.storage.getItem("moriarty-provider"), "secondary");
+    assert.equal(first.storage.getItem("alice-provider"), "secondary");
 
     // A reload builds a new interface over the same stored preferences.
     const reloaded = createHarness(configuration, first.storage);
@@ -222,7 +222,7 @@ test("a remembered model belongs to the provider it was chosen for", async () =>
     assert.equal(app.state.selectedProvider, "other");
     assert.equal(app.state.selectedModel, "claSon");
 
-    const remembered = JSON.parse(dom.storage.getItem("moriarty-models"));
+    const remembered = JSON.parse(dom.storage.getItem("alice-models"));
     assert.equal(remembered.primary, "gpt-4o-mini");
     assert.equal(remembered.other, "claSon");
 
@@ -250,7 +250,7 @@ test("several usable providers produce no invented selection", async () =>
     // Nothing is chosen on the operator's behalf; the engine's default role stands.
     assert.equal(app.state.selectedProvider, "");
     assert.equal(selectedOptionValue(providerSelect(dom)), "");
-    assert.equal(dom.storage.getItem("moriarty-provider"), null);
+    assert.equal(dom.storage.getItem("alice-provider"), null);
 
     // Discovery still runs for the default role, which the capability resolves
     // to the intent-role entry, whose configured model is then chosen.
@@ -261,8 +261,8 @@ test("several usable providers produce no invented selection", async () =>
 test("a corrupt stored preference is discarded, never accommodated", async () =>
 {
     const storage = createStorage();
-    storage.setItem("moriarty-models", "not json");
-    storage.setItem("moriarty-provider", "primary");
+    storage.setItem("alice-models", "not json");
+    storage.setItem("alice-provider", "primary");
 
     const configuration = [entry("primary", "gpt-4o", [{ id: "gpt-4o" }, { id: "gpt-4o-mini" }])];
     const { dom, app } = createHarness(configuration, storage);
@@ -273,7 +273,7 @@ test("a corrupt stored preference is discarded, never accommodated", async () =>
     // The remembered provider survives; the corrupt model preference is dropped.
     assert.equal(app.state.selectedProvider, "primary");
     assert.equal(app.state.selectedModel, "gpt-4o");
-    assert.equal(dom.storage.getItem("moriarty-provider"), "primary");
+    assert.equal(dom.storage.getItem("alice-provider"), "primary");
 });
 
 test("no configuration discovers nothing and reports absence", async () =>

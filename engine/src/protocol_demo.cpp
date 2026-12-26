@@ -19,13 +19,13 @@
 
 #include <unistd.h>
 
-#include "moriarty/engine/diagnostic.h"
-#include "moriarty/engine/protocol_session.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/tcp_transport.h"
+#include "alice/engine/diagnostic.h"
+#include "alice/engine/protocol_session.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/tcp_transport.h"
 
-namespace moriarty::engine::protocol
+namespace alice::engine::protocol
 {
 
 namespace
@@ -352,7 +352,7 @@ transport::ConnectionFactory protocolSessionFactory(const std::shared_ptr<Protoc
 
 int runProtocolDemonstration(const ProtocolDemonstrationPaths& paths)
 {
-    std::cout << "Moriarty native engine development build\n";
+    std::cout << "Alice native engine development build\n";
     std::cout << "Assignment 7: universal communication protocol demonstration\n";
     std::cout << '\n';
     std::cout << "SYNTHETIC DEMONSTRATION. The only exposed capability is the labelled demo\n";
@@ -387,9 +387,9 @@ int runProtocolDemonstration(const ProtocolDemonstrationPaths& paths)
     auto listener = machines.create<transport::TcpListener>(transportSettings, machines, directory,
                                         readiness, protocolSessionFactory(context));
 
-    moriarty::engine::EngineIdentity identity;
-    identity.id = "moriarty-native-engine";
-    identity.build = "Moriarty native engine development build";
+    alice::engine::EngineIdentity identity;
+    identity.id = "alice-native-engine";
+    identity.build = "Alice native engine development build";
     identity.processId = static_cast<int>(::getpid());
     identity.startedAt = std::chrono::steady_clock::now();
     identity.syntheticWorkload = true;
@@ -397,7 +397,7 @@ int runProtocolDemonstration(const ProtocolDemonstrationPaths& paths)
     // The diagnostic state machine publishes through the protocol hub, so records reach
     // subscribed participants over the connection. The existing diagnostic subsystem and
     // its record contract are reused unchanged; no second diagnostic subsystem exists.
-    auto diagnostics = machines.create<moriarty::engine::diagnostics::EngineDiagnostics>(
+    auto diagnostics = machines.create<alice::engine::diagnostics::EngineDiagnostics>(
         machines, identity, &context->diagnostics(), paths.diagnosticInterval);
 
     ::signal(SIGINT, requestProtocolShutdown);
@@ -420,8 +420,8 @@ int runProtocolDemonstration(const ProtocolDemonstrationPaths& paths)
         {
             stopping = true;
             std::cout << "SYNTHETIC: graceful shutdown requested; instances settle.\n";
-            listener->requestState(moriarty::engine::system::SHUTDOWN);
-            diagnostics->requestState(moriarty::engine::system::SHUTDOWN);
+            listener->requestState(alice::engine::system::SHUTDOWN);
+            diagnostics->requestState(alice::engine::system::SHUTDOWN);
 
             // Every admitted session is asked to settle as well. Closing the listening
             // socket does not settle an established connection, so without this the
@@ -433,7 +433,7 @@ int runProtocolDemonstration(const ProtocolDemonstrationPaths& paths)
                 const std::shared_ptr<transport::TcpConnection> connection = directory->tryAcquire(status.id);
 
                 if (connection)
-                    connection->requestState(moriarty::engine::system::SHUTDOWN);
+                    connection->requestState(alice::engine::system::SHUTDOWN);
             }
         }
 

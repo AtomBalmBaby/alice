@@ -523,7 +523,7 @@ test("the supervisor continuation obligation is hidden when show system events i
 test("the supervisor continuation obligation is shown when show system events is on", () =>
 {
     const storage = createStorage();
-    storage.setItem("moriarty-show-system-events", "on");
+    storage.setItem("alice-show-system-events", "on");
 
     const dom = createDom(storage);
     dom.panel("conversation-body");

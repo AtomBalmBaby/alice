@@ -9,14 +9,14 @@
 #include <vector>
 
 #include "demo_state_machines.h"
-#include "moriarty/engine/configuration.h"
-#include "moriarty/engine/configuration_loader.h"
-#include "moriarty/engine/database.h"
-#include "moriarty/engine/sqlite.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/configuration.h"
+#include "alice/engine/configuration_loader.h"
+#include "alice/engine/database.h"
+#include "alice/engine/sqlite.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 namespace
@@ -64,7 +64,7 @@ bool driveToReadiness(StateMachineList& machines, database::DatabaseSubsystem& s
             previousState = name;
         }
 
-        if (current == database::db::READY || current == moriarty::engine::system::FINISHED)
+        if (current == database::db::READY || current == alice::engine::system::FINISHED)
             return current == database::db::READY;
 
         std::this_thread::yield();
@@ -169,7 +169,7 @@ bool submitCountByLabel(DatabaseScope& scope, const std::string& scopeLabel,
 
 int runDatabaseDemonstration(const DatabaseDemoPaths& paths)
 {
-    std::cout << "Moriarty native engine development build\n";
+    std::cout << "Alice native engine development build\n";
     std::cout << "Assignment 4: SQLite infrastructure and database scopes\n";
     std::cout << '\n';
     std::cout << "This demonstration uses actual SQLite databases and actual native state\n";
@@ -184,7 +184,7 @@ int runDatabaseDemonstration(const DatabaseDemoPaths& paths)
     configuration::ConfigurationStore configurationStore;
 
     const std::string configPath = paths.engineConfiguration.empty()
-        ? std::string(MORIARTY_ENGINE_FIXTURE_DIR) + "/engine.json"
+        ? std::string(ALICE_ENGINE_FIXTURE_DIR) + "/engine.json"
         : paths.engineConfiguration;
 
     auto engineConfiguration = std::make_shared<configuration::Configuration>();
@@ -215,7 +215,7 @@ int runDatabaseDemonstration(const DatabaseDemoPaths& paths)
         // The fixture names no storage root, so an isolated temporary root is
         // used. A named root or a configured database.storageRoot is honoured.
         storageRoot = (settings.storageRoot == database::DatabaseSettings::defaultStorageRoot)
-            ? std::string("/tmp/moriarty-native-engine-database-demo")
+            ? std::string("/tmp/alice-native-engine-database-demo")
             : settings.storageRoot;
     }
 
@@ -610,7 +610,7 @@ int runDatabaseDemonstration(const DatabaseDemoPaths& paths)
     // --- Step 7: graceful database shutdown ----------------------------------
     std::cout << "--- 7. graceful shutdown ---\n";
 
-    subsystem->requestState(moriarty::engine::system::SHUTDOWN);
+    subsystem->requestState(alice::engine::system::SHUTDOWN);
 
     std::size_t shutdownPasses = 0;
     while (machines.registeredCount() > 0 && shutdownPasses < readinessPassLimit)
@@ -670,7 +670,7 @@ int runDatabaseDemonstration(const DatabaseDemoPaths& paths)
     std::cout << "after reopening: rolled-back-row absent: "
               << (recoveredRolledBack == 0 ? "yes" : "no") << '\n';
 
-    reopened->requestState(moriarty::engine::system::SHUTDOWN);
+    reopened->requestState(alice::engine::system::SHUTDOWN);
     while (machines.registeredCount() > 0 && shutdownPasses < readinessPassLimit)
     {
         machines.processOnce();

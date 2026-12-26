@@ -21,12 +21,12 @@
 #include <string>
 #include <thread>
 
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/threaded_registry.h"
-#include "moriarty/engine/tool_workers.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/threaded_registry.h"
+#include "alice/engine/tool_workers.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::workers;
+using namespace alice::engine;
+using namespace alice::engine::workers;
 
 namespace
 {

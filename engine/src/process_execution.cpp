@@ -8,8 +8,8 @@
 // neither implements process execution itself.
 //
 
-#include "moriarty/engine/process_execution.h"
-#include "moriarty/engine/text_sanitize.h"
+#include "alice/engine/process_execution.h"
+#include "alice/engine/text_sanitize.h"
 
 #include <fcntl.h>
 #include <signal.h>
@@ -20,7 +20,7 @@
 #include <cerrno>
 #include <cstring>
 
-namespace moriarty::engine::execution
+namespace alice::engine::execution
 {
 
 // The size of one read increment. It bounds transferChunkBytes, which may ask

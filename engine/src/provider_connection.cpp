@@ -9,11 +9,11 @@
 // interpretation; network work runs in the driver's own isolated context.
 //
 
-#include "moriarty/engine/provider_connection.h"
+#include "alice/engine/provider_connection.h"
 
 #include <chrono>
 
-namespace moriarty::engine::connection
+namespace alice::engine::connection
 {
 
 namespace

@@ -2,11 +2,11 @@
 // The committed-change notification bridge implementation (Mission 12).
 //
 
-#include "moriarty/engine/session_commit_notifier.h"
+#include "alice/engine/session_commit_notifier.h"
 
 #include <unordered_map>
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 SessionCommitNotifier::SessionCommitNotifier(notifications::ChangeDispatcher& dispatcher,

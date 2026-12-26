@@ -1,13 +1,13 @@
-# Moriarty Universal Communication Protocol
+# Alice Universal Communication Protocol
 
-This is the authoritative protocol specification for the Moriarty native engine and its
+This is the authoritative protocol specification for the Alice native engine and its
 TypeScript counterpart. It is the shared authority for both implementations, and
 `fixtures/golden-vectors.json` proves that both interpret the same bytes identically rather
 than letting either define the layout by asserting its own output.
 
 Implementations:
 
-- Native C++: `engine/include/moriarty/engine/protocol.h`,
+- Native C++: `engine/include/alice/engine/protocol.h`,
   `engine/src/protocol.cpp`, `engine/src/protocol_capabilities.cpp`,
   `engine/src/protocol_session.cpp`.
 - TypeScript: `src/native-protocol/frame.ts`, `messages.ts`, `capabilities.ts`, `client.ts`.
@@ -27,7 +27,7 @@ These layers are independent and are never conflated:
 7. **Capability implementations** — ordinary handlers in any language.
 
 TCP is one transport. JSON is one message representation. Conventional JSON function calling
-is one model-facing invocation interface, and Moriarty hierarchical invocation is another.
+is one model-facing invocation interface, and Alice hierarchical invocation is another.
 None of these defines the underlying capability implementation. JSON network encoding is not
 JSON model tool calling, and JSON-RPC is not the internal architectural authority merely
 because some existing providers or capabilities use it.
@@ -141,7 +141,7 @@ capabilities, remotely registered capabilities, bridged TypeScript capabilities 
 capabilities. A simple capability leaves `resources` empty, so it need not implement resource
 semantics unnecessarily. Hierarchical semantics are not reduced to flat JSON function names.
 
-Concepts are reused from the existing Moriarty hierarchical registry — namespace, resource,
+Concepts are reused from the existing Alice hierarchical registry — namespace, resource,
 selector, operation, parameter type, required/optional, default and result contract — without
 reproducing its implementation.
 

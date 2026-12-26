@@ -21,13 +21,13 @@
 #include <utility>
 #include <vector>
 
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 
 // The common infrastructure vocabulary is brought into scope so state values
 // are written as `system::ERROR` and implementation states as `probe::WAIT`,
 // exactly as the native coding conventions write them.
-using namespace moriarty::engine;
+using namespace alice::engine;
 
 namespace fixture
 {

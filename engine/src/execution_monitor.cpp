@@ -9,8 +9,8 @@
 // never settles is reported once to the Mission Commander.
 //
 
-#include "moriarty/engine/execution_monitor.h"
-#include "moriarty/engine/database.h"
+#include "alice/engine/execution_monitor.h"
+#include "alice/engine/database.h"
 
 // The two dispositions of an unrecoverable invocation. They are never collapsed
 // into one: a confirmed cancellation whose result never committed is a settlement
@@ -19,9 +19,9 @@
 // committed for it.
 constexpr const char* dispositionCancellationUnsettled = "cancellation-unsettled";
 constexpr const char* dispositionOutcomeUnknown = "outcome-unknown";
-#include "moriarty/engine/json.h"
+#include "alice/engine/json.h"
 
-namespace moriarty::engine::execution
+namespace alice::engine::execution
 {
 
 ExecutionDeadlineMonitor::ExecutionDeadlineMonitor(
@@ -61,7 +61,7 @@ std::string ExecutionDeadlineMonitor::describeState(StateValue value) const
             return "evaluate: measuring outstanding invocations against their deadlines";
         case monitor::SHUTDOWN:
             return "shutdown";
-        case moriarty::engine::system::FINISHED:
+        case alice::engine::system::FINISHED:
             return "finished";
         default:
             return "unknown";
@@ -334,21 +334,21 @@ void ExecutionDeadlineMonitor::execute()
 
         case monitor::SHUTDOWN:
         {
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
         {
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
         default:
         {
-            state = moriarty::engine::system::ERROR;
+            state = alice::engine::system::ERROR;
         }
 
         break;

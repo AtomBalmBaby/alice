@@ -1,5 +1,5 @@
-#ifndef MORIARTY_ENGINE_NOTIFICATION_DEMO_H
-#define MORIARTY_ENGINE_NOTIFICATION_DEMO_H
+#ifndef ALICE_ENGINE_NOTIFICATION_DEMO_H
+#define ALICE_ENGINE_NOTIFICATION_DEMO_H
 
 //
 // The Assignment 5 demonstration: database change notification and subsystem
@@ -35,7 +35,7 @@
 
 #include <string>
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 // Demonstration paths. Empty members fall back to isolated defaults.
@@ -53,4 +53,4 @@ int runNotificationDemonstration(const NotificationDemoPaths& paths);
 
 }
 
-#endif // MORIARTY_ENGINE_NOTIFICATION_DEMO_H
+#endif // ALICE_ENGINE_NOTIFICATION_DEMO_H

@@ -14,8 +14,8 @@
 // resolution never invents a choice the loaded configuration does not support.
 //
 
-const PROVIDER_STORAGE_KEY = "moriarty-provider";
-const MODEL_STORAGE_KEY = "moriarty-models";
+const PROVIDER_STORAGE_KEY = "alice-provider";
+const MODEL_STORAGE_KEY = "alice-models";
 
 // The reasoning budget ladder, mirrored from the established vocabulary
 // (src/common/reasoning-budget.ts and the native engine's ladder constants).

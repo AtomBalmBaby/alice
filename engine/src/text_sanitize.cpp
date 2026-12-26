@@ -10,11 +10,11 @@
 // single U+FFFD. The replacement count is reported truthfully, never estimated.
 //
 
-#include "moriarty/engine/text_sanitize.h"
+#include "alice/engine/text_sanitize.h"
 
 #include <cstdint>
 
-namespace moriarty::engine::text
+namespace alice::engine::text
 {
 
 namespace

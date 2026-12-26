@@ -34,22 +34,22 @@
 #include <unistd.h>
 
 #include "engine_settings.h"
-#include "moriarty/engine/database.h"
-#include "moriarty/engine/native_capabilities.h"
-#include "moriarty/engine/project_registry.h"
-#include "moriarty/engine/protocol.h"
-#include "moriarty/engine/protocol_capabilities.h"
-#include "moriarty/engine/session.h"
-#include "moriarty/engine/sqlite.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/database.h"
+#include "alice/engine/native_capabilities.h"
+#include "alice/engine/project_registry.h"
+#include "alice/engine/protocol.h"
+#include "alice/engine/protocol_capabilities.h"
+#include "alice/engine/session.h"
+#include "alice/engine/sqlite.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::database;
-using namespace moriarty::engine::session;
-using namespace moriarty::engine::capabilities;
-using namespace moriarty::engine::projects;
-using namespace moriarty::engine::protocol;
+using namespace alice::engine;
+using namespace alice::engine::database;
+using namespace alice::engine::session;
+using namespace alice::engine::capabilities;
+using namespace alice::engine::projects;
+using namespace alice::engine::protocol;
 
 namespace
 {
@@ -94,7 +94,7 @@ bool progressUntil(StateMachineList& machines, const std::function<bool()>& cond
 std::string isolatedRoot(const std::string& prefix)
 {
     const std::string pattern =
-        (std::filesystem::temp_directory_path() / ("moriarty-project-" + prefix + "-XXXXXX")).string();
+        (std::filesystem::temp_directory_path() / ("alice-project-" + prefix + "-XXXXXX")).string();
 
     std::string buffer = pattern;
     char* created = ::mkdtemp(&buffer[0]);
@@ -464,10 +464,10 @@ void checkConfigDefaults()
     require(startup.listenAddress == "127.0.0.1",
             "the compiled default listening address stands");
 
-    require(startup.storageRoot == home.root + "/.moriarty/engine",
-            "the permanent engine storage root is ~/.moriarty/engine");
+    require(startup.storageRoot == home.root + "/.alice/engine",
+            "the permanent engine storage root is ~/.alice/engine");
 
-    require(startup.providerConfigurationPath == home.root + "/.moriarty/moriarty-providers.json",
+    require(startup.providerConfigurationPath == home.root + "/.alice/alice-providers.json",
             "the provider configuration location is the established file");
     require(!startup.providerConfigurationFound,
             "an absent provider configuration file is reported as absence");
@@ -488,7 +488,7 @@ void checkConfigPrecedence()
 
     HomeFixture home("precedence");
 
-    const std::string engineDirectory = home.root + "/.moriarty/engine";
+    const std::string engineDirectory = home.root + "/.alice/engine";
 
     std::filesystem::create_directories(engineDirectory);
     std::filesystem::create_directories(home.root + "/workspace");
@@ -556,7 +556,7 @@ void checkConfigInvalidRejection()
 
     HomeFixture home("invalid");
 
-    const std::string engineDirectory = home.root + "/.moriarty/engine";
+    const std::string engineDirectory = home.root + "/.alice/engine";
 
     std::filesystem::create_directories(engineDirectory);
 
@@ -619,7 +619,7 @@ void checkStorageIsolation()
 
     HomeFixture home("storage");
 
-    const std::string engineDirectory = home.root + "/.moriarty/engine";
+    const std::string engineDirectory = home.root + "/.alice/engine";
 
     std::filesystem::create_directories(engineDirectory);
 
@@ -735,11 +735,11 @@ void checkRegisterTwoWorktrees()
             "the worktree project registered durably");
 
     require(repositoryOutcome.project.configPath
-                == repositoryProject.workspaceRoot + "/.moriarty/config.json",
-            "the project configuration location follows the .moriarty convention");
+                == repositoryProject.workspaceRoot + "/.alice/config.json",
+            "the project configuration location follows the .alice convention");
     require(repositoryOutcome.project.databasePath
-                == repositoryProject.workspaceRoot + "/.moriarty/project.sqlite",
-            "the project database location follows the .moriarty convention");
+                == repositoryProject.workspaceRoot + "/.alice/project.sqlite",
+            "the project database location follows the .alice convention");
 
     require(registry.projectCount() == 2, "both projects are registered");
     require(registry.findByWorkspace(worktreeProject.workspaceRoot).has_value()
@@ -846,10 +846,10 @@ void checkIdentityPersistence()
         require(loaded.has_value() && loaded->workspaceRoot == repositoryOf(workspace),
                 "the canonical workspace root persisted");
         require(loaded.has_value()
-                    && loaded->configPath == workspace + "/.moriarty/config.json",
+                    && loaded->configPath == workspace + "/.alice/config.json",
                 "the project configuration location persisted");
         require(loaded.has_value()
-                    && loaded->databasePath == workspace + "/.moriarty/project.sqlite",
+                    && loaded->databasePath == workspace + "/.alice/project.sqlite",
                 "the project database location persisted");
 
         scope->shutdown();

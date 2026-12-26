@@ -20,7 +20,7 @@
 // involved: this check exercises the text module directly.
 //
 
-#include "moriarty/engine/text_sanitize.h"
+#include "alice/engine/text_sanitize.h"
 
 #include <chrono>
 #include <iostream>
@@ -71,8 +71,8 @@ void checkValidUtf8Accepted()
 {
     std::cout << "text-sanitize-valid-utf8-accepted\n";
 
-    using moriarty::engine::text::isValidUtf8;
-    using moriarty::engine::text::sanitizeUtf8;
+    using alice::engine::text::isValidUtf8;
+    using alice::engine::text::sanitizeUtf8;
 
     const std::string ascii = "the provider accepted this plain ascii body";
 
@@ -119,8 +119,8 @@ void checkInvalidSequencesRepaired()
 {
     std::cout << "text-sanitize-invalid-sequences-repaired\n";
 
-    using moriarty::engine::text::isValidUtf8;
-    using moriarty::engine::text::sanitizeUtf8;
+    using alice::engine::text::isValidUtf8;
+    using alice::engine::text::sanitizeUtf8;
 
     std::size_t repaired = 0;
 
@@ -199,7 +199,7 @@ void checkCharacterBoundaryTruncation()
 {
     std::cout << "text-truncate-character-boundary\n";
 
-    using moriarty::engine::text::truncateAtCharacterBoundary;
+    using alice::engine::text::truncateAtCharacterBoundary;
 
     // "héllo": h(1) é(2) l l o — six bytes.
     const std::string text = "h\xc3\xa9llo";
@@ -240,8 +240,8 @@ void checkLargeBodyLinearity()
 {
     std::cout << "text-sanitize-large-body-linearity\n";
 
-    using moriarty::engine::text::isValidUtf8;
-    using moriarty::engine::text::sanitizeUtf8;
+    using alice::engine::text::isValidUtf8;
+    using alice::engine::text::sanitizeUtf8;
 
     // One megabyte of valid text with multibyte characters interleaved, the
     // order of magnitude of the observed failing request.

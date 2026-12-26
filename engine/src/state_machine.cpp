@@ -1,7 +1,7 @@
-#include "moriarty/engine/state_machine.h"
+#include "alice/engine/state_machine.h"
 #include <thread>
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 namespace

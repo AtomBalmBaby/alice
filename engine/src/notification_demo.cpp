@@ -9,14 +9,14 @@
 #include <thread>
 #include <vector>
 
-#include "moriarty/engine/change_notification.h"
-#include "moriarty/engine/configuration.h"
-#include "moriarty/engine/database.h"
-#include "moriarty/engine/sqlite.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/change_notification.h"
+#include "alice/engine/configuration.h"
+#include "alice/engine/database.h"
+#include "alice/engine/sqlite.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 namespace
@@ -33,7 +33,7 @@ using notifications::ChangeNature;
 using notifications::SubscriptionId;
 using notifications::SubscriptionInterest;
 using notifications::subscriptionIdNone;
-using StateValue = moriarty::engine::StateValue;
+using StateValue = alice::engine::StateValue;
 
 constexpr std::size_t readinessPassLimit = 400;
 constexpr std::size_t demonstrationPassLimit = 900;
@@ -1824,7 +1824,7 @@ std::int64_t countUnsettledItems(DatabaseScope& scope, const std::string& scopeL
 
 int runNotificationDemonstration(const NotificationDemoPaths& paths)
 {
-    note("Moriarty native engine development build");
+    note("Alice native engine development build");
     note("Assignment 5: database change notification and subsystem coordination");
     note("");
     note("This demonstration uses actual SQLite transactions and actual independent native");
@@ -1837,7 +1837,7 @@ int runNotificationDemonstration(const NotificationDemoPaths& paths)
     configuration::ConfigurationStore configurationStore;
 
     const std::string configPath = paths.engineConfiguration.empty()
-        ? std::string(MORIARTY_ENGINE_FIXTURE_DIR) + "/engine.json"
+        ? std::string(ALICE_ENGINE_FIXTURE_DIR) + "/engine.json"
         : paths.engineConfiguration;
 
     auto engineConfiguration = std::make_shared<configuration::Configuration>();
@@ -1856,7 +1856,7 @@ int runNotificationDemonstration(const NotificationDemoPaths& paths)
 
     if (storageRoot.empty())
     {
-        storageRoot = "/tmp/moriarty-native-engine-notification-demo";
+        storageRoot = "/tmp/alice-native-engine-notification-demo";
         note("storage root: " + storageRoot);
         note("Run this demonstration a second time over the same storage root to observe");
         note("recovery of previously committed outstanding information across an actual");

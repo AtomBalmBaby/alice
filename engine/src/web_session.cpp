@@ -7,7 +7,7 @@
 // protocol. Every opportunity is bounded work; nothing blocks the dispatcher.
 //
 
-#include "moriarty/engine/web_session.h"
+#include "alice/engine/web_session.h"
 #include <algorithm>
 #include <cctype>
 #include <filesystem>
@@ -15,7 +15,7 @@
 #include <sstream>
 #include <utility>
 
-namespace moriarty::engine::web
+namespace alice::engine::web
 {
 
 bool WebSessionSettings::validate(std::string& message) const
@@ -244,7 +244,7 @@ void WebSession::execute()
 
         break;
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
         {
             if (protocol_ == SessionProtocol::WebSocket)
             {
@@ -263,7 +263,7 @@ void WebSession::execute()
 
         break;
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
         {
             if (protocol_ == SessionProtocol::NativeProtocol)
             {
@@ -981,7 +981,7 @@ void WebSession::settleConnection(const std::string& reason)
 
     sendQueue_.clear();
 
-    state = moriarty::engine::system::FINISHED;
+    state = alice::engine::system::FINISHED;
 }
 
 void WebSession::flushSendQueue()

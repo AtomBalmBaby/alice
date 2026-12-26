@@ -1,5 +1,5 @@
 {
-  "protocol": "moriarty-universal-communication-protocol",
+  "protocol": "alice-universal-communication-protocol",
   "version": 1,
   "encoding": "utf8-json",
   "headerLayout": {

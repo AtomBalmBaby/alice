@@ -16,11 +16,11 @@
 
 
 
-const LAYOUT_STORAGE_KEY = "moriarty-web-layout";
+const LAYOUT_STORAGE_KEY = "alice-web-layout";
 
 // The selected session survives browser reloads as an interface preference only;
 // it is never authoritative state.
-const SESSION_STORAGE_KEY = "moriarty-web-selected-session";
+const SESSION_STORAGE_KEY = "alice-web-selected-session";
 
 // Default canvas arrangement. Every panel is draggable and resizable; the
 // arrangement is persisted in local storage as an interface preference only.

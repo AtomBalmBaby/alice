@@ -1,9 +1,9 @@
-#include "moriarty/engine/threaded_registry.h"
+#include "alice/engine/threaded_registry.h"
 
 #include <chrono>
 #include <stdexcept>
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 ThreadedRegistry::ThreadedRegistry()

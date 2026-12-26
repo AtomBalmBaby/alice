@@ -1,8 +1,8 @@
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/state_machine_list.h"
 
 #include <stdexcept>
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 StateMachineList::StateMachineList()

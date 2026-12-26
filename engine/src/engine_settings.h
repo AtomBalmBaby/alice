@@ -1,5 +1,5 @@
-#ifndef MORIARTY_ENGINE_ENGINE_SETTINGS_H
-#define MORIARTY_ENGINE_ENGINE_SETTINGS_H
+#ifndef ALICE_ENGINE_ENGINE_SETTINGS_H
+#define ALICE_ENGINE_ENGINE_SETTINGS_H
 
 //
 // The effective engine configuration established at production startup
@@ -10,7 +10,7 @@
 //
 //  1. Explicit command-line arguments.
 //  2. The engine configuration file — explicitly named with --engine-config,
-//     or the default permanent location ~/.moriarty/engine/config.json when
+//     or the default permanent location ~/.alice/engine/config.json when
 //     it exists.
 //  3. The compiled defaults.
 //
@@ -30,9 +30,9 @@
 //
 // The permanent defaults:
 //
-//  - Engine configuration: ~/.moriarty/engine/config.json
-//  - Engine storage root:  ~/.moriarty/engine/   (engine.db beneath it)
-//  - Provider configuration: ~/.moriarty/moriarty-providers.json
+//  - Engine configuration: ~/.alice/engine/config.json
+//  - Engine storage root:  ~/.alice/engine/   (engine.db beneath it)
+//  - Provider configuration: ~/.alice/alice-providers.json
 //
 // The storage root is not the workspace root. Workspace roots belong to
 // registered projects (Mission 11.7, §3) and are never inferred from the
@@ -44,9 +44,9 @@
 #include <vector>
 
 #include "production_startup.h"
-#include "moriarty/engine/configuration.h"
+#include "alice/engine/configuration.h"
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 // One project declared in the engine configuration's "projects" section. It
@@ -96,12 +96,12 @@ struct StartupConfiguration
     bool valid = true;
 };
 
-// The operator's Moriarty home directory ($HOME/.moriarty). Empty when the
+// The operator's Alice home directory ($HOME/.alice). Empty when the
 // HOME environment variable is not set; that absence is reported, never
 // accommodated with a fabricated location.
-std::string moriartyHomeDirectory();
+std::string aliceHomeDirectory();
 
-// The compiled defaults beneath the Moriarty home directory.
+// The compiled defaults beneath the Alice home directory.
 std::string defaultEngineDirectory(const std::string& homeDirectory);
 std::string defaultEngineConfigurationPath(const std::string& homeDirectory);
 std::string defaultProviderConfigurationPath(const std::string& homeDirectory);
@@ -116,4 +116,4 @@ int resolveStartupConfiguration(const ProductionEnginePaths& paths,
 
 }
 
-#endif // MORIARTY_ENGINE_ENGINE_SETTINGS_H
+#endif // ALICE_ENGINE_ENGINE_SETTINGS_H

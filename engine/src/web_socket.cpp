@@ -1,5 +1,5 @@
 //
-// WebSocket frame implementation for the Moriarty native engine's browser
+// WebSocket frame implementation for the Alice native engine's browser
 // interface.
 //
 // The handshake digest and base64 use the system OpenSSL libcrypto through its
@@ -11,9 +11,9 @@
 
 #include <openssl/evp.h>
 
-#include "moriarty/engine/web_socket.h"
+#include "alice/engine/web_socket.h"
 
-namespace moriarty::engine::web
+namespace alice::engine::web
 {
 
 std::string computeWebSocketAcceptKey(std::string_view clientKey)

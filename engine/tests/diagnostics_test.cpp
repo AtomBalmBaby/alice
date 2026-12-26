@@ -20,11 +20,11 @@
 #include <vector>
 #include <thread>
 
-#include "moriarty/engine/diagnostic.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/diagnostic.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 
-using namespace moriarty::engine;
+using namespace alice::engine;
 
 namespace
 {
@@ -66,7 +66,7 @@ bool contains(const std::string& text, const std::string& needle)
 EngineIdentity makeIdentity(int processId)
 {
     EngineIdentity identity;
-    identity.id = "moriarty-native-engine";
+    identity.id = "alice-native-engine";
     identity.build = "verification build";
     identity.processId = processId;
     identity.startedAt = std::chrono::steady_clock::now();
@@ -723,7 +723,7 @@ void checkSlowConsumerIsolation()
 
     // One record, then wait until the writer has actually entered the stalled
     // write, so the accounting below is deterministic.
-    publisher.publish("MORIARTY-DIAG withheld-consumer\n");
+    publisher.publish("ALICE-DIAG withheld-consumer\n");
 
     for (int wait = 0; wait < 500 && stream.entered() == 0; ++wait)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -731,7 +731,7 @@ void checkSlowConsumerIsolation()
     require(stream.entered() > 0, "the writer entered the stalled write");
 
     for (int index = 1; index < 200; ++index)
-        publisher.publish("MORIARTY-DIAG withheld-consumer\n");
+        publisher.publish("ALICE-DIAG withheld-consumer\n");
 
     require(publisher.pendingCount() == 64, "the stalled consumer leaves bounded pending storage");
     require(publisher.droppedCount() == 135, "overflow is dropped and counted, never accumulated");
@@ -754,7 +754,7 @@ void checkBoundedDiagnosticBuffering()
 
     DiagnosticPublisher publisher(16, stream);
 
-    publisher.publish("MORIARTY-DIAG buffered\n");
+    publisher.publish("ALICE-DIAG buffered\n");
 
     for (int wait = 0; wait < 500 && stream.entered() == 0; ++wait)
         std::this_thread::sleep_for(std::chrono::milliseconds(1));
@@ -762,7 +762,7 @@ void checkBoundedDiagnosticBuffering()
     require(stream.entered() > 0, "the writer entered the stalled write");
 
     for (int index = 1; index < 1000; ++index)
-        publisher.publish("MORIARTY-DIAG buffered\n");
+        publisher.publish("ALICE-DIAG buffered\n");
 
     require(publisher.pendingCount() == 16, "storage never exceeds its capacity");
     require(publisher.droppedCount() == 983, "every overflow entry is dropped and counted");

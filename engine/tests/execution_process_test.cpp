@@ -13,7 +13,7 @@
 // that is unknown stays unknown rather than being reported as a success.
 //
 
-#include "moriarty/engine/process_execution.h"
+#include "alice/engine/process_execution.h"
 
 #include <chrono>
 #include <iostream>
@@ -28,7 +28,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-using namespace moriarty::engine::execution;
+using namespace alice::engine::execution;
 
 int failures = 0;
 

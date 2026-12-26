@@ -2,13 +2,13 @@
 // The NOW activity notification implementation (Mission 12).
 //
 
-#include "moriarty/engine/activity_notifier.h"
+#include "alice/engine/activity_notifier.h"
 
 #include <algorithm>
 #include <unordered_map>
 #include <vector>
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 // One bounded drain batch per opportunity.

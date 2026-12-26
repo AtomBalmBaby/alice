@@ -31,18 +31,18 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "moriarty/engine/change_notification.h"
-#include "moriarty/engine/database.h"
-#include "moriarty/engine/sqlite.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/session_commit_notifier.h"
-#include "moriarty/engine/activity_notifier.h"
+#include "alice/engine/change_notification.h"
+#include "alice/engine/database.h"
+#include "alice/engine/sqlite.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/session_commit_notifier.h"
+#include "alice/engine/activity_notifier.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::database;
-using namespace moriarty::engine::notifications;
-using namespace moriarty::engine::sqlite;
+using namespace alice::engine;
+using namespace alice::engine::database;
+using namespace alice::engine::notifications;
+using namespace alice::engine::sqlite;
 
 namespace
 {
@@ -78,7 +78,7 @@ const char* testItemsSql =
 
 std::string scratchRoot(const std::string& checkName)
 {
-    return "/tmp/moriarty-native-engine-test-" + checkName + "-" + std::to_string(getpid());
+    return "/tmp/alice-native-engine-test-" + checkName + "-" + std::to_string(getpid());
 }
 
 void cleanup(const std::string& root)

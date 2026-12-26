@@ -37,23 +37,23 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include "moriarty/engine/database.h"
-#include "moriarty/engine/project_registry.h"
-#include "moriarty/engine/protocol.h"
-#include "moriarty/engine/protocol_capabilities.h"
-#include "moriarty/engine/protocol_session.h"
-#include "moriarty/engine/session.h"
-#include "moriarty/engine/sqlite.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/tcp_transport.h"
-#include "moriarty/engine/transport.h"
-#include "moriarty/engine/web_session.h"
-#include "moriarty/engine/web_socket.h"
+#include "alice/engine/database.h"
+#include "alice/engine/project_registry.h"
+#include "alice/engine/protocol.h"
+#include "alice/engine/protocol_capabilities.h"
+#include "alice/engine/protocol_session.h"
+#include "alice/engine/session.h"
+#include "alice/engine/sqlite.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/tcp_transport.h"
+#include "alice/engine/transport.h"
+#include "alice/engine/web_session.h"
+#include "alice/engine/web_socket.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::protocol;
-using namespace moriarty::engine::transport;
+using namespace alice::engine;
+using namespace alice::engine::protocol;
+using namespace alice::engine::transport;
 
 namespace
 {
@@ -494,7 +494,7 @@ struct WebHarness
         std::error_code code;
 
         scratchRoot = (std::filesystem::temp_directory_path() /
-                       ("moriarty-web-test-" + std::to_string(static_cast<long>(::getpid())))).string();
+                       ("alice-web-test-" + std::to_string(static_cast<long>(::getpid())))).string();
 
         webRoot = (std::filesystem::path(scratchRoot) / "web").string();
 
@@ -1156,7 +1156,7 @@ void checkWebSocketProjectsWithoutVsCode()
 
     const std::string root =
         (std::filesystem::temp_directory_path() /
-         ("moriarty-web-projects-" + std::to_string(static_cast<long>(::getpid())))).string();
+         ("alice-web-projects-" + std::to_string(static_cast<long>(::getpid())))).string();
 
     const std::string workspace = root + "/workspace";
 
@@ -1207,7 +1207,7 @@ void checkWebSocketProjectsWithoutVsCode()
 
             std::string message;
 
-                        if (!moriarty::engine::session::initializeSessionSchema(connection, message))
+                        if (!alice::engine::session::initializeSessionSchema(connection, message))
             {
                 result.succeeded = false;
                 result.message = message;
@@ -1386,10 +1386,10 @@ void checkGracefulShutdown()
 
     // Graceful shutdown: the connection settles through its own states and the
     // registered collection empties; the engine itself is not terminated by it.
-    session->requestState(moriarty::engine::system::SHUTDOWN);
+    session->requestState(alice::engine::system::SHUTDOWN);
 
     const bool settled = progressUntil(harness.machines,
-                                       [session] { return session->currentState() == moriarty::engine::system::FINISHED; },
+                                       [session] { return session->currentState() == alice::engine::system::FINISHED; },
                                        600);
 
     require(settled, "the browser session settled gracefully through its own states");

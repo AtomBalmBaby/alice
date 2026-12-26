@@ -16,16 +16,16 @@
 #include <string>
 #include <unistd.h>
 
-#ifndef MORIARTY_ENGINE_PATH
-#error "MORIARTY_ENGINE_PATH must be defined for the smoke test target."
+#ifndef ALICE_ENGINE_PATH
+#error "ALICE_ENGINE_PATH must be defined for the smoke test target."
 #endif
 
 int main()
 {
-    const std::string storageRoot = "/tmp/moriarty-engine-smoke-" + std::to_string(static_cast<long>(::getpid()));
+    const std::string storageRoot = "/tmp/alice-engine-smoke-" + std::to_string(static_cast<long>(::getpid()));
 
     const std::string command =
-        std::string("\"") + MORIARTY_ENGINE_PATH + "\" --engine --engine-port=0"
+        std::string("\"") + ALICE_ENGINE_PATH + "\" --engine --engine-port=0"
         + " --engine-storage-root=" + storageRoot
         + " --demo-duration-ms=1500";
 

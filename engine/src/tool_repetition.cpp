@@ -7,15 +7,15 @@
 // is committed truthfully through the workers' existing persistence path.
 //
 
-#include "moriarty/engine/tool_repetition.h"
-#include "moriarty/engine/json.h"
+#include "alice/engine/tool_repetition.h"
+#include "alice/engine/json.h"
 
 #include <algorithm>
 #include <chrono>
 #include <iomanip>
 #include <sstream>
 
-namespace moriarty::engine::workers
+namespace alice::engine::workers
 {
 
 namespace

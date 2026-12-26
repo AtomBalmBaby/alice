@@ -30,20 +30,20 @@
 
 #include <unistd.h>
 
-#include "moriarty/engine/change_notification.h"
-#include "moriarty/engine/database.h"
-#include "moriarty/engine/execution_deadlines.h"
-#include "moriarty/engine/execution_monitor.h"
-#include "moriarty/engine/protocol.h"
-#include "moriarty/engine/session.h"
-#include "moriarty/engine/sqlite.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/change_notification.h"
+#include "alice/engine/database.h"
+#include "alice/engine/execution_deadlines.h"
+#include "alice/engine/execution_monitor.h"
+#include "alice/engine/protocol.h"
+#include "alice/engine/session.h"
+#include "alice/engine/sqlite.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::database;
-using namespace moriarty::engine::execution;
-using namespace moriarty::engine::session;
+using namespace alice::engine;
+using namespace alice::engine::database;
+using namespace alice::engine::execution;
+using namespace alice::engine::session;
 
 int failures = 0;
 
@@ -61,7 +61,7 @@ void require(bool condition, const std::string& description)
 
 std::string scratchRoot(const std::string& checkName)
 {
-    return "/tmp/moriarty-native-engine-monitor-test-" + checkName + "-"
+    return "/tmp/alice-native-engine-monitor-test-" + checkName + "-"
            + std::to_string(getpid());
 }
 

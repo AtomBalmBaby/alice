@@ -28,21 +28,21 @@
 
 #include <unistd.h>
 
-#include "moriarty/engine/configuration.h"
-#include "moriarty/engine/configuration_loader.h"
-#include "moriarty/engine/database.h"
-#include "moriarty/engine/sqlite.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/configuration.h"
+#include "alice/engine/configuration_loader.h"
+#include "alice/engine/database.h"
+#include "alice/engine/sqlite.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 
-#ifndef MORIARTY_ENGINE_FIXTURE_DIR
-#define MORIARTY_ENGINE_FIXTURE_DIR "engine/tests/fixtures"
+#ifndef ALICE_ENGINE_FIXTURE_DIR
+#define ALICE_ENGINE_FIXTURE_DIR "engine/tests/fixtures"
 #endif
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::configuration;
-using namespace moriarty::engine::database;
-using namespace moriarty::engine::sqlite;
+using namespace alice::engine;
+using namespace alice::engine::configuration;
+using namespace alice::engine::database;
+using namespace alice::engine::sqlite;
 
 namespace
 {
@@ -64,7 +64,7 @@ void require(bool condition, const std::string& description)
 // Isolated scratch root for one check, per process.
 std::string scratchRoot(const std::string& checkName)
 {
-    return "/tmp/moriarty-native-engine-test-" + checkName + "-" + std::to_string(getpid());
+    return "/tmp/alice-native-engine-test-" + checkName + "-" + std::to_string(getpid());
 }
 
 void cleanup(const std::string& root)
@@ -594,7 +594,7 @@ void checkSettingsFromConfiguration()
     // The sanitized fixture exercises the database section vocabulary.
     Configuration fixtureConfiguration;
     LoadDiagnostic diagnostic;
-    require(loadFile(std::string(MORIARTY_ENGINE_FIXTURE_DIR) + "/engine.json",
+    require(loadFile(std::string(ALICE_ENGINE_FIXTURE_DIR) + "/engine.json",
                      fixtureConfiguration, diagnostic),
             "fixture engine configuration loaded");
 
@@ -652,7 +652,7 @@ void checkSettingsFromConfiguration()
 
 void checkScopeResolutionIsolation()
 {
-    const std::string root = "/tmp/moriarty-native-engine-test-scopes";
+    const std::string root = "/tmp/alice-native-engine-test-scopes";
     std::string path;
     std::string message;
 

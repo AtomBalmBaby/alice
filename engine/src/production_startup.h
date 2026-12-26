@@ -1,5 +1,5 @@
-#ifndef MORIARTY_ENGINE_PRODUCTION_STARTUP_H
-#define MORIARTY_ENGINE_PRODUCTION_STARTUP_H
+#ifndef ALICE_ENGINE_PRODUCTION_STARTUP_H
+#define ALICE_ENGINE_PRODUCTION_STARTUP_H
 
 //
 // The native engine's normal operational startup path.
@@ -43,12 +43,12 @@
 #include <chrono>
 #include <string>
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 struct ProductionEnginePaths
 {
-    // The listening port. Moriarty's documented default is 1701 on loopback.
+    // The listening port. Alice's documented default is 1701 on loopback.
     // Zero requests an operating-system-assigned ephemeral port.
     std::int32_t port = 1701;
 
@@ -59,7 +59,7 @@ struct ProductionEnginePaths
     // An explicitly selected engine configuration file. Empty names none.
     std::string engineConfiguration;
 
-    // An explicitly selected existing Moriarty provider configuration file.
+    // An explicitly selected existing Alice provider configuration file.
     // Empty names none. It is read through the existing provider configuration
     // interpretation and never disclosed or contacted.
     std::string providerConfiguration;
@@ -88,4 +88,4 @@ int runProductionEngine(const ProductionEnginePaths& paths);
 
 }
 
-#endif // MORIARTY_ENGINE_PRODUCTION_STARTUP_H
+#endif // ALICE_ENGINE_PRODUCTION_STARTUP_H

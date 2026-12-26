@@ -1,6 +1,6 @@
-#include "moriarty/engine/diagnostic.h"
+#include "alice/engine/diagnostic.h"
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 using namespace std::chrono;
@@ -28,7 +28,7 @@ std::string serializeDiagnosticRecord(const DiagnosticRecord& record)
     const auto uptime = duration_cast<milliseconds>(
         steady_clock::now() - record.engine.startedAt).count();
 
-    out << "{\"type\":\"moriarty-diagnostic\",\"version\":1";
+    out << "{\"type\":\"alice-diagnostic\",\"version\":1";
     out << ",\"sequence\":" << record.sequence;
     out << ",\"engine\":{\"id\":";
     appendQuoted(out, record.engine.id);

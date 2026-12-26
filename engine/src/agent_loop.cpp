@@ -8,17 +8,17 @@
 // to the outgoing inference queue. It executes no tools, communicates with no
 // providers and assembles no inference streams.
 //
-// See engine/include/moriarty/engine/agent_loop.h for the governing contract.
+// See engine/include/alice/engine/agent_loop.h for the governing contract.
 //
 
-#include "moriarty/engine/agent_loop.h"
-#include "moriarty/engine/provider_configuration.h"
+#include "alice/engine/agent_loop.h"
+#include "alice/engine/provider_configuration.h"
 
 #include <chrono>
 
-#include "moriarty/engine/json.h"
+#include "alice/engine/json.h"
 
-namespace moriarty::engine::agent
+namespace alice::engine::agent
 {
 
 bool AgentLoopSettings::validate(std::string& message) const

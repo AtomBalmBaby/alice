@@ -1,10 +1,10 @@
-#include "moriarty/engine/sqlite.h"
+#include "alice/engine/sqlite.h"
 
 #include <sqlite3.h>
 
 #include <utility>
 
-namespace moriarty::engine::sqlite
+namespace alice::engine::sqlite
 {
 
 namespace

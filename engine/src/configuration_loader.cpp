@@ -1,8 +1,8 @@
-#include "moriarty/engine/configuration_loader.h"
+#include "alice/engine/configuration_loader.h"
 
 #include <utility>
 
-namespace moriarty::engine::configuration
+namespace alice::engine::configuration
 #include <chrono>
 {
 

@@ -9,9 +9,9 @@
 // invocation objects and never dispatched here.
 //
 
-#include "moriarty/engine/inference_capabilities.h"
+#include "alice/engine/inference_capabilities.h"
 
-namespace moriarty::engine::capabilities
+namespace alice::engine::capabilities
 {
 
 namespace
@@ -270,13 +270,13 @@ std::string InferenceRequestExecution::describeState(StateValue value) const
         case execution::PERSIST:
             return "inference:PERSIST";
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
             return "system:SHUTDOWN";
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
             return "system:ERROR";
 
-        case moriarty::engine::system::FINISHED:
+        case alice::engine::system::FINISHED:
             return "system:FINISHED";
 
         default:
@@ -1150,7 +1150,7 @@ void InferenceRequestExecution::execute()
             if (persistenceSubmitted_ && !persistenceConfirmed_ && persistenceMessage_.empty())
                 state = execution::PERSIST;
             else
-                state = moriarty::engine::system::FINISHED;
+                state = alice::engine::system::FINISHED;
         }
 
         break;
@@ -1168,7 +1168,7 @@ void InferenceRequestExecution::execute()
             {
                 persistenceMessage_ = "the WAS commitment did not complete within this "
                                      "execution's own bound; the settled outcome stands";
-                state = moriarty::engine::system::FINISHED;
+                state = alice::engine::system::FINISHED;
                 return;
             }
 
@@ -1189,12 +1189,12 @@ void InferenceRequestExecution::execute()
             else
                 persistenceMessage_ = record.message;
 
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
         {
             // Shutdown does not relieve an execution of settling its
             // responsibilities. The absence of an outcome is reported.
@@ -1213,7 +1213,7 @@ void InferenceRequestExecution::execute()
 
         break;
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
         {
             if (!settled_)
             {
@@ -1232,7 +1232,7 @@ void InferenceRequestExecution::execute()
 
         default:
         {
-            state = moriarty::engine::system::ERROR;
+            state = alice::engine::system::ERROR;
         }
 
         break;
@@ -1276,13 +1276,13 @@ std::string ModelDiscoveryExecution::describeState(StateValue value) const
         case execution::AWAIT:
             return "inference:AWAIT";
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
             return "system:SHUTDOWN";
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
             return "system:ERROR";
 
-        case moriarty::engine::system::FINISHED:
+        case alice::engine::system::FINISHED:
             return "system:FINISHED";
 
         default:
@@ -1438,7 +1438,7 @@ void ModelDiscoveryExecution::execute()
             {
                 settle();
 
-                state = moriarty::engine::system::FINISHED;
+                state = alice::engine::system::FINISHED;
             }
             else
                 state = execution::AWAIT;
@@ -1455,12 +1455,12 @@ void ModelDiscoveryExecution::execute()
 
             settle();
 
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
         {
             if (!settled_)
             {
@@ -1472,12 +1472,12 @@ void ModelDiscoveryExecution::execute()
                     emitter_->settle(correlationId_, outcome_);
             }
 
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
         {
             if (!settled_)
             {
@@ -1489,14 +1489,14 @@ void ModelDiscoveryExecution::execute()
                     emitter_->settle(correlationId_, outcome_);
             }
 
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
         default:
         {
-            state = moriarty::engine::system::ERROR;
+            state = alice::engine::system::ERROR;
         }
 
         break;

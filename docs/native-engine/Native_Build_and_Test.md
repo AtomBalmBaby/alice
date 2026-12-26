@@ -14,7 +14,7 @@ infrastructure (Assignment 5).
 It does use one vendored third-party source: the Simpleson JSON parser under
 `engine/third_party/simpleson/`, with its MIT licence retained and every local
 modification recorded in `engine/third_party/simpleson/PROVENANCE.md`. It is
-compiled into `moriarty_engine_core` and its types are used only inside
+compiled into `alice_engine_core` and its types are used only inside
 `engine/src/json.cpp`, so no parser type crosses the engine's JSON processing
 boundary.
 
@@ -56,15 +56,15 @@ HTTP static assets from the engine's own web root, and WebSocket as another tran
 universal capability protocol. `--help` prints the command-line usage.
 
 ```text
-engine/build/moriarty-engine --engine
-engine/build/moriarty-engine --engine --engine-port=1701
-engine/build/moriarty-engine --engine --engine-port=0 --engine-storage-root=<dir>
-engine/build/moriarty-engine --engine --engine-config=<file> --providers-config=<file>
+engine/build/alice-engine --engine
+engine/build/alice-engine --engine --engine-port=1701
+engine/build/alice-engine --engine --engine-port=0 --engine-storage-root=<dir>
+engine/build/alice-engine --engine --engine-config=<file> --providers-config=<file>
 ```
 
 - Configuration precedence (Mission 11.7, §1): explicit command-line arguments, then the
   engine configuration file, then the compiled defaults.
-  The permanent engine configuration default is `~/.moriarty/engine/config.json`, read when
+  The permanent engine configuration default is `~/.alice/engine/config.json`, read when
   it exists and no file is named.
 - `--engine-port=` names the listening port explicitly; an explicit port prevails over the
   configuration file's `transport.port`. The default is Moriarty's documented default of
@@ -73,15 +73,15 @@ engine/build/moriarty-engine --engine --engine-config=<file> --providers-config=
   it is never silently reselected.
 - `--engine-storage-root=` is the isolated storage root for database scopes and the base
   directory of the native filesystem capabilities. The permanent default when nothing names
-  one is `~/.moriarty/engine`; the central engine database `engine.db` resides beneath it.
+  one is `~/.alice/engine`; the central engine database `engine.db` resides beneath it.
   The storage root is not the workspace root. Existing operator databases are never migrated,
   deleted or overwritten.
 - `--engine-config=` names the engine configuration file explicitly. Invalid configuration —
   a named file that cannot be used, a malformed document, a wrong-typed value or an
   explicitly named missing file — is rejected with an actionable diagnostic and the engine
   exits with failure; explicitly supplied values are never silently substituted with defaults.
-- `--providers-config=` names the existing Moriarty provider configuration file explicitly;
-  the established `~/.moriarty/moriarty-providers.json` is read when it exists and no location
+- `--providers-config=` names the existing Alice provider configuration file explicitly;
+  the established `~/.alice/alice-providers.json` is read when it exists and no location
   is named otherwise. The engine config's `providers.config` names the location between them.
 - The engine config's `projects` section declares registered project seeds; the project
   registry persists them in the engine database across restarts. Sessions associate with a
@@ -103,7 +103,7 @@ with status 0 after a graceful stop and 1 when the listening endpoint could not 
 ## Run the engine
 
 ```text
-engine/build/moriarty-engine
+engine/build/alice-engine
 ```
 
 It runs the synthetic Assignment 2 demonstration of the common state machine
@@ -114,21 +114,21 @@ capability implementations.
 The sustained Assignment 3 diagnostics demonstration:
 
 ```text
-engine/build/moriarty-engine --diagnostics-demo
-engine/build/moriarty-engine --diagnostics-demo --demo-duration-ms=5000
+engine/build/alice-engine --diagnostics-demo
+engine/build/alice-engine --diagnostics-demo --demo-duration-ms=5000
 ```
 
 It registers the diagnostic state machine, a persistent subsystem and a demo
 supervisor admitting worker batches on its own interval, and emits framed
-diagnostic records (the `MORIARTY-DIAG ` prefix) on standard output. Stop it
+diagnostic records (the `ALICE-DIAG ` prefix) on standard output. Stop it
 gracefully with SIGINT/SIGTERM or the duration limit. Records carry
 `syntheticWorkload`; the workload is synthetic and is not capability activity.
 
 The Assignment 3.1 configuration demonstration:
 
 ```text
-engine/build/moriarty-engine --configuration-demo
-engine/build/moriarty-engine --configuration-demo --engine-config=<file> --providers-config=<file>
+engine/build/alice-engine --configuration-demo
+engine/build/alice-engine --configuration-demo --engine-config=<file> --providers-config=<file>
 ```
 
 It loads a valid engine configuration and a representative existing Moriarty
@@ -146,8 +146,8 @@ available.
 The Assignment 4 database demonstration:
 
 ```text
-engine/build/moriarty-engine --database-demo
-engine/build/moriarty-engine --database-demo --database-storage-root=<dir>
+engine/build/alice-engine --database-demo
+engine/build/alice-engine --database-demo --database-storage-root=<dir>
 ```
 
 It initializes independent database scopes, submits and completes database
@@ -163,8 +163,8 @@ actual process restart.
 The Assignment 5 database change notification demonstration:
 
 ```text
-engine/build/moriarty-engine --notification-demo
-engine/build/moriarty-engine --notification-demo --database-storage-root=<dir>
+engine/build/alice-engine --notification-demo
+engine/build/alice-engine --notification-demo --database-storage-root=<dir>
 ```
 
 It registers a producer that commits information and also rolls a transaction back,
@@ -185,9 +185,9 @@ replayed.
 The Assignment 6 TCP transport demonstration:
 
 ```text
-engine/build/moriarty-engine --transport-demo
-engine/build/moriarty-engine --transport-demo --transport-port=1701
-engine/build/moriarty-engine --transport-peer=127.0.0.1:1701
+engine/build/alice-engine --transport-demo
+engine/build/alice-engine --transport-demo --transport-port=1701
+engine/build/alice-engine --transport-peer=127.0.0.1:1701
 ```
 
 It binds a listening state machine to an isolated loopback endpoint, admits multiple
@@ -214,9 +214,9 @@ was observed, and 1 otherwise.
 The Assignment 7 universal communication protocol demonstration:
 
 ```text
-engine/build/moriarty-engine --protocol-demo
-engine/build/moriarty-engine --protocol-demo --protocol-port=1701
-engine/build/moriarty-engine --protocol-demo --protocol-port=1701 --demo-duration-ms=60000
+engine/build/alice-engine --protocol-demo
+engine/build/alice-engine --protocol-demo --protocol-port=1701
+engine/build/alice-engine --protocol-demo --protocol-port=1701 --demo-duration-ms=60000
 ```
 
 It binds a listening endpoint, admits protocol sessions, serves the labelled demonstration
@@ -245,9 +245,9 @@ vectors under `engine/protocol/fixtures/golden-vectors.json` are regenerated wit
 The Assignment 8 native capability demonstration:
 
 ```text
-engine/build/moriarty-engine --capability-demo
-engine/build/moriarty-engine --capability-demo --capability-port=1701
-engine/build/moriarty-engine --capability-demo --capability-port=0 --capability-storage-root=<dir>
+engine/build/alice-engine --capability-demo
+engine/build/alice-engine --capability-demo --capability-port=1701
+engine/build/alice-engine --capability-demo --capability-port=0 --capability-storage-root=<dir>
 ```
 
 This is **real capability execution**, not a synthetic fixture. It serves the native filesystem
@@ -410,12 +410,12 @@ by the native coding conventions.
 
 ## Optional sanitizer verification
 
-`MORIARTY_ENGINE_SANITIZER` accepts `thread`, `address`, `undefined` or empty and
+`ALICE_ENGINE_SANITIZER` accepts `thread`, `address`, `undefined` or empty and
 is a build configuration choice only. It adds no dependency and the default build
 is unaffected:
 
 ```text
-cmake -S engine -B engine/out -DMORIARTY_ENGINE_SANITIZER=thread
+cmake -S engine -B engine/out -DALICE_ENGINE_SANITIZER=thread
 cmake --build engine/out
 ctest --test-dir engine/out --output-on-failure
 ```
@@ -436,7 +436,7 @@ and from `test-results/`. `engine/build/`, `engine/CMakeCache.txt` and
 ```text
 engine/
   CMakeLists.txt
-  include/moriarty/engine/
+  include/alice/engine/
   src/
   tests/
   protocol/
@@ -446,20 +446,20 @@ Current state after Assignment 6:
 
 | Path | State |
 |---|---|
-| `engine/CMakeLists.txt` | C++20, warnings, out-of-source guard, system SQLite via pkg-config, `moriarty_engine_core` including the vendored parser, the native socket boundary and the TCP transport, the development executable, the smoke test, twenty state machine checks, twelve diagnostic checks, eight JSON checks, seven configuration checks, nine provider checks, five loader checks, nineteen database checks, twenty-two notification checks, twenty-five transport checks and an optional sanitizer selection. |
-| `engine/include/moriarty/engine/state_machine.h` | Common system state vocabulary, `StateValue`, `PendingState`, `StateSnapshot`, `StateCell`, the common base with per-implementation naming hooks and restricted processing-claim manipulation. |
-| `engine/include/moriarty/engine/state_machine_list.h` | Registered collection and list processor; diagnostic snapshot carries implementation name and resolved state name. |
-| `engine/include/moriarty/engine/diagnostic.h` | Diagnostic record contract, sink contract, bounded publisher, bounded transition recorder and the diagnostic state machine. JSON escaping is declared by the JSON boundary so one escaping implementation exists. |
-| `engine/include/moriarty/engine/json.h` | The JSON processing boundary: one value kind, the engine value tree, one parse entry point, compact serialization, the common string escaping mechanism and the nesting-depth bound. No parser type appears here. |
-| `engine/include/moriarty/engine/configuration.h` | Configuration file loading, typed retrieval by path, required and optional values with defined defaults, nested section and array access, and distinct file-access, parse and root-kind failures. |
-| `engine/include/moriarty/engine/provider_configuration.h` | Interpretation of the existing Moriarty provider configuration: roles, provider identities and kinds, endpoint and generation fields, preserved provider-specific properties, credential references and the parsing-versus-communication distinction. |
-| `engine/include/moriarty/engine/configuration_loader.h` | The configuration state machine (`config` namespace), the readiness store and the configuration request vocabulary. |
-| `engine/src/state_machine.cpp`, `engine/src/state_machine_list.cpp`, `engine/src/diagnostic.cpp`, `engine/src/json.cpp`, `engine/src/configuration.cpp`, `engine/src/provider_configuration.cpp`, `engine/src/configuration_loader.cpp` | Common infrastructure, diagnostics and Assignment 3.1 subsystems, built as `moriarty_engine_core`. |
-| `engine/include/moriarty/engine/sqlite.h`, `engine/src/sqlite.cpp` | The SQLite RAII boundary: connections, prepared statements, parameter binding, result consumption, transactions and error reporting over the system SQLite C library, plus `RowChange`, `ChangeHooks` and `Connection::isAutoCommit()`, exposing SQLite's own update, commit and rollback hooks together with SQLite's own transaction state. The commit hook reports attempted commitment, not successful commitment. |
-| `engine/include/moriarty/engine/database.h`, `engine/src/database.cpp` | Named database scopes, configuration-driven settings, the per-scope database execution boundary with submitter-attributed completion observation, transactional schema initialization and versioning, optional committed-change tracking whose publication happens at this execution boundary once successful transaction completion is established, rather than from SQLite's commit hook, the readiness store and the `database` subsystem state machine. |
-| `engine/include/moriarty/engine/change_notification.h`, `engine/src/change_notification.cpp` | The notification contract (`ChangeNotification`, `SubscriptionInterest`), the bounded `ChangeDispatcher` with consolidation, overflow reporting and refresh-required signalling, and the `notification` subsystem state machine (`notify::DISPATCH`). |
-| `engine/include/moriarty/engine/transport.h`, `engine/src/transport.cpp` | The native socket RAII boundary: socket creation, ownership and release, nonblocking mode, TCP_NODELAY, SO_REUSEADDR, operating-system buffer bounds, address resolution (synchronous and off-context asynchronous), bind and listen, accept, nonblocking connect and establishment completion, partial send and receive, orderly shutdown, zero-timeout readiness probing and meaningful network error classification. Platform details are confined to the implementation file. |
-| `engine/include/moriarty/engine/tcp_transport.h`, `engine/src/tcp_transport.cpp` | Configuration-driven `TcpTransportSettings` with documented defaults (loopback `127.0.0.1`, port `1701`), bidirectional `TcpConnection` byte transport with bounded send and receive buffering, explicit submission refusal, backpressure, monotonic never-reused connection identity, the `ConnectionDirectory` identity and observation store with weak ownership, `ListenerReadinessStore`, and the `TcpListener`, `AcceptedConnection` and `OutboundConnection` state machines. |
+| `engine/CMakeLists.txt` | C++20, warnings, out-of-source guard, system SQLite via pkg-config, `alice_engine_core` including the vendored parser, the native socket boundary and the TCP transport, the development executable, the smoke test, twenty state machine checks, twelve diagnostic checks, eight JSON checks, seven configuration checks, nine provider checks, five loader checks, nineteen database checks, twenty-two notification checks, twenty-five transport checks and an optional sanitizer selection. |
+| `engine/include/alice/engine/state_machine.h` | Common system state vocabulary, `StateValue`, `PendingState`, `StateSnapshot`, `StateCell`, the common base with per-implementation naming hooks and restricted processing-claim manipulation. |
+| `engine/include/alice/engine/state_machine_list.h` | Registered collection and list processor; diagnostic snapshot carries implementation name and resolved state name. |
+| `engine/include/alice/engine/diagnostic.h` | Diagnostic record contract, sink contract, bounded publisher, bounded transition recorder and the diagnostic state machine. JSON escaping is declared by the JSON boundary so one escaping implementation exists. |
+| `engine/include/alice/engine/json.h` | The JSON processing boundary: one value kind, the engine value tree, one parse entry point, compact serialization, the common string escaping mechanism and the nesting-depth bound. No parser type appears here. |
+| `engine/include/alice/engine/configuration.h` | Configuration file loading, typed retrieval by path, required and optional values with defined defaults, nested section and array access, and distinct file-access, parse and root-kind failures. |
+| `engine/include/alice/engine/provider_configuration.h` | Interpretation of the existing Alice provider configuration: roles, provider identities and kinds, endpoint and generation fields, preserved provider-specific properties, credential references and the parsing-versus-communication distinction. |
+| `engine/include/alice/engine/configuration_loader.h` | The configuration state machine (`config` namespace), the readiness store and the configuration request vocabulary. |
+| `engine/src/state_machine.cpp`, `engine/src/state_machine_list.cpp`, `engine/src/diagnostic.cpp`, `engine/src/json.cpp`, `engine/src/configuration.cpp`, `engine/src/provider_configuration.cpp`, `engine/src/configuration_loader.cpp` | Common infrastructure, diagnostics and Assignment 3.1 subsystems, built as `alice_engine_core`. |
+| `engine/include/alice/engine/sqlite.h`, `engine/src/sqlite.cpp` | The SQLite RAII boundary: connections, prepared statements, parameter binding, result consumption, transactions and error reporting over the system SQLite C library, plus `RowChange`, `ChangeHooks` and `Connection::isAutoCommit()`, exposing SQLite's own update, commit and rollback hooks together with SQLite's own transaction state. The commit hook reports attempted commitment, not successful commitment. |
+| `engine/include/alice/engine/database.h`, `engine/src/database.cpp` | Named database scopes, configuration-driven settings, the per-scope database execution boundary with submitter-attributed completion observation, transactional schema initialization and versioning, optional committed-change tracking whose publication happens at this execution boundary once successful transaction completion is established, rather than from SQLite's commit hook, the readiness store and the `database` subsystem state machine. |
+| `engine/include/alice/engine/change_notification.h`, `engine/src/change_notification.cpp` | The notification contract (`ChangeNotification`, `SubscriptionInterest`), the bounded `ChangeDispatcher` with consolidation, overflow reporting and refresh-required signalling, and the `notification` subsystem state machine (`notify::DISPATCH`). |
+| `engine/include/alice/engine/transport.h`, `engine/src/transport.cpp` | The native socket RAII boundary: socket creation, ownership and release, nonblocking mode, TCP_NODELAY, SO_REUSEADDR, operating-system buffer bounds, address resolution (synchronous and off-context asynchronous), bind and listen, accept, nonblocking connect and establishment completion, partial send and receive, orderly shutdown, zero-timeout readiness probing and meaningful network error classification. Platform details are confined to the implementation file. |
+| `engine/include/alice/engine/tcp_transport.h`, `engine/src/tcp_transport.cpp` | Configuration-driven `TcpTransportSettings` with documented defaults (loopback `127.0.0.1`, port `1701`), bidirectional `TcpConnection` byte transport with bounded send and receive buffering, explicit submission refusal, backpressure, monotonic never-reused connection identity, the `ConnectionDirectory` identity and observation store with weak ownership, `ListenerReadinessStore`, and the `TcpListener`, `AcceptedConnection` and `OutboundConnection` state machines. |
 | `engine/third_party/simpleson/` | Vendored Simpleson (`json.h`, `json.cpp`, `LICENSE.md`) plus `PROVENANCE.md` recording upstream revision, licence, remaining limitations and every local modification. `json.h` is unmodified. |
 | `engine/src/main.cpp` | Runs the production engine with `--engine`; the synthetic demonstration by default; `--diagnostics-demo` runs the sustained diagnostics demonstration; `--configuration-demo` runs the configuration demonstration; `--database-demo` runs the database demonstration; `--notification-demo` runs the database change notification demonstration; `--transport-demo` runs the TCP transport demonstration; `--transport-peer=host:port` runs a separate operating-system TCP peer process; `--transport-port=` names the isolated listening port. |
 | `engine/src/production_startup.h`, `engine/src/production_startup.cpp` | The production engine startup: configuration loader, database subsystem, change notifier, listening endpoint, protocol sessions, native filesystem capabilities and the diagnostics publisher, each through its own state machine. |

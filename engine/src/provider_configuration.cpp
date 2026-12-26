@@ -1,6 +1,6 @@
-#include "moriarty/engine/provider_configuration.h"
+#include "alice/engine/provider_configuration.h"
 
-namespace moriarty::engine::provider
+namespace alice::engine::provider
 {
 
 namespace
@@ -20,7 +20,7 @@ const char* const knownProviderIdentities[] = {
     "cohere",
     "perplexity",
     "gemini",
-    "moriarty-remote",
+    "alice-remote",
     "litellm",
     "deepseek",
     "demonroute",
@@ -31,7 +31,7 @@ const char* const knownProviderIdentities[] = {
     "llamacpp",
     "openai-compatible",
     "qvac",
-    "moriarty-p2p"
+    "alice-p2p"
 };
 
 // Provider identities with a fixed public endpoint. Mirrors HOSTED_PROVIDERS in
@@ -451,7 +451,7 @@ std::string describeProviderKind(ProviderKind kind)
         return "local endpoint";
 
     case ProviderKind::RemoteGateway:
-        return "moriarty gateway";
+        return "alice gateway";
 
     case ProviderKind::ChatGptPlan:
         return "chatgpt plan";
@@ -475,10 +475,10 @@ ProviderKind classifyProviderKind(std::string_view provider)
     if (provider == "copilot")
         return ProviderKind::Copilot;
 
-    if (provider == "moriarty-p2p")
+    if (provider == "alice-p2p")
         return ProviderKind::PairedDevice;
 
-    if (provider == "moriarty-remote")
+    if (provider == "alice-remote")
         return ProviderKind::RemoteGateway;
 
     if (containsIdentity(hostedProviderIdentities,

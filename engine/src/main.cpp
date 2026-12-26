@@ -10,7 +10,7 @@
  * over the protocol. It requires no inference provider and remains operational
  * with no connected extension. Stop with SIGINT/SIGTERM or the duration limit.
 
- * --engine-port=N: the production listening port. Defaults to Moriarty's
+ * --engine-port=N: the production listening port. Defaults to Alice's
  * documented default of 1701 on loopback; 0 requests an operating-system-
  * assigned ephemeral port. A port that cannot be bound is reported explicitly
  * and the engine exits with failure; it is never silently reselected.
@@ -115,9 +115,9 @@
 #include <unistd.h>
 
 #include "demo_state_machines.h"
-#include "moriarty/engine/diagnostic.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/diagnostic.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 #include "configuration_demo.h"
 #include "database_demo.h"
 #include "notification_demo.h"
@@ -129,11 +129,11 @@
 namespace
 {
 
-using moriarty::engine::InstanceId;
-using moriarty::engine::StateValue;
-using moriarty::engine::StateMachine;
-using moriarty::engine::DiagnosticPublisher;
-using moriarty::engine::StateMachineList;
+using alice::engine::InstanceId;
+using alice::engine::StateValue;
+using alice::engine::StateMachine;
+using alice::engine::DiagnosticPublisher;
+using alice::engine::StateMachineList;
 
 // Synthetic demonstration cadence. This exists only so the default
 // demonstration terminates promptly. It is not an architectural scheduling
@@ -164,7 +164,7 @@ std::string labelFor(const std::unordered_map<InstanceId, std::string>& labels, 
 // Print the command-line usage.
 void printHelp()
 {
-    std::cout << "moriarty-engine — the Moriarty native engine development executable.\n\n";
+    std::cout << "alice-engine — the Alice native engine development executable.\n\n";
     std::cout << "Normal invocation (no arguments) launches the production engine:\n";
     std::cout << "  the listening endpoint serves the existing native protocol and the\n";
     std::cout << "  browser interface (HTTP static assets and WebSocket) on the same port.\n\n";
@@ -174,13 +174,13 @@ void printHelp()
     std::cout << "                                              an explicit port prevails over the engine\n";
     std::cout << "                                              configuration file's transport.port.\n";
     std::cout << "  --engine-storage-root=DIR       isolated storage root for databases and capabilities.\n";
-    std::cout << "                                              default ~/.moriarty/engine when nothing\n";
+    std::cout << "                                              default ~/.alice/engine when nothing\n";
     std::cout << "                                              names one; it is never the workspace root.\n";
     std::cout << "  --engine-config=FILE            engine configuration file.\n";
-    std::cout << "                                              default ~/.moriarty/engine/config.json when\n";
+    std::cout << "                                              default ~/.alice/engine/config.json when\n";
     std::cout << "                                              that file exists.\n";
-    std::cout << "  --providers-config=FILE         existing Moriarty provider configuration file.\n";
-    std::cout << "                                              default ~/.moriarty/moriarty-providers.json\n";
+    std::cout << "  --providers-config=FILE         existing Alice provider configuration file.\n";
+    std::cout << "                                              default ~/.alice/alice-providers.json\n";
     std::cout << "                                              when that file exists.\n";
     std::cout << "  --web-root=DIR                  browser interface static asset directory.\n";
     std::cout << "  --demo-duration-ms=N           graceful stop after N milliseconds.\n";
@@ -232,7 +232,7 @@ std::string deriveWebRoot(const std::string& executablePath)
 
 void printHeader()
 {
-    std::cout << "Moriarty native engine development build" << '\n';
+    std::cout << "Alice native engine development build" << '\n';
     std::cout << "Assignment 2: common state machine infrastructure and registered-instance list processor\n";
     std::cout << '\n';
     std::cout << "SYNTHETIC DEMONSTRATION. The state machines below are synthetic fixtures.\n";
@@ -404,7 +404,7 @@ int runSyntheticDemonstration()
     {
         std::cout << "SYNTHETIC: requesting REINITIALIZING for instance " << waitingWorker->id()
                   << ". The request becomes effective at the beginning of the next opportunity.\n";
-        waitingWorker->requestState(moriarty::engine::system::REINITIALIZING);
+        waitingWorker->requestState(alice::engine::system::REINITIALIZING);
 
         for (std::size_t pass = 1; pass <= reinitializationPasses; ++pass)
             settlePass(list, progressPasses + pass, labels, previous);
@@ -417,9 +417,9 @@ int runSyntheticDemonstration()
     std::cout << "SYNTHETIC: requesting SHUTDOWN for the persistent subsystem and the waiting worker.\n";
     std::cout << "SYNTHETIC: an external shutdown request does not relieve either machine of settling.\n";
 
-    subsystem->requestState(moriarty::engine::system::SHUTDOWN);
+    subsystem->requestState(alice::engine::system::SHUTDOWN);
     if (waitingWorker != nullptr)
-        waitingWorker->requestState(moriarty::engine::system::SHUTDOWN);
+        waitingWorker->requestState(alice::engine::system::SHUTDOWN);
 
     // Release every demonstration-owned reference to the temporary workers so
     // retirement actually destroys them. The inspection handle is released too:
@@ -465,7 +465,7 @@ int runSyntheticDemonstration()
 
 void printDemoHeader()
 {
-    std::cout << "Moriarty native engine development build" << '\n';
+    std::cout << "Alice native engine development build" << '\n';
     std::cout << "Assignment 3: live engine diagnostics and the sustained synthetic demonstration\n";
     std::cout << '\n';
     std::cout << "SYNTHETIC DEMONSTRATION (diagnostics mode). The workload state machines are\n";
@@ -483,14 +483,14 @@ int runDiagnosticsDemonstration(long long durationMs)
     StateMachineList machines;
     DiagnosticPublisher publisher(256);
 
-    moriarty::engine::EngineIdentity identity;
-    identity.id = "moriarty-native-engine";
-    identity.build = "Moriarty native engine development build";
+    alice::engine::EngineIdentity identity;
+    identity.id = "alice-native-engine";
+    identity.build = "Alice native engine development build";
     identity.processId = static_cast<int>(getpid());
     identity.startedAt = std::chrono::steady_clock::now();
     identity.syntheticWorkload = true;
 
-    auto diagnostics = machines.create<moriarty::engine::diagnostics::EngineDiagnostics>(
+    auto diagnostics = machines.create<alice::engine::diagnostics::EngineDiagnostics>(
         machines, identity, &publisher, std::chrono::milliseconds(250));
     auto subsystem = machines.create<synthetic::PersistentSubsystem>();
     auto supervisor = machines.create<synthetic::demo::DemoSupervisor>(
@@ -516,9 +516,9 @@ int runDiagnosticsDemonstration(long long durationMs)
         {
             stopping = true;
             std::cout << "SYNTHETIC: graceful shutdown requested; instances settle through their own states.\n";
-            diagnostics->requestState(moriarty::engine::system::SHUTDOWN);
-            subsystem->requestState(moriarty::engine::system::SHUTDOWN);
-            supervisor->requestState(moriarty::engine::system::SHUTDOWN);
+            diagnostics->requestState(alice::engine::system::SHUTDOWN);
+            subsystem->requestState(alice::engine::system::SHUTDOWN);
+            supervisor->requestState(alice::engine::system::SHUTDOWN);
         }
 
         machines.processOnce();
@@ -573,9 +573,9 @@ int main(int argc, char** argv)
     std::int32_t transportPort = 0;
     long long durationMs = 0;
 
-    moriarty::engine::ConfigurationDemoPaths paths;
-    moriarty::engine::DatabaseDemoPaths databasePaths;
-    moriarty::engine::NotificationDemoPaths notificationPaths;
+    alice::engine::ConfigurationDemoPaths paths;
+    alice::engine::DatabaseDemoPaths databasePaths;
+    alice::engine::NotificationDemoPaths notificationPaths;
 
     for (int index = 1; index < argc; ++index)
     {
@@ -644,7 +644,7 @@ int main(int argc, char** argv)
 
     if (engineMode)
     {
-        moriarty::engine::ProductionEnginePaths productionPaths;
+        alice::engine::ProductionEnginePaths productionPaths;
         productionPaths.port = enginePort;
         productionPaths.portExplicit = enginePortExplicit;
         productionPaths.engineConfiguration = paths.engineConfiguration;
@@ -652,47 +652,47 @@ int main(int argc, char** argv)
         productionPaths.storageRoot = engineStorageRoot;
         productionPaths.durationMs = durationMs;
     productionPaths.webRoot = webRoot.empty() ? deriveWebRoot(argv[0]) : webRoot;
-        return moriarty::engine::runProductionEngine(productionPaths);
+        return alice::engine::runProductionEngine(productionPaths);
     }
 
     if (diagnosticsDemo)
         return runDiagnosticsDemonstration(durationMs);
 
     if (configurationDemo)
-        return moriarty::engine::runConfigurationDemonstration(paths);
+        return alice::engine::runConfigurationDemonstration(paths);
 
     if (databaseDemo)
-        return moriarty::engine::runDatabaseDemonstration(databasePaths);
+        return alice::engine::runDatabaseDemonstration(databasePaths);
 
     if (notificationDemo)
-        return moriarty::engine::runNotificationDemonstration(notificationPaths);
+        return alice::engine::runNotificationDemonstration(notificationPaths);
 
     if (!transportPeer.empty())
-        return moriarty::engine::runTransportPeerMode(transportPeer, 1024);
+        return alice::engine::runTransportPeerMode(transportPeer, 1024);
 
     if (capabilityDemo)
     {
-        moriarty::engine::CapabilityDemonstrationPaths capabilityPaths;
+        alice::engine::CapabilityDemonstrationPaths capabilityPaths;
         capabilityPaths.port = capabilityPort;
         capabilityPaths.storageRoot = capabilityStorageRoot;
         capabilityPaths.durationMs = durationMs;
-        return moriarty::engine::runCapabilityDemonstration(capabilityPaths);
+        return alice::engine::runCapabilityDemonstration(capabilityPaths);
     }
 
     if (protocolDemo)
     {
-        moriarty::engine::protocol::ProtocolDemonstrationPaths protocolPaths;
+        alice::engine::protocol::ProtocolDemonstrationPaths protocolPaths;
         protocolPaths.port = protocolPort;
         protocolPaths.durationMs = durationMs;
-        return moriarty::engine::protocol::runProtocolDemonstration(protocolPaths);
+        return alice::engine::protocol::runProtocolDemonstration(protocolPaths);
     }
 
     if (transportDemo)
     {
-        moriarty::engine::TransportDemoPaths transportPaths;
+        alice::engine::TransportDemoPaths transportPaths;
         transportPaths.port = transportPort;
         transportPaths.durationMs = durationMs;
-        return moriarty::engine::runTransportDemonstration(transportPaths);
+        return alice::engine::runTransportDemonstration(transportPaths);
     }
 
     if (syntheticDemo)
@@ -702,7 +702,7 @@ int main(int argc, char** argv)
     // listening endpoint serves the existing native protocol and the browser
     // interface on the same port. Every synthetic demonstration remains available
     // through its explicit development flag.
-    moriarty::engine::ProductionEnginePaths defaultPaths;
+    alice::engine::ProductionEnginePaths defaultPaths;
     defaultPaths.port = enginePort;
     defaultPaths.portExplicit = enginePortExplicit;
     defaultPaths.engineConfiguration = paths.engineConfiguration;
@@ -711,5 +711,5 @@ int main(int argc, char** argv)
     defaultPaths.durationMs = durationMs;
     defaultPaths.webRoot = webRoot.empty() ? deriveWebRoot(argv[0]) : webRoot;
 
-    return moriarty::engine::runProductionEngine(defaultPaths);
+    return alice::engine::runProductionEngine(defaultPaths);
 }

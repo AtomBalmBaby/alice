@@ -1,10 +1,10 @@
-#include "moriarty/engine/configuration.h"
+#include "alice/engine/configuration.h"
 
 #include <fstream>
 #include <sstream>
 #include <limits>
 
-namespace moriarty::engine::configuration
+namespace alice::engine::configuration
 {
 
 namespace

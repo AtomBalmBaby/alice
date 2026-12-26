@@ -10,10 +10,10 @@
 
 #include <algorithm>
 
-#include "moriarty/engine/protocol_session.h"
-#include "moriarty/engine/project_registry.h"
+#include "alice/engine/protocol_session.h"
+#include "alice/engine/project_registry.h"
 
-namespace moriarty::engine::protocol
+namespace alice::engine::protocol
 {
 
 // ---------------------------------------------------------------------------
@@ -126,7 +126,7 @@ void ProtocolDiagnosticHub::publish(const std::string& framedRecord)
 
     std::string payload = framedRecord;
 
-    const std::string prefix = moriarty::engine::diagnosticRecordPrefix;
+    const std::string prefix = alice::engine::diagnosticRecordPrefix;
 
     if (payload.compare(0, prefix.size(), prefix) == 0)
         payload.erase(0, prefix.size());
@@ -603,19 +603,19 @@ std::string ProtocolSession::implementationName() const
 
 std::string ProtocolSession::describeState(StateValue value) const
 {
-    if (value == moriarty::engine::system::INITIALIZING)
+    if (value == alice::engine::system::INITIALIZING)
         return "system:INITIALIZING";
 
-    if (value == moriarty::engine::system::REINITIALIZING)
+    if (value == alice::engine::system::REINITIALIZING)
         return "system:REINITIALIZING";
 
-    if (value == moriarty::engine::system::ERROR)
+    if (value == alice::engine::system::ERROR)
         return "system:ERROR";
 
-    if (value == moriarty::engine::system::SHUTDOWN)
+    if (value == alice::engine::system::SHUTDOWN)
         return "system:SHUTDOWN";
 
-    if (value == moriarty::engine::system::FINISHED)
+    if (value == alice::engine::system::FINISHED)
         return "system:FINISHED";
 
     if (value == session::HANDSHAKE)
@@ -630,7 +630,7 @@ std::string ProtocolSession::describeState(StateValue value) const
     if (value == session::CLOSING)
         return "session:CLOSING";
 
-    return moriarty::engine::StateMachine::describeState(value);
+    return alice::engine::StateMachine::describeState(value);
 }
 
 std::string ProtocolSession::participant() const
@@ -1261,19 +1261,19 @@ void ProtocolSession::execute()
             if (context_)
                 context_->recordDisconnect();
 
-            state = moriarty::engine::system::FINISHED;
+            state = alice::engine::system::FINISHED;
         }
 
         break;
 
-        case moriarty::engine::system::SHUTDOWN:
+        case alice::engine::system::SHUTDOWN:
         {
             state = session::DRAINING;
         }
 
         break;
 
-        case moriarty::engine::system::ERROR:
+        case alice::engine::system::ERROR:
         {
             state = session::CLOSING;
         }
@@ -1282,7 +1282,7 @@ void ProtocolSession::execute()
 
         default:
         {
-            state = moriarty::engine::system::ERROR;
+            state = alice::engine::system::ERROR;
         }
 
         break;
@@ -1671,7 +1671,7 @@ void ProtocolSession::handleDiscover(const Message& message)
     response.hasSettlement = true;
     response.succeeded = true;
     response.declarations = context_->capabilities().catalog();
-    response.resultType = "moriarty_catalog";
+    response.resultType = "alice_catalog";
 
     ProtocolError error;
     enqueue(response, error);

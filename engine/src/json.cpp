@@ -1,4 +1,4 @@
-#include "moriarty/engine/json.h"
+#include "alice/engine/json.h"
 
 // The vendored parser is private to this translation unit. Its types are never
 // exposed through the engine boundary.
@@ -7,7 +7,7 @@
 #include <cerrno>
 #include <cstdlib>
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 namespace

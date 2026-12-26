@@ -1,5 +1,5 @@
-#ifndef MORIARTY_ENGINE_TCP_DEMO_H
-#define MORIARTY_ENGINE_TCP_DEMO_H
+#ifndef ALICE_ENGINE_TCP_DEMO_H
+#define ALICE_ENGINE_TCP_DEMO_H
 
 //
 // The Assignment 6 sustained TCP transport demonstration.
@@ -20,7 +20,7 @@
 #include <cstdint>
 #include <string>
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 struct TransportDemoPaths
@@ -47,4 +47,4 @@ int runTransportPeerMode(const std::string& endpoint, std::size_t payloadLength)
 
 }
 
-#endif // MORIARTY_ENGINE_TCP_DEMO_H
+#endif // ALICE_ENGINE_TCP_DEMO_H

@@ -7,13 +7,13 @@
 // continuity-report requests; no second dispatch path exists.
 //
 
-#include "moriarty/engine/session_capabilities.h"
+#include "alice/engine/session_capabilities.h"
 
 #include <atomic>
 #include <chrono>
 #include <sstream>
 
-namespace moriarty::engine::capabilities
+namespace alice::engine::capabilities
 {
 
 namespace

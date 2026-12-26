@@ -7,18 +7,18 @@
 #include <thread>
 #include <vector>
 
-#include "moriarty/engine/configuration.h"
-#include "moriarty/engine/configuration_loader.h"
-#include "moriarty/engine/diagnostic.h"
-#include "moriarty/engine/provider_configuration.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/configuration.h"
+#include "alice/engine/configuration_loader.h"
+#include "alice/engine/diagnostic.h"
+#include "alice/engine/provider_configuration.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 
-#ifndef MORIARTY_ENGINE_FIXTURE_DIR
-#define MORIARTY_ENGINE_FIXTURE_DIR "engine/tests/fixtures"
+#ifndef ALICE_ENGINE_FIXTURE_DIR
+#define ALICE_ENGINE_FIXTURE_DIR "engine/tests/fixtures"
 #endif
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 namespace
@@ -31,7 +31,7 @@ constexpr std::size_t diagnosticObservationPasses = 12;
 
 std::string fixturePath(const std::string& name)
 {
-    return std::string(MORIARTY_ENGINE_FIXTURE_DIR) + "/" + name;
+    return std::string(ALICE_ENGINE_FIXTURE_DIR) + "/" + name;
 }
 
 std::string chosenPath(const std::string& requested, const std::string& fixture)
@@ -59,7 +59,7 @@ std::string describe(const std::optional<bool>& value)
 
 void printHeader()
 {
-    std::cout << "Moriarty native engine development build\n";
+    std::cout << "Alice native engine development build\n";
     std::cout << "Assignment 3.1: JSON processing, configuration loading and provider interpretation\n";
     std::cout << '\n';
     std::cout << "The loading code below is the production implementation. The configuration files it\n";
@@ -331,8 +331,8 @@ int runConfigurationDemonstration(const ConfigurationDemoPaths& paths)
     DiagnosticPublisher publisher(256);
 
     EngineIdentity identity;
-    identity.id = "moriarty-native-engine";
-    identity.build = "Moriarty native engine development build";
+    identity.id = "alice-native-engine";
+    identity.build = "Alice native engine development build";
     identity.syntheticWorkload = true;
 
     // The diagnostic machine is an ordinary registered instance. It receives

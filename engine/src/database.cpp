@@ -1,9 +1,9 @@
-#include "moriarty/engine/database.h"
+#include "alice/engine/database.h"
 
 #include <filesystem>
 #include <utility>
 
-namespace moriarty::engine::database
+namespace alice::engine::database
 {
 
 namespace

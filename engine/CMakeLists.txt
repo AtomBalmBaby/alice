@@ -1,8 +1,8 @@
-# Moriarty native engine — independently buildable C++ subproject.
+# Alice native engine — independently buildable C++ subproject.
 #
 # This build never requires the TypeScript extension build or VS Code. Native
 # build artifacts stay inside this subproject's own build tree, disjoint from
-# the extension's out/, .test-build/, moriarty/ and any VSIX path.
+# the extension's out/, .test-build/, alice/ and any VSIX path.
 #
 # Assignment 1 established the build foundation. Assignment 2 added the common
 # state machine infrastructure and the registered-instance list processor, plus
@@ -35,7 +35,7 @@
 
 cmake_minimum_required(VERSION 3.16)
 
-project(moriarty_engine
+project(alice_engine
         LANGUAGES CXX
         VERSION 0.2.0)
 
@@ -63,22 +63,22 @@ endif()
 # Optional sanitizer verification for the concurrency-sensitive checks. This is
 # a build configuration choice only; it adds no dependency and does not change
 # the default build. Accepted values: thread, address, undefined, or empty.
-set(MORIARTY_ENGINE_SANITIZER "" CACHE STRING
+set(ALICE_ENGINE_SANITIZER "" CACHE STRING
     "Optional native sanitizer: thread, address, undefined or empty.")
 
-if(NOT MORIARTY_ENGINE_SANITIZER STREQUAL "" AND NOT MSVC)
-    if(MORIARTY_ENGINE_SANITIZER STREQUAL "thread")
+if(NOT ALICE_ENGINE_SANITIZER STREQUAL "" AND NOT MSVC)
+    if(ALICE_ENGINE_SANITIZER STREQUAL "thread")
         add_compile_options(-fsanitize=thread -g)
         add_link_options(-fsanitize=thread)
-    elseif(MORIARTY_ENGINE_SANITIZER STREQUAL "address")
+    elseif(ALICE_ENGINE_SANITIZER STREQUAL "address")
         add_compile_options(-fsanitize=address,undefined -g)
         add_link_options(-fsanitize=address,undefined)
-    elseif(MORIARTY_ENGINE_SANITIZER STREQUAL "undefined")
+    elseif(ALICE_ENGINE_SANITIZER STREQUAL "undefined")
         add_compile_options(-fsanitize=undefined -g)
         add_link_options(-fsanitize=undefined)
     else()
         message(FATAL_ERROR
-            "MORIARTY_ENGINE_SANITIZER must be thread, address, undefined or empty.")
+            "ALICE_ENGINE_SANITIZER must be thread, address, undefined or empty.")
     endif()
 endif()
 
@@ -88,18 +88,18 @@ enable_testing()
 # system library rather than vendoring an amalgamation or a second embedded
 # database implementation.
 find_package(PkgConfig REQUIRED)
-pkg_check_modules(MORIARTY_SQLITE3 REQUIRED sqlite3)
+pkg_check_modules(ALICE_SQLITE3 REQUIRED sqlite3)
 
 # The system libcurl library: the mature, lightweight HTTP client for inference
 # provider communication. HTTP and TLS are not implemented in the engine; the
 # system library provides them, found through pkg-config like the SQLite library.
-pkg_check_modules(MORIARTY_LIBCURL REQUIRED libcurl)
+pkg_check_modules(ALICE_LIBCURL REQUIRED libcurl)
 
 # The system OpenSSL libcrypto library: the established SHA-1 digest and base64
 # encoding used by the browser interface's WebSocket handshake. No cryptographic
 # primitive is reimplemented in the engine; it is found through pkg-config like
 # the SQLite and libcurl libraries.
-pkg_check_modules(MORIARTY_LIBCRYPTO REQUIRED libcrypto)
+pkg_check_modules(ALICE_LIBCRYPTO REQUIRED libcrypto)
 
 # Common infrastructure, shared by the development executable and the tests so
 # verification exercises the production interfaces rather than a copy.
@@ -107,7 +107,7 @@ pkg_check_modules(MORIARTY_LIBCRYPTO REQUIRED libcrypto)
 # The vendored JSON parser is compiled into the core library here. Its own types
 # are used only inside engine/src/json.cpp, so no parser type crosses the JSON
 # processing boundary. See engine/third_party/simpleson/PROVENANCE.md.
-add_library(moriarty_engine_core
+add_library(alice_engine_core
     src/state_machine.cpp
     src/state_machine_list.cpp
     src/diagnostic.cpp
@@ -154,31 +154,31 @@ add_library(moriarty_engine_core
     src/production_startup.cpp
     src/protocol_demo.cpp
 )
-target_include_directories(moriarty_engine_core PUBLIC include)
-target_include_directories(moriarty_engine_core SYSTEM PUBLIC ${MORIARTY_SQLITE3_INCLUDE_DIRS})
-target_include_directories(moriarty_engine_core SYSTEM PUBLIC ${MORIARTY_LIBCURL_INCLUDE_DIRS})
-target_link_libraries(moriarty_engine_core PUBLIC ${MORIARTY_SQLITE3_LIBRARIES})
-target_link_libraries(moriarty_engine_core PUBLIC ${MORIARTY_LIBCURL_LIBRARIES})
-target_include_directories(moriarty_engine_core SYSTEM PUBLIC ${MORIARTY_LIBCRYPTO_INCLUDE_DIRS})
-target_link_libraries(moriarty_engine_core PUBLIC ${MORIARTY_LIBCRYPTO_LIBRARIES})
+target_include_directories(alice_engine_core PUBLIC include)
+target_include_directories(alice_engine_core SYSTEM PUBLIC ${ALICE_SQLITE3_INCLUDE_DIRS})
+target_include_directories(alice_engine_core SYSTEM PUBLIC ${ALICE_LIBCURL_INCLUDE_DIRS})
+target_link_libraries(alice_engine_core PUBLIC ${ALICE_SQLITE3_LIBRARIES})
+target_link_libraries(alice_engine_core PUBLIC ${ALICE_LIBCURL_LIBRARIES})
+target_include_directories(alice_engine_core SYSTEM PUBLIC ${ALICE_LIBCRYPTO_INCLUDE_DIRS})
+target_link_libraries(alice_engine_core PUBLIC ${ALICE_LIBCRYPTO_LIBRARIES})
 
-add_executable(moriarty-engine
+add_executable(alice-engine
     src/main.cpp
     src/demo_state_machines.cpp
     src/configuration_demo.cpp
     src/database_demo.cpp
     src/notification_demo.cpp
     src/tcp_demo.cpp)
-target_link_libraries(moriarty-engine PRIVATE moriarty_engine_core)
-target_compile_definitions(moriarty-engine PRIVATE
-    MORIARTY_ENGINE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+target_link_libraries(alice-engine PRIVATE alice_engine_core)
+target_compile_definitions(alice-engine PRIVATE
+    ALICE_ENGINE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 
 # Minimal executable smoke test: runs the built engine and requires a
 # successful exit code. The engine path is supplied as a compile definition so
 # the test exercises the actual artifact rather than a copy.
 add_executable(engine_smoke_test tests/smoke_test.cpp)
 target_compile_definitions(engine_smoke_test PRIVATE
-    MORIARTY_ENGINE_PATH="$<TARGET_FILE:moriarty-engine>")
+    ALICE_ENGINE_PATH="$<TARGET_FILE:alice-engine>")
 add_test(NAME engine_smoke COMMAND engine_smoke_test)
 
 # Focused state machine verification. One executable, one named CTest per
@@ -186,7 +186,7 @@ add_test(NAME engine_smoke COMMAND engine_smoke_test)
 # checks are the Assignment 2 behavioural coverage; the remaining nine are the
 # Assignment 2.1 regression coverage.
 add_executable(state_machine_test tests/state_machine_test.cpp)
-target_link_libraries(state_machine_test PRIVATE moriarty_engine_core)
+target_link_libraries(state_machine_test PRIVATE alice_engine_core)
 
 set(STATE_MACHINE_CHECKS
     ordered-progression
@@ -218,7 +218,7 @@ endforeach()
 # Focused diagnostic verification. One executable, one named CTest per area,
 # so each area has its own real exit code.
 add_executable(engine_diagnostics_test tests/diagnostics_test.cpp)
-target_link_libraries(engine_diagnostics_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_diagnostics_test PRIVATE alice_engine_core)
 
 set(DIAGNOSTIC_CHECKS
     diagnostic-instance-identity
@@ -241,7 +241,7 @@ endforeach()
 
 # Focused JSON boundary verification.
 add_executable(engine_json_test tests/json_test.cpp)
-target_link_libraries(engine_json_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_json_test PRIVATE alice_engine_core)
 
 set(JSON_CHECKS
     json-valid-parse
@@ -260,9 +260,9 @@ endforeach()
 # Focused configuration loading verification. The fixtures are sanitized and
 # live in the source tree, so their location is supplied as a compile definition.
 add_executable(engine_configuration_test tests/configuration_test.cpp)
-target_link_libraries(engine_configuration_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_configuration_test PRIVATE alice_engine_core)
 target_compile_definitions(engine_configuration_test PRIVATE
-    MORIARTY_ENGINE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    ALICE_ENGINE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 
 set(CONFIGURATION_CHECKS
     configuration-file-access-failure
@@ -279,9 +279,9 @@ endforeach()
 
 # Focused provider configuration compatibility verification.
 add_executable(engine_provider_configuration_test tests/provider_configuration_test.cpp)
-target_link_libraries(engine_provider_configuration_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_provider_configuration_test PRIVATE alice_engine_core)
 target_compile_definitions(engine_provider_configuration_test PRIVATE
-    MORIARTY_ENGINE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    ALICE_ENGINE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 
 set(PROVIDER_CONFIGURATION_CHECKS
     provider-object-keyed-format
@@ -300,9 +300,9 @@ endforeach()
 
 # Focused configuration lifecycle verification.
 add_executable(engine_configuration_loader_test tests/configuration_loader_test.cpp)
-target_link_libraries(engine_configuration_loader_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_configuration_loader_test PRIVATE alice_engine_core)
 target_compile_definitions(engine_configuration_loader_test PRIVATE
-    MORIARTY_ENGINE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    ALICE_ENGINE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 
 set(CONFIGURATION_LOADER_CHECKS
     loader-readiness-after-successful-load
@@ -319,9 +319,9 @@ endforeach()
 # exit code. Database fixtures live in isolated scratch directories created by
 # the test itself; no production database is touched.
 add_executable(engine_database_test tests/database_test.cpp)
-target_link_libraries(engine_database_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_database_test PRIVATE alice_engine_core)
 target_compile_definitions(engine_database_test PRIVATE
-    MORIARTY_ENGINE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+    ALICE_ENGINE_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
 
 set(DATABASE_CHECKS
     database-create-and-reopen
@@ -352,7 +352,7 @@ endforeach()
 # exit code. Every database lives in an isolated scratch directory created by the
 # test itself; no production database is touched.
 add_executable(engine_change_notification_test tests/change_notification_test.cpp)
-target_link_libraries(engine_change_notification_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_change_notification_test PRIVATE alice_engine_core)
 
 set(CHANGE_NOTIFICATION_CHECKS
     notification-commit-publishes
@@ -389,7 +389,7 @@ endforeach()
 # ports. No production network service, firewall or configuration is touched, and
 # the transport is exercised through real sockets rather than simulated queues.
 add_executable(engine_transport_test tests/transport_test.cpp)
-target_link_libraries(engine_transport_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_transport_test PRIVATE alice_engine_core)
 
 set(TRANSPORT_CHECKS
     transport-socket-resource-lifecycle
@@ -430,11 +430,11 @@ endforeach()
 # golden vectors under engine/protocol/fixtures are the authority for frame bytes, so
 # neither implementation defines the layout by asserting its own output.
 add_executable(engine_protocol_test tests/protocol_test.cpp)
-target_link_libraries(engine_protocol_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_protocol_test PRIVATE alice_engine_core)
 target_include_directories(engine_protocol_test PRIVATE src)
-target_link_libraries(engine_protocol_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_protocol_test PRIVATE alice_engine_core)
 target_compile_definitions(engine_protocol_test PRIVATE
-    MORIARTY_PROTOCOL_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/protocol/fixtures")
+    ALICE_PROTOCOL_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/protocol/fixtures")
 
 set(PROTOCOL_CHECKS
     protocol-golden-frame-encoding
@@ -461,7 +461,7 @@ endforeach()
 # requests by refusing valid ASCII. Each check gets its own real exit code; no
 # database, provider configuration, credential or production file is involved.
 add_executable(engine_text_sanitize_test tests/text_sanitize_test.cpp)
-target_link_libraries(engine_text_sanitize_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_text_sanitize_test PRIVATE alice_engine_core)
 
 set(TEXT_SANITIZE_CHECKS
     text-sanitize-valid-utf8-accepted
@@ -479,7 +479,7 @@ endforeach()
 # test itself; nothing outside it is touched and no production data is involved. The session
 # integration check uses real TCP sockets on an isolated operating-system-assigned port.
 add_executable(engine_native_capabilities_test tests/native_capabilities_test.cpp)
-target_link_libraries(engine_native_capabilities_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_native_capabilities_test PRIVATE alice_engine_core)
 target_include_directories(engine_native_capabilities_test PRIVATE src)
 
 set(NATIVE_CAPABILITY_CHECKS
@@ -505,7 +505,7 @@ endforeach()
 # Focused verification of the one bounded, cancellable child process execution.
 # Each check gets its own real exit code; no production data is involved.
 add_executable(engine_execution_process_test tests/execution_process_test.cpp)
-target_link_libraries(engine_execution_process_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_execution_process_test PRIVATE alice_engine_core)
 
 set(EXECUTION_PROCESS_CHECKS
     execution-stdin-blocking-removed
@@ -527,7 +527,7 @@ endforeach()
 # terminal settlement of an unrecoverable invocation, over the real SessionStore
 # and database harness in an isolated scratch root.
 add_executable(engine_execution_monitor_test tests/execution_monitor_test.cpp)
-target_link_libraries(engine_execution_monitor_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_execution_monitor_test PRIVATE alice_engine_core)
 
 set(EXECUTION_MONITOR_CHECKS
     monitor-expiry-cancel-unknown
@@ -546,7 +546,7 @@ endforeach()
 # worktree directories inside the isolated root, and no VS Code instance is
 # connected or required.
 add_executable(engine_source_edit_test tests/source_edit_test.cpp)
-target_link_libraries(engine_source_edit_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_source_edit_test PRIVATE alice_engine_core)
 
 set(SOURCE_EDIT_CHECKS
     source-edit-create-and-replace
@@ -576,7 +576,7 @@ endforeach()
 # serves scripted SSE responses; no production network service, provider
 # configuration or credential is touched, and no live inference is involved.
 add_executable(engine_inference_test tests/inference_test.cpp)
-target_link_libraries(engine_inference_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_inference_test PRIVATE alice_engine_core)
 
 set(INFERENCE_CHECKS
     inference-sse-fragmented-delivery
@@ -612,7 +612,7 @@ endforeach()
 # own real exit code. Every database lives in an isolated scratch directory created by
 # the test itself; no production database is touched and no live inference is involved.
 add_executable(engine_session_test tests/session_test.cpp)
-target_link_libraries(engine_session_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_session_test PRIVATE alice_engine_core)
 
 set(SESSION_CHECKS
     session-create-and-list
@@ -661,7 +661,7 @@ endforeach()
 # invoked tools standing in for model-generated invocations, and no manual forcing
 # of subsequent inference states.
 add_executable(engine_agent_loop_test tests/agent_loop_test.cpp)
-target_link_libraries(engine_agent_loop_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_agent_loop_test PRIVATE alice_engine_core)
 
 set(AGENT_LOOP_CHECKS
     agent-loop-end-to-end
@@ -711,7 +711,7 @@ endforeach()
 # operator message. Every database lives in an isolated scratch directory created by the
 # test itself; no production database, provider configuration or credential is touched.
 add_executable(engine_mission_commander_test tests/mission_commander_test.cpp)
-target_link_libraries(engine_mission_commander_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_mission_commander_test PRIVATE alice_engine_core)
 
 set(MISSION_COMMANDER_CHECKS
     commander-premature-termination
@@ -744,7 +744,7 @@ endforeach()
 # in an isolated scratch directory created by the test itself; no production
 # database, provider configuration or credential is touched.
 add_executable(engine_tool_repetition_test tests/tool_repetition_test.cpp)
-target_link_libraries(engine_tool_repetition_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_tool_repetition_test PRIVATE alice_engine_core)
 
 set(TOOL_REPETITION_CHECKS
     repetition-admission-query
@@ -767,7 +767,7 @@ endforeach()
 # Each check gets its own real exit code. Registered instances execute on their
 # own OS execution threads; the operating system schedules them.
 add_executable(engine_threaded_registry_test tests/threaded_registry_test.cpp)
-target_link_libraries(engine_threaded_registry_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_threaded_registry_test PRIVATE alice_engine_core)
 
 set(THREADED_REGISTRY_CHECKS
     registry-independent-execution
@@ -790,7 +790,7 @@ endforeach()
 # native protocol framing, and WebSocket as another transport for the universal
 # capability protocol. No production network service, database or credential is touched.
 add_executable(engine_web_test tests/web_test.cpp)
-target_link_libraries(engine_web_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_web_test PRIVATE alice_engine_core)
 
 set(WEB_CHECKS
     web-http-static-index
@@ -819,7 +819,7 @@ endforeach()
 # by the test itself; the operator's real configuration, projects and databases are
 # never opened, modified or assumed.
 add_executable(engine_project_test tests/project_test.cpp)
-target_link_libraries(engine_project_test PRIVATE moriarty_engine_core)
+target_link_libraries(engine_project_test PRIVATE alice_engine_core)
 target_include_directories(engine_project_test PRIVATE src)
 
 set(PROJECT_CHECKS

@@ -47,16 +47,16 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "moriarty/engine/configuration.h"
-#include "moriarty/engine/diagnostic.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/tcp_transport.h"
-#include "moriarty/engine/transport.h"
+#include "alice/engine/configuration.h"
+#include "alice/engine/diagnostic.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/tcp_transport.h"
+#include "alice/engine/transport.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::transport;
-using namespace moriarty::engine::configuration;
+using namespace alice::engine;
+using namespace alice::engine::transport;
+using namespace alice::engine::configuration;
 
 namespace
 {
@@ -2846,7 +2846,7 @@ void checkSettingsFromConfiguration()
             "the default listening address is loopback");
     require(defaults.address == "127.0.0.1", "the default listening address is 127.0.0.1");
     require(defaults.port == TcpTransportSettings::defaultPort,
-            "the default listening port is Moriarty's default");
+            "the default listening port is Alice's default");
     require(defaults.port == 1701, "the default listening port is 1701");
     require(defaults.connectTimeout == std::chrono::milliseconds(TcpTransportSettings::defaultConnectTimeoutMs),
             "the default establishment timeout is applied");
@@ -2952,7 +2952,7 @@ void checkDiagnosticsVisibility()
     ListenerReadinessStore readiness;
 
     EngineIdentity identity;
-    identity.id = "moriarty-native-engine";
+    identity.id = "alice-native-engine";
     identity.build = "native transport verification";
     identity.processId = static_cast<int>(::getpid());
     identity.startedAt = std::chrono::steady_clock::now();
@@ -3070,7 +3070,7 @@ void checkDiagnosticsVisibility()
     require(sink.count() >= 3, "diagnostic records were delivered to the consumer");
 
     // The interim standard-output diagnostic transport contract is unchanged here.
-    require(std::string(diagnosticRecordPrefix) == "MORIARTY-DIAG ",
+    require(std::string(diagnosticRecordPrefix) == "ALICE-DIAG ",
             "the interim diagnostic transport prefix is unchanged by this assignment");
 
     DiagnosticRecord record;

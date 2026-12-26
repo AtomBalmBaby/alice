@@ -13,14 +13,14 @@
 // committed evidence (Mission 21).
 //
 
-#include "moriarty/engine/openai_compatible_provider.h"
-#include "moriarty/engine/text_sanitize.h"
+#include "alice/engine/openai_compatible_provider.h"
+#include "alice/engine/text_sanitize.h"
 
 #include <curl/curl.h>
 
 #include <mutex>
 
-namespace moriarty::engine::inference
+namespace alice::engine::inference
 {
 
 namespace

@@ -1,5 +1,5 @@
-#ifndef MORIARTY_ENGINE_DEMO_STATE_MACHINES_H
-#define MORIARTY_ENGINE_DEMO_STATE_MACHINES_H
+#ifndef ALICE_ENGINE_DEMO_STATE_MACHINES_H
+#define ALICE_ENGINE_DEMO_STATE_MACHINES_H
 
 //
 // SYNTHETIC demonstration state machines for the native engine executable.
@@ -20,8 +20,8 @@
 #include <memory>
 #include <vector>
 
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
 
 namespace synthetic
 {
@@ -30,7 +30,7 @@ namespace synthetic
 // range beginning at the first implementation-specific value.
 namespace subsystem
 {
-enum State : moriarty::engine::StateValue
+enum State : alice::engine::StateValue
 {
     CONSTRUCT = 0x0100,
     SCHEMA_READY = 0x0101,
@@ -44,7 +44,7 @@ enum State : moriarty::engine::StateValue
 // Implementation-specific temporary worker states.
 namespace worker
 {
-enum State : moriarty::engine::StateValue
+enum State : alice::engine::StateValue
 {
     VALIDATE = 0x0100,
     SUBMIT = 0x0101,
@@ -69,7 +69,7 @@ enum class WorkerIntent
 // A persistent subsystem state machine with multi-state initialization and
 // multi-state shutdown. It does not retire when its work ends; it waits.
 //
-class PersistentSubsystem final : public moriarty::engine::StateMachine
+class PersistentSubsystem final : public alice::engine::StateMachine
 {
 public:
     explicit PersistentSubsystem(bool simulateSchemaFailure = false);
@@ -83,7 +83,7 @@ public:
     // because implementation-specific state values begin at the same value in
     // every implementation, so a value alone does not identify which
     // implementation produced it.
-    std::string describeState(moriarty::engine::StateValue value) const override;
+    std::string describeState(alice::engine::StateValue value) const override;
 
     std::string implementationName() const override;
 
@@ -101,12 +101,12 @@ private:
 // implementation coexist with independent identity, state, timing and
 // responsibilities.
 //
-class Worker final : public moriarty::engine::StateMachine
+class Worker final : public alice::engine::StateMachine
 {
 public:
     Worker(int label,
            WorkerIntent intent,
-           moriarty::engine::StateMachineList* admissionTarget,
+           alice::engine::StateMachineList* admissionTarget,
            std::chrono::milliseconds waitTimeout,
            unsigned waitDelayPasses);
 
@@ -120,7 +120,7 @@ public:
     static void resetCounts();
 
     // Names of this implementation's own states; see PersistentSubsystem.
-    std::string describeState(moriarty::engine::StateValue value) const override;
+    std::string describeState(alice::engine::StateValue value) const override;
 
     std::string implementationName() const override;
 
@@ -134,7 +134,7 @@ private:
 
     int label_;
     WorkerIntent intent_;
-    moriarty::engine::StateMachineList* admissionTarget_;
+    alice::engine::StateMachineList* admissionTarget_;
     std::chrono::milliseconds waitTimeout_;
 
     unsigned waitPasses_ = 0;
@@ -151,7 +151,7 @@ private:
 //
 namespace demo
 {
-enum State : moriarty::engine::StateValue
+enum State : alice::engine::StateValue
 {
     // Admit a fresh batch of temporary workers.
     SPAWN = 0x0100,
@@ -160,17 +160,17 @@ enum State : moriarty::engine::StateValue
     OBSERVE = 0x0101
 };
 
-class DemoSupervisor final : public moriarty::engine::StateMachine
+class DemoSupervisor final : public alice::engine::StateMachine
 {
 public:
-    DemoSupervisor(moriarty::engine::StateMachineList* admissionTarget,
+    DemoSupervisor(alice::engine::StateMachineList* admissionTarget,
                    std::chrono::milliseconds batchInterval);
 
     ~DemoSupervisor() override;
 
     unsigned batchesSpawned() const;
 
-    std::string describeState(moriarty::engine::StateValue value) const override;
+    std::string describeState(alice::engine::StateValue value) const override;
 
     std::string implementationName() const override;
 
@@ -181,7 +181,7 @@ private:
     void spawnBatch();
     void dropSettledHandles();
 
-    moriarty::engine::StateMachineList* admissionTarget_;
+    alice::engine::StateMachineList* admissionTarget_;
     std::chrono::milliseconds batchInterval_;
     std::chrono::steady_clock::time_point nextBatchAt_;
     unsigned batchesSpawned_ = 0;
@@ -191,4 +191,4 @@ private:
 
 }
 
-#endif // MORIARTY_ENGINE_DEMO_STATE_MACHINES_H
+#endif // ALICE_ENGINE_DEMO_STATE_MACHINES_H

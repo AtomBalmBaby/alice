@@ -55,7 +55,7 @@
     "id": "sanitized-gateway-remote",
     "label": "Sanitized Gateway",
     "modelName": "sanitized-gateway-model",
-    "provider": "moriarty-remote",
+    "provider": "alice-remote",
     "type": "chat",
     "apiHostname": "localhost",
     "apiPort": 8765,
@@ -67,7 +67,7 @@
     "id": "sanitized-paired-device",
     "label": "Sanitized Paired Device",
     "modelName": "sanitized-device-model",
-    "provider": "moriarty-p2p",
+    "provider": "alice-p2p",
     "type": "intent",
     "deviceId": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
     "apiKey": ""

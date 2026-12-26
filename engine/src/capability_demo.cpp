@@ -20,13 +20,13 @@
 
 #include <unistd.h>
 
-#include "moriarty/engine/diagnostic.h"
-#include "moriarty/engine/protocol_session.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/tcp_transport.h"
+#include "alice/engine/diagnostic.h"
+#include "alice/engine/protocol_session.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/tcp_transport.h"
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 namespace
@@ -71,7 +71,7 @@ std::string isolatedStorageRoot(const std::string& requested)
     }
 
         std::string pattern =
-        (filesystem::temp_directory_path() / "moriarty-capability-XXXXXX").string();
+        (filesystem::temp_directory_path() / "alice-capability-XXXXXX").string();
 
     char* created = ::mkdtemp(pattern.data());
 
@@ -85,7 +85,7 @@ std::string isolatedStorageRoot(const std::string& requested)
 
 int runCapabilityDemonstration(const CapabilityDemonstrationPaths& paths)
 {
-    std::cout << "Moriarty native engine development build\n";
+    std::cout << "Alice native engine development build\n";
     std::cout << "Assignment 8: native capability integration\n";
     std::cout << '\n';
     std::cout << "This is real capability execution, not a synthetic fixture. The native\n";
@@ -143,16 +143,16 @@ int runCapabilityDemonstration(const CapabilityDemonstrationPaths& paths)
     auto listener = machines.create<transport::TcpListener>(transportSettings, machines, directory,
                                                             readiness, capabilitySessionFactory(context));
 
-    moriarty::engine::EngineIdentity identity;
-    identity.id = "moriarty-native-engine";
-    identity.build = "Moriarty native engine development build";
+    alice::engine::EngineIdentity identity;
+    identity.id = "alice-native-engine";
+    identity.build = "Alice native engine development build";
     identity.processId = static_cast<int>(::getpid());
     identity.startedAt = std::chrono::steady_clock::now();
 
     // Real capability activity, so the diagnostic record does not carry the synthetic
     // workload identity. The existing diagnostic subsystem and record contract are reused
     // unchanged; no second diagnostic subsystem exists.
-    auto diagnostics = machines.create<moriarty::engine::diagnostics::EngineDiagnostics>(
+    auto diagnostics = machines.create<alice::engine::diagnostics::EngineDiagnostics>(
         machines, identity, &context->diagnostics(), paths.diagnosticInterval);
 
     ::signal(SIGINT, requestCapabilityShutdown);
@@ -175,8 +175,8 @@ int runCapabilityDemonstration(const CapabilityDemonstrationPaths& paths)
         {
             stopping = true;
             std::cout << "graceful shutdown requested; instances settle through their own states.\n";
-            listener->requestState(moriarty::engine::system::SHUTDOWN);
-            diagnostics->requestState(moriarty::engine::system::SHUTDOWN);
+            listener->requestState(alice::engine::system::SHUTDOWN);
+            diagnostics->requestState(alice::engine::system::SHUTDOWN);
 
             // Every admitted session is asked to settle as well, and every in-flight
             // filesystem execution is asked to settle its responsibilities. Closing the
@@ -186,7 +186,7 @@ int runCapabilityDemonstration(const CapabilityDemonstrationPaths& paths)
                 const std::shared_ptr<transport::TcpConnection> connection = directory->tryAcquire(status.id);
 
                 if (connection)
-                    connection->requestState(moriarty::engine::system::SHUTDOWN);
+                    connection->requestState(alice::engine::system::SHUTDOWN);
             }
         }
 

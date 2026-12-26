@@ -5,11 +5,11 @@
 // invocation language. A local invocation calls its implementation directly.
 //
 
-#include "moriarty/engine/protocol_capabilities.h"
+#include "alice/engine/protocol_capabilities.h"
 #include <algorithm>
 
-#include "moriarty/engine/project_registry.h"
-namespace moriarty::engine::protocol
+#include "alice/engine/project_registry.h"
+namespace alice::engine::protocol
 {
 
 namespace

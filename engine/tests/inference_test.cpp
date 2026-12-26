@@ -1,5 +1,5 @@
 //
-// Focused inference provider verification for the Moriarty native engine.
+// Focused inference provider verification for the Alice native engine.
 //
 // Every check runs against an isolated local HTTP test server on an
 // operating-system-assigned loopback port, serving scripted SSE responses. No
@@ -37,28 +37,28 @@
 #include <unordered_set>
 #include <vector>
 
-#include "moriarty/engine/configuration_loader.h"
-#include "moriarty/engine/inference_capabilities.h"
-#include "moriarty/engine/inference_provider.h"
-#include "moriarty/engine/json.h"
-#include "moriarty/engine/model_tool_adapter.h"
-#include "moriarty/engine/openai_compatible_provider.h"
-#include "moriarty/engine/protocol.h"
-#include "moriarty/engine/protocol_session.h"
-#include "moriarty/engine/provider_configuration.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/tcp_transport.h"
-#include "moriarty/engine/text_sanitize.h"
+#include "alice/engine/configuration_loader.h"
+#include "alice/engine/inference_capabilities.h"
+#include "alice/engine/inference_provider.h"
+#include "alice/engine/json.h"
+#include "alice/engine/model_tool_adapter.h"
+#include "alice/engine/openai_compatible_provider.h"
+#include "alice/engine/protocol.h"
+#include "alice/engine/protocol_session.h"
+#include "alice/engine/provider_configuration.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/tcp_transport.h"
+#include "alice/engine/text_sanitize.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::protocol;
-using namespace moriarty::engine::inference;
-using namespace moriarty::engine::capabilities;
-using namespace moriarty::engine::configuration;
-using namespace moriarty::engine::transport;
-using namespace moriarty::engine::provider;
+using namespace alice::engine;
+using namespace alice::engine::protocol;
+using namespace alice::engine::inference;
+using namespace alice::engine::capabilities;
+using namespace alice::engine::configuration;
+using namespace alice::engine::transport;
+using namespace alice::engine::provider;
 
 namespace
 {
@@ -677,8 +677,8 @@ struct FixtureEngine
     // Session persistence targets for the fixture. Absent readiness means the
     // engine operates normally without session persistence; these existing
     // inference checks are unchanged by it.
-        moriarty::engine::session::SessionReadinessStore sessionReadiness;
-        moriarty::engine::session::NowTracker nowTracker;
+        alice::engine::session::SessionReadinessStore sessionReadiness;
+        alice::engine::session::NowTracker nowTracker;
     DemoEchoCapability echo;
 
     bool assemble(FixtureHttpServer& server, bool publishProviders = true, bool registerProvider = true,
@@ -2158,8 +2158,8 @@ void checkSessionIntegration()
     inferenceSettings.idleTimeout = std::chrono::milliseconds(2000);
     inferenceSettings.totalTimeout = std::chrono::milliseconds(20000);
 
-        moriarty::engine::session::SessionReadinessStore sessionReadiness;
-        moriarty::engine::session::NowTracker nowTracker;
+        alice::engine::session::SessionReadinessStore sessionReadiness;
+        alice::engine::session::NowTracker nowTracker;
 
     NativeInferenceCapability inferenceCapability(
         machines, inferenceSettings, inferenceProviders, &context->capabilities(), &configurationStore,

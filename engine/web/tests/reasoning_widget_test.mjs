@@ -575,7 +575,7 @@ test("unrelated record kinds are presented unchanged", () =>
     // The operator's system-events choice is enabled so the successful
     // settlement event is displayed: unrelated record kinds are presented
     // unchanged once the operator's presentation choice displays them.
-    dom.storage.setItem("moriarty-show-system-events", "on");
+    dom.storage.setItem("alice-show-system-events", "on");
 
     app.widgets.conversation.refresh();
 

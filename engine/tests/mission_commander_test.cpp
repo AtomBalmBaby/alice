@@ -45,43 +45,43 @@
 #include <unordered_map>
 #include <vector>
 
-#include "moriarty/engine/agent_loop.h"
-#include "moriarty/engine/change_notification.h"
-#include "moriarty/engine/configuration_loader.h"
-#include "moriarty/engine/database.h"
-#include "moriarty/engine/inference_provider.h"
-#include "moriarty/engine/json.h"
-#include "moriarty/engine/mission_commander.h"
-#include "moriarty/engine/native_capabilities.h"
-#include "moriarty/engine/openai_compatible_provider.h"
-#include "moriarty/engine/outgoing_inference.h"
-#include "moriarty/engine/protocol.h"
-#include "moriarty/engine/protocol_capabilities.h"
-#include "moriarty/engine/project_registry.h"
-#include "moriarty/engine/provider_configuration.h"
-#include "moriarty/engine/provider_connection.h"
-#include "moriarty/engine/session.h"
-#include "moriarty/engine/session_capabilities.h"
-#include "moriarty/engine/session_context.h"
-#include "moriarty/engine/sqlite.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/threaded_registry.h"
+#include "alice/engine/agent_loop.h"
+#include "alice/engine/change_notification.h"
+#include "alice/engine/configuration_loader.h"
+#include "alice/engine/database.h"
+#include "alice/engine/inference_provider.h"
+#include "alice/engine/json.h"
+#include "alice/engine/mission_commander.h"
+#include "alice/engine/native_capabilities.h"
+#include "alice/engine/openai_compatible_provider.h"
+#include "alice/engine/outgoing_inference.h"
+#include "alice/engine/protocol.h"
+#include "alice/engine/protocol_capabilities.h"
+#include "alice/engine/project_registry.h"
+#include "alice/engine/provider_configuration.h"
+#include "alice/engine/provider_connection.h"
+#include "alice/engine/session.h"
+#include "alice/engine/session_capabilities.h"
+#include "alice/engine/session_context.h"
+#include "alice/engine/sqlite.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/threaded_registry.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::agent;
-using namespace moriarty::engine::commander;
-using namespace moriarty::engine::connection;
-using namespace moriarty::engine::queue;
-using namespace moriarty::engine::protocol;
-using namespace moriarty::engine::inference;
-using namespace moriarty::engine::capabilities;
-using namespace moriarty::engine::configuration;
-using namespace moriarty::engine::provider;
-using namespace moriarty::engine::database;
-using namespace moriarty::engine::session;
-using namespace moriarty::engine::context;
-using namespace moriarty::engine::notifications;
+using namespace alice::engine;
+using namespace alice::engine::agent;
+using namespace alice::engine::commander;
+using namespace alice::engine::connection;
+using namespace alice::engine::queue;
+using namespace alice::engine::protocol;
+using namespace alice::engine::inference;
+using namespace alice::engine::capabilities;
+using namespace alice::engine::configuration;
+using namespace alice::engine::provider;
+using namespace alice::engine::database;
+using namespace alice::engine::session;
+using namespace alice::engine::context;
+using namespace alice::engine::notifications;
 
 namespace
 {
@@ -102,7 +102,7 @@ void require(bool condition, const std::string& description)
 
 std::string scratchRoot(const std::string& checkName)
 {
-    return "/tmp/moriarty-native-engine-commander-test-" + checkName + "-" + std::to_string(getpid());
+    return "/tmp/alice-native-engine-commander-test-" + checkName + "-" + std::to_string(getpid());
 }
 
 void cleanup(const std::string& root)

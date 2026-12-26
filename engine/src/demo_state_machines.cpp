@@ -8,7 +8,7 @@
 namespace synthetic
 {
 
-using namespace moriarty::engine;
+using namespace alice::engine;
 
 namespace
 {
@@ -349,7 +349,7 @@ std::string PersistentSubsystem::describeState(StateValue value) const
     if (value == subsystem::SCHEMA_FAILED)
         return "subsystem:SCHEMA_FAILED";
 
-    return moriarty::engine::StateMachine::describeState(value);
+    return alice::engine::StateMachine::describeState(value);
 }
 
 std::string Worker::describeState(StateValue value) const
@@ -387,7 +387,7 @@ std::string Worker::describeState(StateValue value) const
     if (value == worker::SETTLE)
         return "worker:SETTLE";
 
-    return moriarty::engine::StateMachine::describeState(value);
+    return alice::engine::StateMachine::describeState(value);
 }
 
 std::string PersistentSubsystem::implementationName() const
@@ -429,7 +429,7 @@ std::string demo::DemoSupervisor::describeState(StateValue value) const
     if (value == demo::OBSERVE)
         return "demo:OBSERVE";
 
-    return moriarty::engine::StateMachine::describeState(value);
+    return alice::engine::StateMachine::describeState(value);
 }
 
 std::string demo::DemoSupervisor::implementationName() const
@@ -497,7 +497,7 @@ void demo::DemoSupervisor::execute()
                 {
                     if (handle->currentState() == worker::WAIT)
                     {
-                        handle->requestState(moriarty::engine::system::REINITIALIZING);
+                        handle->requestState(alice::engine::system::REINITIALIZING);
                         break;
                     }
                 }
@@ -519,7 +519,7 @@ void demo::DemoSupervisor::execute()
             // Graceful shutdown: request settlement on every retained worker
             // handle and finish. The workers settle independently.
             for (std::shared_ptr<Worker>& handle : handles_)
-                handle->requestState(moriarty::engine::system::SHUTDOWN);
+                handle->requestState(alice::engine::system::SHUTDOWN);
 
             handles_.clear();
             state = system::FINISHED;

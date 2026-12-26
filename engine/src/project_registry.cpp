@@ -10,7 +10,7 @@
 // directory and never infers a workspace from the engine storage directory.
 //
 
-#include "moriarty/engine/project_registry.h"
+#include "alice/engine/project_registry.h"
 
 #include <algorithm>
 #include <cstdlib>
@@ -18,7 +18,7 @@
 #include <filesystem>
 #include <sstream>
 
-namespace moriarty::engine::projects
+namespace alice::engine::projects
 {
 
 namespace
@@ -1255,7 +1255,7 @@ const protocol::CapabilityDeclaration& NativeProjectCapability::declaration() co
         declaration.description =
             "Registered projects: explicit, persistent engine-managed entities with a stable "
             "identifier, a human-readable name, a canonical workspace root and project-local "
-            "configuration and database locations under the established .moriarty convention. "
+            "configuration and database locations under the established .alice convention. "
             "Sessions associate with a registered project; the association is committed with "
             "the session and survives an engine restart.";
         declaration.origin = projectHostingOrigin;

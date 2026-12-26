@@ -23,28 +23,28 @@
 
 #include <unistd.h>
 
-#include "moriarty/engine/activity_notifier.h"
-#include "moriarty/engine/change_notification.h"
-#include "moriarty/engine/configuration_loader.h"
-#include "moriarty/engine/execution_deadlines.h"
-#include "moriarty/engine/database.h"
-#include "moriarty/engine/diagnostic.h"
-#include "moriarty/engine/inference_capabilities.h"
-#include "moriarty/engine/mission_commander.h"
-#include "moriarty/engine/native_capabilities.h"
-#include "moriarty/engine/project_registry.h"
-#include "moriarty/engine/openai_compatible_provider.h"
-#include "moriarty/engine/protocol_session.h"
-#include "moriarty/engine/session.h"
-#include "moriarty/engine/session_capabilities.h"
-#include "moriarty/engine/session_commit_notifier.h"
-#include "moriarty/engine/session_context.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/threaded_registry.h"
-#include "moriarty/engine/tcp_transport.h"
-#include "moriarty/engine/web_session.h"
-namespace moriarty::engine
+#include "alice/engine/activity_notifier.h"
+#include "alice/engine/change_notification.h"
+#include "alice/engine/configuration_loader.h"
+#include "alice/engine/execution_deadlines.h"
+#include "alice/engine/database.h"
+#include "alice/engine/diagnostic.h"
+#include "alice/engine/inference_capabilities.h"
+#include "alice/engine/mission_commander.h"
+#include "alice/engine/native_capabilities.h"
+#include "alice/engine/project_registry.h"
+#include "alice/engine/openai_compatible_provider.h"
+#include "alice/engine/protocol_session.h"
+#include "alice/engine/session.h"
+#include "alice/engine/session_capabilities.h"
+#include "alice/engine/session_commit_notifier.h"
+#include "alice/engine/session_context.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/threaded_registry.h"
+#include "alice/engine/tcp_transport.h"
+#include "alice/engine/web_session.h"
+namespace alice::engine
 {
 
 namespace
@@ -90,7 +90,7 @@ transport::ConnectionFactory productionSessionFactory(const std::shared_ptr<prot
 
 int runProductionEngine(const ProductionEnginePaths& paths)
 {
-    std::cout << "Moriarty native engine development build\n";
+    std::cout << "Alice native engine development build\n";
     std::cout << "Production engine startup\n";
     std::cout << '\n';
 
@@ -535,9 +535,9 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     auto listener = machines.create<transport::TcpListener>(transportSettings, machines, directory,
                                                             readiness, productionSessionFactory(context, paths.webRoot));
 
-    moriarty::engine::EngineIdentity identity;
-    identity.id = "moriarty-native-engine";
-    identity.build = "Moriarty native engine development build";
+    alice::engine::EngineIdentity identity;
+    identity.id = "alice-native-engine";
+    identity.build = "Alice native engine development build";
     identity.processId = static_cast<int>(::getpid());
     identity.startedAt = std::chrono::steady_clock::now();
     // Production startup is real operational activity, not a synthetic workload.
@@ -545,19 +545,19 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     identity.storageRoot = startup.storageRoot;
     identity.configurationPath = startup.engineConfigurationPath;
 
-    auto diagnostics = machines.create<moriarty::engine::diagnostics::EngineDiagnostics>(
+    auto diagnostics = machines.create<alice::engine::diagnostics::EngineDiagnostics>(
         machines, identity, &context->diagnostics(), paths.diagnosticInterval,
         // Mission 11.8 operator observability: connected participant identity, type,
         // associated project and workspace, connection state and registered
         // capability namespaces and operations, published through the existing
         // diagnostic record contract.
         [context]() {
-            std::vector<moriarty::engine::ParticipantDiagnosticRecord> records;
+            std::vector<alice::engine::ParticipantDiagnosticRecord> records;
 
             for (const protocol::ParticipantObservation& observation :
                  context->participantObservations())
             {
-                moriarty::engine::ParticipantDiagnosticRecord record;
+                alice::engine::ParticipantDiagnosticRecord record;
                 record.participant = observation.participant;
                 record.type = observation.type;
                 record.workspaceRoot = observation.workspaceRoot;
@@ -601,16 +601,16 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     // states instead of burning the settlement window.
     const auto requestGracefulSettlement = [&]() {
         stopping = true;
-        listener->requestState(moriarty::engine::system::SHUTDOWN);
-        diagnostics->requestState(moriarty::engine::system::SHUTDOWN);
-        databaseSubsystem->requestState(moriarty::engine::system::SHUTDOWN);
-        sessionSubsystem->requestState(moriarty::engine::system::SHUTDOWN);
-        projectRegistrySubsystem->requestState(moriarty::engine::system::SHUTDOWN);
-        contextManager->requestState(moriarty::engine::system::SHUTDOWN);
-        configurationLoader->requestState(moriarty::engine::system::SHUTDOWN);
-        changeNotifier->requestState(moriarty::engine::system::SHUTDOWN);
-        sessionCommitNotifier->requestState(moriarty::engine::system::SHUTDOWN);
-        activityNotifier->requestState(moriarty::engine::system::SHUTDOWN);
+        listener->requestState(alice::engine::system::SHUTDOWN);
+        diagnostics->requestState(alice::engine::system::SHUTDOWN);
+        databaseSubsystem->requestState(alice::engine::system::SHUTDOWN);
+        sessionSubsystem->requestState(alice::engine::system::SHUTDOWN);
+        projectRegistrySubsystem->requestState(alice::engine::system::SHUTDOWN);
+        contextManager->requestState(alice::engine::system::SHUTDOWN);
+        configurationLoader->requestState(alice::engine::system::SHUTDOWN);
+        changeNotifier->requestState(alice::engine::system::SHUTDOWN);
+        sessionCommitNotifier->requestState(alice::engine::system::SHUTDOWN);
+        activityNotifier->requestState(alice::engine::system::SHUTDOWN);
 
         // Outstanding inference obligations settle through their own states:
         // cancellation is requested so running transfers abort promptly.
@@ -622,7 +622,7 @@ int runProductionEngine(const ProductionEnginePaths& paths)
             const std::shared_ptr<transport::TcpConnection> connection = directory->tryAcquire(status.id);
 
             if (connection)
-                connection->requestState(moriarty::engine::system::SHUTDOWN);
+                connection->requestState(alice::engine::system::SHUTDOWN);
         }
     };
 

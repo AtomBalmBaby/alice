@@ -30,23 +30,23 @@
 
 #include <unistd.h>
 
-#include "moriarty/engine/change_notification.h"
-#include "moriarty/engine/database.h"
-#include "moriarty/engine/json.h"
-#include "moriarty/engine/protocol_capabilities.h"
-#include "moriarty/engine/session.h"
-#include "moriarty/engine/session_capabilities.h"
-#include "moriarty/engine/session_context.h"
-#include "moriarty/engine/sqlite.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/threaded_registry.h"
+#include "alice/engine/change_notification.h"
+#include "alice/engine/database.h"
+#include "alice/engine/json.h"
+#include "alice/engine/protocol_capabilities.h"
+#include "alice/engine/session.h"
+#include "alice/engine/session_capabilities.h"
+#include "alice/engine/session_context.h"
+#include "alice/engine/sqlite.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/threaded_registry.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::database;
-using namespace moriarty::engine::notifications;
-using namespace moriarty::engine::session;
-using namespace moriarty::engine::context;
+using namespace alice::engine;
+using namespace alice::engine::database;
+using namespace alice::engine::notifications;
+using namespace alice::engine::session;
+using namespace alice::engine::context;
 
 namespace
 {
@@ -68,7 +68,7 @@ void require(bool condition, const std::string& description)
 // Isolated scratch root for one check, per process.
 std::string scratchRoot(const std::string& checkName)
 {
-    return "/tmp/moriarty-native-engine-session-test-" + checkName + "-" + std::to_string(getpid());
+    return "/tmp/alice-native-engine-session-test-" + checkName + "-" + std::to_string(getpid());
 }
 
 void cleanup(const std::string& root)

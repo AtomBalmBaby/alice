@@ -4,7 +4,7 @@
  *
  * One executable, dispatched by check name so each verification area has its own
  * CTest entry and its own real exit code. Every check exercises the production
- * interface against a sanitized fixture derived from the real Moriarty provider
+ * interface against a sanitized fixture derived from the real Alice provider
  * configuration format.
  *
  * The fixtures contain no credentials and no production values. The credential
@@ -16,17 +16,17 @@
 #include <string>
 #include <vector>
 
-#include "moriarty/engine/json.h"
-#include "moriarty/engine/provider_configuration.h"
+#include "alice/engine/json.h"
+#include "alice/engine/provider_configuration.h"
 
-#include "moriarty/engine/configuration.h"
+#include "alice/engine/configuration.h"
 
-#ifndef MORIARTY_ENGINE_FIXTURE_DIR
-#define MORIARTY_ENGINE_FIXTURE_DIR "engine/tests/fixtures"
+#ifndef ALICE_ENGINE_FIXTURE_DIR
+#define ALICE_ENGINE_FIXTURE_DIR "engine/tests/fixtures"
 #endif
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::provider;
+using namespace alice::engine;
+using namespace alice::engine::provider;
 
 namespace
 {
@@ -51,7 +51,7 @@ void require(bool condition, const std::string& description)
 
 std::string fixturePath(const std::string& name)
 {
-    return std::string(MORIARTY_ENGINE_FIXTURE_DIR) + "/" + name;
+    return std::string(ALICE_ENGINE_FIXTURE_DIR) + "/" + name;
 }
 
 // Load a fixture into a provider configuration.
@@ -59,9 +59,9 @@ bool loadFixture(const std::string& name, ProviderConfiguration& configuration,
                  std::string& message)
 {
     std::string text;
-    moriarty::engine::configuration::LoadDiagnostic diagnostic;
+    alice::engine::configuration::LoadDiagnostic diagnostic;
 
-    if (!moriarty::engine::configuration::readFileText(fixturePath(name), text, diagnostic))
+    if (!alice::engine::configuration::readFileText(fixturePath(name), text, diagnostic))
     {
         std::cout << "  fixture unreadable: " << diagnostic.describe() << '\n';
         ++failures;
@@ -478,13 +478,13 @@ void checkCommunicationDistinction()
 
     require(classifyProviderKind("openai") == ProviderKind::Hosted,
             "a hosted provider is classified as hosted");
-    require(classifyProviderKind("moriarty-remote") == ProviderKind::RemoteGateway,
+    require(classifyProviderKind("alice-remote") == ProviderKind::RemoteGateway,
             "a gateway provider is classified as a gateway");
     require(classifyProviderKind("openai-chatgpt-plan") == ProviderKind::ChatGptPlan,
             "a sign-in provider is classified separately");
     require(classifyProviderKind("copilot") == ProviderKind::Copilot,
             "a copilot provider is classified separately");
-    require(classifyProviderKind("moriarty-p2p") == ProviderKind::PairedDevice,
+    require(classifyProviderKind("alice-p2p") == ProviderKind::PairedDevice,
             "a paired-device provider is classified separately");
     require(classifyProviderKind("not-a-real-provider") == ProviderKind::Unknown,
             "an unrecognised identity is classified as unknown");

@@ -1,10 +1,10 @@
-#include "moriarty/engine/change_notification.h"
+#include "alice/engine/change_notification.h"
 
 #include <algorithm>
 #include <set>
 #include <utility>
 
-namespace moriarty::engine::notifications
+namespace alice::engine::notifications
 {
 
 bool ChangeNotification::hasRecordIdentity() const

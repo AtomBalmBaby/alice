@@ -8,12 +8,12 @@
 // or obstruct any other state machine.
 //
 
-#include "moriarty/engine/http_stream.h"
+#include "alice/engine/http_stream.h"
 
 #include <curl/curl.h>
 #include <sys/socket.h>
 
-namespace moriarty::engine::http
+namespace alice::engine::http
 {
 
 HttpStreamTransfer::HttpStreamTransfer(std::size_t maximumBufferedBytes)

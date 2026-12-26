@@ -11,13 +11,13 @@
 #include <string>
 #include <vector>
 
-#include "moriarty/engine/configuration.h"
+#include "alice/engine/configuration.h"
 
-#ifndef MORIARTY_ENGINE_FIXTURE_DIR
-#define MORIARTY_ENGINE_FIXTURE_DIR "engine/tests/fixtures"
+#ifndef ALICE_ENGINE_FIXTURE_DIR
+#define ALICE_ENGINE_FIXTURE_DIR "engine/tests/fixtures"
 #endif
 
-using namespace moriarty::engine::configuration;
+using namespace alice::engine::configuration;
 
 namespace
 {
@@ -38,7 +38,7 @@ void require(bool condition, const std::string& description)
 
 std::string fixturePath(const std::string& name)
 {
-    return std::string(MORIARTY_ENGINE_FIXTURE_DIR) + "/" + name;
+    return std::string(ALICE_ENGINE_FIXTURE_DIR) + "/" + name;
 }
 
 std::string readFixture(const std::string& name)
@@ -122,7 +122,7 @@ void checkRequiredValues()
     std::string message;
     std::string identity;
     require(configuration.requireString("engine.identity.id", identity, message)
-                && identity == "moriarty-native-engine-development",
+                && identity == "alice-native-engine-development",
             "a required string is retrieved from a nested path");
 
     std::int64_t limit = 0;

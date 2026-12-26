@@ -1,5 +1,5 @@
 //
-// Bidirectional TCP transport implementation for the Moriarty native engine.
+// Bidirectional TCP transport implementation for the Alice native engine.
 //
 // Ordinary C++20 and POSIX networking facilities only. No networking framework,
 // no connection scheduler, no centralized connection execution loop and no thread
@@ -11,9 +11,9 @@
 #include <future>
 #include <utility>
 
-#include "moriarty/engine/tcp_transport.h"
+#include "alice/engine/tcp_transport.h"
 
-namespace moriarty::engine::transport
+namespace alice::engine::transport
 {
 
 // ---------------------------------------------------------------------------
@@ -1080,7 +1080,7 @@ std::string TcpListener::describeState(StateValue value) const
     if (value == listen::SHUTDOWN)
         return "listen:SHUTDOWN";
 
-    return moriarty::engine::StateMachine::describeState(value);
+    return alice::engine::StateMachine::describeState(value);
 }
 
 const Endpoint& TcpListener::boundEndpoint() const
@@ -1358,7 +1358,7 @@ std::string AcceptedConnection::describeState(StateValue value) const
     if (value == accepted::CLOSING)
         return "accepted:CLOSING";
 
-    return moriarty::engine::StateMachine::describeState(value);
+    return alice::engine::StateMachine::describeState(value);
 }
 
 void AcceptedConnection::execute()
@@ -1507,7 +1507,7 @@ std::string OutboundConnection::describeState(StateValue value) const
     if (value == outbound::CLOSING)
         return "outbound:CLOSING";
 
-    return moriarty::engine::StateMachine::describeState(value);
+    return alice::engine::StateMachine::describeState(value);
 }
 
 void OutboundConnection::execute()

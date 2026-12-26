@@ -1,5 +1,5 @@
-#ifndef MORIARTY_ENGINE_DATABASE_DEMO_H
-#define MORIARTY_ENGINE_DATABASE_DEMO_H
+#ifndef ALICE_ENGINE_DATABASE_DEMO_H
+#define ALICE_ENGINE_DATABASE_DEMO_H
 
 //
 // The Assignment 4 database demonstration.
@@ -27,7 +27,7 @@
 
 #include <string>
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 // Demonstration paths. Empty members fall back to isolated defaults.
@@ -45,4 +45,4 @@ int runDatabaseDemonstration(const DatabaseDemoPaths& paths);
 
 }
 
-#endif // MORIARTY_ENGINE_DATABASE_DEMO_H
+#endif // ALICE_ENGINE_DATABASE_DEMO_H

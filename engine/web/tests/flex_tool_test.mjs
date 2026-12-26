@@ -473,7 +473,7 @@ test("outcome events are recorded in the conversation log", () =>
 
     // The operator's system-events choice is enabled: successful settlement
     // events and metadata-only responses are displayed only when it is on.
-    dom.storage.setItem("moriarty-show-system-events", "on");
+    dom.storage.setItem("alice-show-system-events", "on");
 
     app.widgets.conversation.refresh();
 
@@ -547,7 +547,7 @@ test("a text-less response states its reported facts and a fact-less one is not 
 
     // The operator's system-events choice is enabled: the metadata-only
     // response states its reported facts only when it is on.
-    dom.storage.setItem("moriarty-show-system-events", "on");
+    dom.storage.setItem("alice-show-system-events", "on");
 
     app.widgets.conversation.refresh();
 

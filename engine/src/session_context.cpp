@@ -10,8 +10,8 @@
 // information is included newest-first while the effective ceiling is respected.
 //
 
-#include "moriarty/engine/session_context.h"
-#include "moriarty/engine/json.h"
+#include "alice/engine/session_context.h"
+#include "alice/engine/json.h"
 
 #include <algorithm>
 #include <atomic>
@@ -19,11 +19,11 @@
 #include <chrono>
 #include <sstream>
 
-#include "moriarty/engine/json.h"
-#include "moriarty/engine/configuration_loader.h"
-#include "moriarty/engine/model_tool_adapter.h"
+#include "alice/engine/json.h"
+#include "alice/engine/configuration_loader.h"
+#include "alice/engine/model_tool_adapter.h"
 
-namespace moriarty::engine::context
+namespace alice::engine::context
 {
 
 namespace
@@ -73,7 +73,7 @@ std::string excludedCategoriesJson(const std::vector<std::string>& categories)
 
         first = false;
 
-                json << '"' << moriarty::engine::escapeJsonString(category) << '"';
+                json << '"' << alice::engine::escapeJsonString(category) << '"';
     }
 
     json << ']';
@@ -84,20 +84,20 @@ std::string excludedCategoriesJson(const std::vector<std::string>& categories)
 // Parse a payload into its root node. An unparsable payload yields an empty
 // node; the information it carried is reported through its absence, never
 // coerced.
-moriarty::engine::json::Node parsePayload(const std::string& payload)
+alice::engine::json::Node parsePayload(const std::string& payload)
 {
-    moriarty::engine::json::Document document;
+    alice::engine::json::Document document;
     std::string parseMessage;
 
-    if (payload.empty() || !moriarty::engine::json::Document::parse(payload, document, parseMessage))
-        return moriarty::engine::json::Node();
+    if (payload.empty() || !alice::engine::json::Document::parse(payload, document, parseMessage))
+        return alice::engine::json::Node();
 
     return document.root();
 }
 
-std::string payloadMember(const moriarty::engine::json::Node& payload, const std::string& key)
+std::string payloadMember(const alice::engine::json::Node& payload, const std::string& key)
 {
-    const moriarty::engine::json::Node* member = payload.member(key);
+    const alice::engine::json::Node* member = payload.member(key);
 
     if (member == nullptr || !member->isString())
         return std::string();
@@ -404,7 +404,7 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         {
             payloadByInvocationId[item.recordId] = item.payload;
 
-            const moriarty::engine::json::Node root = parsePayload(item.payload);
+            const alice::engine::json::Node root = parsePayload(item.payload);
             const std::string operation = payloadMember(root, "operation");
             const std::string arguments = payloadMember(root, "arguments");
 
@@ -506,7 +506,7 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         }
         else if (item.kind == session::recordToolInvocation && policy.excludeSupersededFileReads)
         {
-            const moriarty::engine::json::Node root = parsePayload(item.payload);
+            const alice::engine::json::Node root = parsePayload(item.payload);
 
             if (payloadMember(root, "operation") == "filesystem.read")
             {

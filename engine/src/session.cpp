@@ -12,15 +12,15 @@
 // repeated attempts are legitimate facts and repetition detection reads them.
 //
 
-#include "moriarty/engine/session.h"
-#include "moriarty/engine/json.h"
+#include "alice/engine/session.h"
+#include "alice/engine/json.h"
 #include <atomic>
 #include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <sstream>
 
-namespace moriarty::engine::session
+namespace alice::engine::session
 {
 
 namespace
@@ -1195,7 +1195,7 @@ Submitted<AppendRecordOutcome> SessionStore::recordToolResult(const std::string&
     const std::string mergedPayload = "{\"status\":\"" + status + "\",\"data\":" +
                                       (payload.empty() ? std::string("null") : payload) + "}";
 
-    return appendRecord(sessionId, recordId, ::moriarty::engine::session::recordToolResult,
+    return appendRecord(sessionId, recordId, ::alice::engine::session::recordToolResult,
                         "tool", "", invocationRecordId, content, mergedPayload, owner);
 }
 

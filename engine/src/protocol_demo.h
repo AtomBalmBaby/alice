@@ -1,5 +1,5 @@
-#ifndef MORIARTY_PROTOCOL_DEMO_H
-#define MORIARTY_PROTOCOL_DEMO_H
+#ifndef ALICE_PROTOCOL_DEMO_H
+#define ALICE_PROTOCOL_DEMO_H
 
 //
 // Demonstration capability for the Assignment 7 communication architecture.
@@ -25,10 +25,10 @@
 #include <chrono>
 #include <string>
 
-#include "moriarty/engine/protocol.h"
-#include "moriarty/engine/protocol_capabilities.h"
+#include "alice/engine/protocol.h"
+#include "alice/engine/protocol_capabilities.h"
 
-namespace moriarty::engine::protocol
+namespace alice::engine::protocol
 {
 
 // The demonstration namespace. Hierarchical, not a flat function name.
@@ -91,4 +91,4 @@ struct ProtocolDemonstrationPaths
 int runProtocolDemonstration(const ProtocolDemonstrationPaths& paths);
 }
 
-#endif // MORIARTY_PROTOCOL_DEMO_H
+#endif // ALICE_PROTOCOL_DEMO_H

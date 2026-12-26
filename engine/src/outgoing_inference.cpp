@@ -1,6 +1,6 @@
-#include "moriarty/engine/outgoing_inference.h"
+#include "alice/engine/outgoing_inference.h"
 
-namespace moriarty::engine::queue
+namespace alice::engine::queue
 {
 
 QueueSubmission OutgoingInferenceQueue::submit(OutgoingInferenceRequest request)

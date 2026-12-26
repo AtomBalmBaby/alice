@@ -64,9 +64,9 @@ test("connected participants are exposed with identity, namespaces and workspace
     const record = baseRecord();
     record.participants = [
         {
-            participant: "moriarty-extension-4242-1",
+            participant: "alice-extension-4242-1",
             type: "remote-participant",
-            workspaceRoot: "/home/stark/source/moriarty-two",
+            workspaceRoot: "/home/stark/source/alice-two",
             projectId: "project-abc123",
             scopeState: "project-bound",
             connectionState: "connected",
@@ -79,9 +79,9 @@ test("connected participants are exposed with identity, namespaces and workspace
     const text = dom.byId("diagnostics-body").textContent;
 
     assert.ok(text.includes("Connected participants:"), "the participants section is presented");
-    assert.ok(text.includes("moriarty-extension-4242-1"), "the participant identity is presented");
+    assert.ok(text.includes("alice-extension-4242-1"), "the participant identity is presented");
     assert.ok(text.includes("remote-participant"), "the participant type is presented");
-    assert.ok(text.includes("workspace: /home/stark/source/moriarty-two"), "the declared workspace is presented");
+    assert.ok(text.includes("workspace: /home/stark/source/alice-two"), "the declared workspace is presented");
     assert.ok(text.includes("project: project-abc123"), "the associated project is presented");
     assert.ok(text.includes("project-bound"), "the scope state is presented");
     assert.ok(text.includes("bash, git"), "the registered namespaces are presented");
@@ -93,7 +93,7 @@ test("absence states absence: an engine-wide participant states no workspace and
     const record = baseRecord();
     record.participants = [
         {
-            participant: "moriarty-native-engine",
+            participant: "alice-native-engine",
             type: "native-engine",
             workspaceRoot: "",
             projectId: "",
@@ -118,7 +118,7 @@ test("empty namespaces state none, not an invented inventory", () =>
     const record = baseRecord();
     record.participants = [
         {
-            participant: "moriarty-extension-9-1",
+            participant: "alice-extension-9-1",
             type: "remote-participant",
             workspaceRoot: "/tmp/ws",
             projectId: "",

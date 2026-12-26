@@ -35,20 +35,20 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include "moriarty/engine/diagnostic.h"
-#include "moriarty/engine/native_capabilities.h"
-#include "moriarty/engine/protocol.h"
-#include "moriarty/engine/protocol_capabilities.h"
-#include "moriarty/engine/protocol_session.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/tcp_transport.h"
-#include "moriarty/engine/transport.h"
+#include "alice/engine/diagnostic.h"
+#include "alice/engine/native_capabilities.h"
+#include "alice/engine/protocol.h"
+#include "alice/engine/protocol_capabilities.h"
+#include "alice/engine/protocol_session.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/tcp_transport.h"
+#include "alice/engine/transport.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::protocol;
-using namespace moriarty::engine::transport;
-using namespace moriarty::engine::capabilities;
+using namespace alice::engine;
+using namespace alice::engine::protocol;
+using namespace alice::engine::transport;
+using namespace alice::engine::capabilities;
 
 namespace
 {
@@ -91,7 +91,7 @@ bool progressUntil(StateMachineList& machines, const std::function<bool()>& cond
 std::string isolatedRoot()
 {
     const std::string pattern =
-        (std::filesystem::temp_directory_path() / "moriarty-native-capability-XXXXXX").string();
+        (std::filesystem::temp_directory_path() / "alice-native-capability-XXXXXX").string();
 
     std::string buffer = pattern;
     char* created = ::mkdtemp(&buffer[0]);
@@ -1346,14 +1346,14 @@ void checkDiagnosticVisibility()
     CollectingSink sink;
 
     EngineIdentity identity;
-    identity.id = "moriarty-native-engine";
+    identity.id = "alice-native-engine";
     identity.build = "native capability verification";
     identity.processId = static_cast<int>(::getpid());
     identity.startedAt = std::chrono::steady_clock::now();
     // Real capability activity, so it is not labelled synthetic.
     identity.syntheticWorkload = false;
 
-    auto diagnostics = machines.create<moriarty::engine::diagnostics::EngineDiagnostics>(machines, identity, &sink,
+    auto diagnostics = machines.create<alice::engine::diagnostics::EngineDiagnostics>(machines, identity, &sink,
                                                            std::chrono::milliseconds(5));
 
     NativeCapabilitySettings settings;

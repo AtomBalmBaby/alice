@@ -683,7 +683,7 @@ std::string json::parsing::read_digits(const char *input)
 }
 
 // ------------------------------------------------------------------------
-// Local corrections for the Moriarty native engine (Assignment 3.1).
+// Local corrections for the Alice native engine (Assignment 3.1).
 //
 // These helpers support the unicode escape decoding correction below and
 // are not part of the upstream library's interface. See

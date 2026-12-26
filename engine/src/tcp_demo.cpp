@@ -22,20 +22,20 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#include "moriarty/engine/configuration.h"
-#include "moriarty/engine/diagnostic.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/tcp_transport.h"
+#include "alice/engine/configuration.h"
+#include "alice/engine/diagnostic.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/tcp_transport.h"
 #include "tcp_demo.h"
 
-namespace moriarty::engine
+namespace alice::engine
 {
 namespace
 {
 
-namespace transport = moriarty::engine::transport;
-namespace engineSystem = moriarty::engine::system;
+namespace transport = alice::engine::transport;
+namespace engineSystem = alice::engine::system;
 
 // Demonstration cadence. This exists only so the demonstration terminates promptly.
 // It is not an architectural scheduling policy.
@@ -819,7 +819,7 @@ private:
     TransportDemoPaths paths_;
 
     // An empty engine configuration: every transport value takes its documented default.
-    moriarty::engine::configuration::Configuration engineConfiguration_;
+    alice::engine::configuration::Configuration engineConfiguration_;
 
     StateMachineList machines_;
     std::shared_ptr<transport::ConnectionDirectory> directory_ =
@@ -844,7 +844,7 @@ private:
 
 int runTransportDemonstration(const TransportDemoPaths& paths)
 {
-    std::cout << "Moriarty native engine development build\n";
+    std::cout << "Alice native engine development build\n";
     std::cout << "Assignment 6: bidirectional TCP transport infrastructure\n";
     std::cout << '\n';
     std::cout << "REAL TCP on loopback with isolated ports. This is a demonstration workload over the\n";

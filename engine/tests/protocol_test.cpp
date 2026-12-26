@@ -35,20 +35,20 @@
 #include <sys/socket.h>
 #include <unistd.h>
 
-#include "moriarty/engine/diagnostic.h"
-#include "moriarty/engine/protocol.h"
-#include "moriarty/engine/protocol_capabilities.h"
-#include "moriarty/engine/protocol_session.h"
-#include "moriarty/engine/state_machine.h"
-#include "moriarty/engine/state_machine_list.h"
-#include "moriarty/engine/tcp_transport.h"
-#include "moriarty/engine/transport.h"
+#include "alice/engine/diagnostic.h"
+#include "alice/engine/protocol.h"
+#include "alice/engine/protocol_capabilities.h"
+#include "alice/engine/protocol_session.h"
+#include "alice/engine/state_machine.h"
+#include "alice/engine/state_machine_list.h"
+#include "alice/engine/tcp_transport.h"
+#include "alice/engine/transport.h"
 
 #include "protocol_demo.h"
 
-using namespace moriarty::engine;
-using namespace moriarty::engine::protocol;
-using namespace moriarty::engine::transport;
+using namespace alice::engine;
+using namespace alice::engine::protocol;
+using namespace alice::engine::transport;
 
 namespace
 {
@@ -396,7 +396,7 @@ void checkGoldenFrameEncoding()
 {
     std::cout << "protocol-golden-frame-encoding\n";
 
-    const std::string text = readFixture(std::string(MORIARTY_PROTOCOL_FIXTURE_DIR) + "/golden-vectors.json");
+    const std::string text = readFixture(std::string(ALICE_PROTOCOL_FIXTURE_DIR) + "/golden-vectors.json");
     require(!text.empty(), "the shared golden vector fixture is readable");
 
     if (text.empty())
@@ -616,7 +616,7 @@ void checkInvalidAndOversizedFrames()
 {
     std::cout << "protocol-invalid-and-oversized-frames\n";
 
-    const std::string text = readFixture(std::string(MORIARTY_PROTOCOL_FIXTURE_DIR) + "/golden-vectors.json");
+    const std::string text = readFixture(std::string(ALICE_PROTOCOL_FIXTURE_DIR) + "/golden-vectors.json");
 
     if (!text.empty())
     {
@@ -1669,7 +1669,7 @@ void checkBoundedStorageAndBackpressure()
     // An absent consumer obstructs nothing, and a malformed record is counted rather
     // than thrown.
     smallHub.publish(frameDiagnosticRecord(record));
-    smallHub.publish("MORIARTY-DIAG {not json\n");
+    smallHub.publish("ALICE-DIAG {not json\n");
     require(smallHub.malformedCount() == 1, "a malformed record is counted");
 
     ::close(descriptor);
@@ -1805,7 +1805,7 @@ void checkDiagnosticsVisibility()
 
     require(harness.readiness.isReady(), "the engine operates correctly with no diagnostic consumer");
 
-    hub.publish("MORIARTY-DIAG {not json\n");
+    hub.publish("ALICE-DIAG {not json\n");
     require(hub.malformedCount() == 1, "a malformed record is counted");
 
     // Several consumers receive information independently.

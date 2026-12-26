@@ -6,13 +6,13 @@
 // does not have. An absent section keeps the documented defaults.
 //
 
-#include "moriarty/engine/execution_deadlines.h"
-#include "moriarty/engine/configuration.h"
-#include "moriarty/engine/json.h"
+#include "alice/engine/execution_deadlines.h"
+#include "alice/engine/configuration.h"
+#include "alice/engine/json.h"
 
 #include <chrono>
 
-namespace moriarty::engine::execution
+namespace alice::engine::execution
 {
 
 bool DeadlinePolicy::validate(std::string& message) const

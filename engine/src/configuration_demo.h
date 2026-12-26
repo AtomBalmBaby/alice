@@ -1,10 +1,10 @@
-#ifndef MORIARTY_ENGINE_CONFIGURATION_DEMO_H
-#define MORIARTY_ENGINE_CONFIGURATION_DEMO_H
+#ifndef ALICE_ENGINE_CONFIGURATION_DEMO_H
+#define ALICE_ENGINE_CONFIGURATION_DEMO_H
 
 //
 // The Assignment 3.1 configuration demonstration.
 //
-// It loads a valid engine configuration and a representative existing Moriarty
+// It loads a valid engine configuration and a representative existing Alice
 // provider configuration through the real production interfaces: the JSON
 // boundary, configuration loading, provider interpretation, the configuration
 // state machine and the readiness store. Readiness is observed through the
@@ -18,7 +18,7 @@
 
 #include <string>
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 // Configuration paths for the demonstration. Empty members fall back to the
@@ -34,4 +34,4 @@ int runConfigurationDemonstration(const ConfigurationDemoPaths& paths);
 
 }
 
-#endif // MORIARTY_ENGINE_CONFIGURATION_DEMO_H
+#endif // ALICE_ENGINE_CONFIGURATION_DEMO_H

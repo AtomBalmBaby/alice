@@ -1,5 +1,5 @@
-#ifndef MORIARTY_CAPABILITY_DEMO_H
-#define MORIARTY_CAPABILITY_DEMO_H
+#ifndef ALICE_CAPABILITY_DEMO_H
+#define ALICE_CAPABILITY_DEMO_H
 
 //
 // The native capability demonstration mode (Assignment 8).
@@ -21,9 +21,9 @@
 #include <chrono>
 #include <string>
 
-#include "moriarty/engine/native_capabilities.h"
+#include "alice/engine/native_capabilities.h"
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 struct CapabilityDemonstrationPaths
@@ -47,4 +47,4 @@ int runCapabilityDemonstration(const CapabilityDemonstrationPaths& paths);
 
 }
 
-#endif // MORIARTY_CAPABILITY_DEMO_H
+#endif // ALICE_CAPABILITY_DEMO_H

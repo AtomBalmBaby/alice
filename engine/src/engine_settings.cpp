@@ -11,9 +11,9 @@
 #include <cstdlib>
 #include <filesystem>
 
-#include "moriarty/engine/tcp_transport.h"
+#include "alice/engine/tcp_transport.h"
 
-namespace moriarty::engine
+namespace alice::engine
 {
 
 namespace
@@ -28,14 +28,14 @@ void reject(StartupConfiguration& output, const std::string& diagnostic)
 
 }
 
-std::string moriartyHomeDirectory()
+std::string aliceHomeDirectory()
 {
     const char* home = ::getenv("HOME");
 
     if (home == nullptr || *home == '\0')
         return std::string();
 
-    return std::string(home) + "/.moriarty";
+    return std::string(home) + "/.alice";
 }
 
 std::string defaultEngineDirectory(const std::string& homeDirectory)
@@ -52,7 +52,7 @@ std::string defaultEngineConfigurationPath(const std::string& homeDirectory)
 
 std::string defaultProviderConfigurationPath(const std::string& homeDirectory)
 {
-    return homeDirectory.empty() ? std::string() : homeDirectory + "/moriarty-providers.json";
+    return homeDirectory.empty() ? std::string() : homeDirectory + "/alice-providers.json";
 }
 
 std::string defaultEngineStorageRoot(const std::string& homeDirectory)
@@ -67,13 +67,13 @@ int resolveStartupConfiguration(const ProductionEnginePaths& paths,
 
     output = StartupConfiguration();
 
-    const std::string home = moriartyHomeDirectory();
+    const std::string home = aliceHomeDirectory();
 
     if (home.empty() && paths.storageRoot.empty())
     {
         reject(output,
                "the HOME environment variable is not set, so the permanent engine "
-               "locations (~/.moriarty/engine) cannot be established; name "
+               "locations (~/.alice/engine) cannot be established; name "
                "--engine-storage-root explicitly");
         return 1;
     }

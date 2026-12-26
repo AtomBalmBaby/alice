@@ -16,9 +16,9 @@
 #include <string>
 #include <vector>
 
-#include "moriarty/engine/json.h"
+#include "alice/engine/json.h"
 
-using namespace moriarty::engine;
+using namespace alice::engine;
 
 namespace
 {

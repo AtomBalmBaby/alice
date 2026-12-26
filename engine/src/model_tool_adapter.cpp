@@ -10,11 +10,11 @@
 //
 
 #include <unordered_set>
-#include "moriarty/engine/model_tool_adapter.h"
+#include "alice/engine/model_tool_adapter.h"
 
-#include "moriarty/engine/json.h"
+#include "alice/engine/json.h"
 
-namespace moriarty::engine::inference
+namespace alice::engine::inference
 {
 
 namespace

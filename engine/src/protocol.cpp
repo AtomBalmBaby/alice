@@ -1,5 +1,5 @@
 //
-// Universal communication protocol implementation for the Moriarty native engine.
+// Universal communication protocol implementation for the Alice native engine.
 //
 // Framing, the codec boundary and the logical message contract. Nothing here
 // performs capability execution, schedules work or owns a connection: those
@@ -16,9 +16,9 @@
 #include <sstream>
 #include <iomanip>
 
-#include "moriarty/engine/protocol.h"
+#include "alice/engine/protocol.h"
 
-namespace moriarty::engine::protocol
+namespace alice::engine::protocol
 {
 
 // ---------------------------------------------------------------------------

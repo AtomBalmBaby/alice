@@ -7,9 +7,9 @@
 // retains its identity and execution context for the lifetime of its session.
 //
 
-#include "moriarty/engine/tool_workers.h"
-#include "moriarty/engine/project_registry.h"
-#include "moriarty/engine/tool_repetition.h"
+#include "alice/engine/tool_workers.h"
+#include "alice/engine/project_registry.h"
+#include "alice/engine/tool_repetition.h"
 
 #include <chrono>
 #include <cstdio>
@@ -19,7 +19,7 @@
 #include <unistd.h>
 #include <sys/wait.h>
 
-namespace moriarty::engine::workers
+namespace alice::engine::workers
 {
 
 // ---------------------------------------------------------------------------
@@ -531,7 +531,7 @@ BashSessionWorker::BashSessionWorker(std::string sessionId,
                                      std::string workingDirectory,
                                      std::chrono::milliseconds pollInterval,
                                      ToolRepetitionGuard* repetitionGuard,
-                                     const ::moriarty::engine::execution::ProcessSettings&
+                                     const ::alice::engine::execution::ProcessSettings&
                                          executionSettings)
     : sessionId_(std::move(sessionId)),
       store_(std::move(store)),
@@ -833,7 +833,7 @@ void BashSessionWorker::execute()
                 break;
 
             // The observed facts of the execution, reported truthfully.
-            const ::moriarty::engine::execution::ProcessOutcome process =
+            const ::alice::engine::execution::ProcessOutcome process =
                 process_.outcome();
 
             currentExitStatus_ = process.exitStatus;
