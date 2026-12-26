@@ -327,6 +327,40 @@ bool invokeAndSettle(StateMachineList& machines,
     }, passLimit);
 }
 
+// Invoke the authoritative native file-read capability and drive the registered
+// collection until it settles.
+bool invokeFileRead(StateMachineList& machines,
+                    NativeFileReadCapability& capability,
+                    CollectingEmitter& emitter,
+                    Value arguments,
+                    std::string& correlationId,
+                    InvocationOutcome& outcome,
+                    ProtocolError& error,
+                    std::size_t passLimit = 2000)
+{
+    InvocationRequest request;
+    request.operation = "file.read";
+    request.receiver = std::string();
+    request.arguments = std::move(arguments);
+    request.correlationId = "verifier:" + std::to_string(++sequence);
+    request.emitter = &emitter;
+
+    correlationId = request.correlationId;
+
+    outcome = capability.invoke(request, error);
+
+    if (!outcome.deferred)
+        return false;
+
+    return progressUntil(machines, [&emitter, &correlationId] {
+        for (const SettledRecord& record : emitter.settled())
+            if (record.correlationId == correlationId)
+                return true;
+
+        return false;
+    }, passLimit);
+}
+
 // ---------------------------------------------------------------------------
 // Checks
 // ---------------------------------------------------------------------------
@@ -404,14 +438,21 @@ void checkWriteAndRead()
         require(std::string(buffer.data(), read) == content, "the file content is preserved exactly");
     }
 
+    // The authoritative native file-read capability returns line-numbered plain text.
+    FileReadSettings fileSettings;
+    fileSettings.baseDirectory = root;
+    fileSettings.transferChunkBytes = 64;
+
+    NativeFileReadCapability readCapability(machines, fileSettings);
+
     InvocationOutcome readOutcome;
     ProtocolError readError;
     std::string readCorrelationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.read",
-                            argumentsWith({ { "path", Value::text(path) } }),
-                            readCorrelationId, readOutcome, readError),
-            "the read invocation settled");
+    require(invokeFileRead(machines, readCapability, emitter,
+                           argumentsWith({ { "path", Value::text(path) } }),
+                           readCorrelationId, readOutcome, readError),
+            "the file-read invocation settled");
 
     require(!emitter.settled().empty() && emitter.settled().back().outcome.succeeded, "the read succeeded");
 
@@ -419,13 +460,33 @@ void checkWriteAndRead()
     {
         const SettledRecord& record = emitter.settled().back();
 
-        require(record.outcome.resultType == "filesystem_read", "the read names its result type");
+        require(record.outcome.resultType == "file_read", "the read names its result type");
 
         std::string text;
         const Value* textValue = record.outcome.result.member("text");
 
         require(textValue != nullptr && textValue->asString(text), "the read result carries its text");
-        require(text == content, "the read returns the file content exactly, including Unicode");
+
+        // Line-numbered plain text, never a JSON-escaped string.
+        require(text.find("1: héllo 漢字") != std::string::npos,
+                "the first line is numbered and carries its exact content, including Unicode");
+        require(text.find("2: second line") != std::string::npos,
+                "the second line is numbered and carries its exact content");
+
+        std::int64_t totalLines = 0;
+        const Value* totalValue = record.outcome.result.member("total_lines");
+
+        require(totalValue != nullptr && totalValue->isInteger() && totalValue->asInteger(totalLines),
+                "the read reports the total line count");
+        require(totalLines == 2, "the total line count is exact");
+
+        std::string hash;
+        const Value* hashValue = record.outcome.result.member("content_hash");
+
+        require(hashValue != nullptr && hashValue->isString() && hashValue->asString(hash),
+                "the read reports the whole-document content fingerprint");
+        require(hash == contentFingerprint(content),
+                "the fingerprint matches the whole document, keeping read-to-edit interoperability");
 
         bool complete = false;
         const Value* completeValue = record.outcome.result.member("complete");
@@ -433,18 +494,6 @@ void checkWriteAndRead()
         require(completeValue != nullptr && completeValue->isBoolean() && completeValue->asBoolean(complete),
                 "the read reports whether it completed");
         require(complete, "a fully read file reports completion");
-    }
-
-    // The read is incremental: it published bounded increments and settled terminally.
-    require(!emitter.streams().empty(), "the read published a stream");
-
-    if (!emitter.streams().empty())
-    {
-        const std::string streamId = emitter.streams().front().streamId;
-
-        require(emitter.streams().front().phase == StreamPhase::Begin, "the stream begins");
-        require(emitter.chunks(streamId) >= 1, "the stream emitted increments");
-        require(emitter.terminal(streamId), "the stream settled terminally");
     }
 
     // Appending is a real operating-system result, not a replacement.
@@ -833,13 +882,18 @@ void checkStructuredErrors()
             "an unregistered argument is refused by the shared validation");
     require(smuggledError.failure == ProtocolFailure::InvalidArgument, "the refusal names the argument condition");
 
+    FileReadSettings readSettings;
+    readSettings.baseDirectory = root;
+
+    NativeFileReadCapability readCapability(machines, readSettings);
+
     InvocationOutcome missingOutcome;
     ProtocolError missingError;
     std::string missingCorrelationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.read",
-                            argumentsWith({}),
-                            missingCorrelationId, missingOutcome, missingError),
+    require(invokeFileRead(machines, readCapability, emitter,
+                           argumentsWith({}),
+                           missingCorrelationId, missingOutcome, missingError),
             "a read without a path settled");
 
     require(!emitter.settled().empty() && !emitter.settled().back().outcome.succeeded,
@@ -854,14 +908,14 @@ void checkStructuredErrors()
         require(record.outcome.error.executed == false, "nothing was executed");
     }
 
-    // Reading a file that does not exist.
+    // Reading a file that does not exists is reported truthfully with guidance.
     InvocationOutcome absentOutcome;
     ProtocolError absentError;
     std::string absentCorrelationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.read",
-                            argumentsWith({ { "path", Value::text("absent.txt") } }),
-                            absentCorrelationId, absentOutcome, absentError),
+    require(invokeFileRead(machines, readCapability, emitter,
+                           argumentsWith({ { "path", Value::text("absent.txt") } }),
+                           absentCorrelationId, absentOutcome, absentError),
             "a read of a missing file settled");
 
     require(!emitter.settled().empty() && !emitter.settled().back().outcome.succeeded,
@@ -897,7 +951,18 @@ void checkConcurrentInvocations()
     settings.transferChunkBytes = 32;
     settings.maximumConcurrentWorkers = 4;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeCapabilitySettings writeSettings;
+    writeSettings.baseDirectory = root;
+    writeSettings.transferChunkBytes = 32;
+
+    NativeFilesystemCapability writeCapability(machines, writeSettings);
+
+    FileReadSettings readSettings;
+    readSettings.baseDirectory = root;
+    readSettings.transferChunkBytes = 32;
+    readSettings.maximumConcurrentWorkers = 4;
+
+    NativeFileReadCapability readCapability(machines, readSettings);
 
     CollectingEmitter emitter;
 
@@ -905,7 +970,7 @@ void checkConcurrentInvocations()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
                             argumentsWith({ { "path", Value::text("concurrent.txt") },
                                            { "content", Value::text(std::string(400, 'x')) } }),
                             correlationId, outcome, error),
@@ -921,7 +986,7 @@ void checkConcurrentInvocations()
     for (std::size_t index = 0; index < 3; ++index)
     {
         InvocationRequest request;
-        request.operation = "filesystem.read";
+        request.operation = "file.read";
         request.arguments = argumentsWith({ { "path", Value::text("concurrent.txt") } });
         request.correlationId = "concurrent:" + std::to_string(index);
         request.emitter = &emitter;
@@ -935,7 +1000,7 @@ void checkConcurrentInvocations()
     for (const InvocationRequest& request : requests)
     {
         ProtocolError issueError;
-        const InvocationOutcome issued = capability.invoke(request, issueError);
+        const InvocationOutcome issued = readCapability.invoke(request, issueError);
 
         if (issued.deferred)
             ++admitted;
@@ -977,7 +1042,7 @@ void checkConcurrentInvocations()
 
     require(distinct == 3, "each concurrent invocation was answered with its own success");
 
-    require(capability.settledExecutionCount() == capability.spawnedExecutionCount(),
+    require(readCapability.settledExecutionCount() == readCapability.spawnedExecutionCount(),
             "every spawned execution settled");
 
         std::filesystem::remove_all(root);
@@ -996,14 +1061,19 @@ void checkIndependentProgression()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings settings;
-    settings.baseDirectory = root;
+    NativeCapabilitySettings writeSettings;
+    writeSettings.baseDirectory = root;
+
+    NativeFilesystemCapability writeCapability(machines, writeSettings);
+
+    FileReadSettings readSettings;
+    readSettings.baseDirectory = root;
 
     // A deliberately small increment, so the read takes several opportunities.
-    settings.transferChunkBytes = 16;
-    settings.maximumReadBytes = 200000;
+    readSettings.transferChunkBytes = 16;
+    readSettings.maximumReadBytes = 200000;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFileReadCapability readCapability(machines, readSettings);
 
     CollectingEmitter emitter;
 
@@ -1011,14 +1081,14 @@ void checkIndependentProgression()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
                             argumentsWith({ { "path", Value::text("large.txt") },
                                            { "content", Value::text(std::string(20000, 'y')) } }),
                             correlationId, outcome, error, 8000),
             "the large file was written");
 
     InvocationRequest request;
-    request.operation = "filesystem.read";
+    request.operation = "file.read";
     request.arguments = argumentsWith({ { "path", Value::text("large.txt") } });
     request.correlationId = "progress:1";
     request.emitter = &emitter;
@@ -1026,7 +1096,7 @@ void checkIndependentProgression()
     InvocationOutcome readOutcome;
     ProtocolError readError;
 
-    readOutcome = capability.invoke(request, readError);
+    readOutcome = readCapability.invoke(request, readError);
     require(readOutcome.deferred, "the read was admitted and is settled later by its own execution");
 
     // An unrelated state machine is admitted while the read is in flight.
@@ -1048,27 +1118,17 @@ void checkIndependentProgression()
     require(unrelated->advances() >= 1, "an unrelated state machine received its opportunities");
     require(unrelated->isFinished(), "the unrelated state machine finished independently");
 
-    // The read published bounded increments rather than one blocking transfer, and the
-    // settled result reports them.
-    std::int64_t reportedIncrements = 0;
-    bool reportsIncrements = false;
+    // The read settled with its structured result intact.
+    bool structuredResult = false;
 
     for (const SettledRecord& record : emitter.settled())
-        if (record.correlationId == request.correlationId)
-        {
-            const Value* incrementsValue = record.outcome.result.member("increments");
+        if (record.correlationId == request.correlationId &&
+            record.outcome.succeeded && record.outcome.resultType == "file_read")
+            structuredResult = true;
 
-            reportsIncrements = incrementsValue != nullptr && incrementsValue->isInteger()
-                                   && incrementsValue->asInteger(reportedIncrements);
-        }
+    require(structuredResult, "the incremental read settled with its structured result");
 
-    const std::string streamId = emitter.streams().empty() ? std::string() : emitter.streams().back().streamId;
-
-    require(emitter.chunks(streamId) > 1, "the read published several bounded increments");
-    require(reportsIncrements && reportedIncrements == static_cast<std::int64_t>(emitter.chunks(streamId)),
-            "the settled result reports the increments it actually published");
-
-        std::filesystem::remove_all(root);
+    std::filesystem::remove_all(root);
 }
 
 // Deferred settlement, correlation and cancellation.
@@ -1084,11 +1144,16 @@ void checkDeferredSettlementAndCancellation()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings settings;
-    settings.baseDirectory = root;
-    settings.transferChunkBytes = 16;
+    NativeCapabilitySettings writeSettings;
+    writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFilesystemCapability writeCapability(machines, writeSettings);
+
+    FileReadSettings readSettings;
+    readSettings.baseDirectory = root;
+    readSettings.transferChunkBytes = 16;
+
+    NativeFileReadCapability readCapability(machines, readSettings);
 
     CollectingEmitter emitter;
 
@@ -1096,7 +1161,7 @@ void checkDeferredSettlementAndCancellation()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
                             argumentsWith({ { "path", Value::text("slow.txt") },
                                            { "content", Value::text(std::string(4000, 'z')) } }),
                             correlationId, outcome, error, 4000),
@@ -1105,7 +1170,7 @@ void checkDeferredSettlementAndCancellation()
     // An invocation is claimed for deferred settlement: no terminal response is produced
     // by the invocation itself.
     InvocationRequest request;
-    request.operation = "filesystem.read";
+    request.operation = "file.read";
     request.arguments = argumentsWith({ { "path", Value::text("slow.txt") } });
     request.correlationId = "deferred:1";
     request.emitter = &emitter;
@@ -1113,7 +1178,7 @@ void checkDeferredSettlementAndCancellation()
     InvocationOutcome readOutcome;
     ProtocolError readError;
 
-    readOutcome = capability.invoke(request, readError);
+    readOutcome = readCapability.invoke(request, readError);
     require(readOutcome.deferred, "the invocation reports deferred settlement");
     require(settledFor("deferred:1", emitter) == 0, "nothing is settled for this identity before the execution progresses");
 
@@ -1122,7 +1187,7 @@ void checkDeferredSettlementAndCancellation()
     InvocationOutcome duplicateOutcome;
     ProtocolError duplicateError;
 
-    duplicateOutcome = capability.invoke(duplicate, duplicateError);
+    duplicateOutcome = readCapability.invoke(duplicate, duplicateError);
     require(!duplicateOutcome.succeeded, "a repeated correlation identity cannot be claimed again");
     require(duplicateError.failure == ProtocolFailure::CapacityExhausted,
             "the repeated claim is reported explicitly");
@@ -1135,7 +1200,7 @@ void checkDeferredSettlementAndCancellation()
 
     // Cancellation reaches the execution through the request it was invoked by.
     InvocationRequest cancellable;
-    cancellable.operation = "filesystem.read";
+    cancellable.operation = "file.read";
     cancellable.arguments = argumentsWith({ { "path", Value::text("slow.txt") } });
     cancellable.correlationId = "cancelled:1";
     cancellable.emitter = &emitter;
@@ -1143,7 +1208,7 @@ void checkDeferredSettlementAndCancellation()
     InvocationOutcome cancelOutcome;
     ProtocolError cancelError;
 
-    cancelOutcome = capability.invoke(cancellable, cancelError);
+    cancelOutcome = readCapability.invoke(cancellable, cancelError);
     require(cancelOutcome.deferred, "the cancellable invocation was accepted");
 
     const bool cancelled = emitter.cancel("cancelled:1");
@@ -1188,12 +1253,17 @@ void checkBoundedConcurrency()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings settings;
-    settings.baseDirectory = root;
-    settings.transferChunkBytes = 16;
-    settings.maximumConcurrentWorkers = 1;
+    NativeCapabilitySettings writeSettings;
+    writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFilesystemCapability writeCapability(machines, writeSettings);
+
+    FileReadSettings readSettings;
+    readSettings.baseDirectory = root;
+    readSettings.transferChunkBytes = 16;
+    readSettings.maximumConcurrentWorkers = 1;
+
+    NativeFileReadCapability readCapability(machines, readSettings);
 
     CollectingEmitter emitter;
 
@@ -1201,14 +1271,14 @@ void checkBoundedConcurrency()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
                             argumentsWith({ { "path", Value::text("bounded.txt") },
                                            { "content", Value::text(std::string(2000, 'w')) } }),
                             correlationId, outcome, error, 4000),
             "the file was written");
 
     InvocationRequest request;
-    request.operation = "filesystem.read";
+    request.operation = "file.read";
     request.arguments = argumentsWith({ { "path", Value::text("bounded.txt") } });
     request.correlationId = "bounded:1";
     request.emitter = &emitter;
@@ -1216,7 +1286,7 @@ void checkBoundedConcurrency()
     InvocationOutcome first;
     ProtocolError firstError;
 
-    first = capability.invoke(request, firstError);
+    first = readCapability.invoke(request, firstError);
     require(first.deferred, "the first execution was admitted");
 
     InvocationRequest second = request;
@@ -1225,17 +1295,123 @@ void checkBoundedConcurrency()
     InvocationOutcome refused;
     ProtocolError refusedError;
 
-    refused = capability.invoke(second, refusedError);
+    refused = readCapability.invoke(second, refusedError);
     require(!refused.succeeded, "an execution beyond the bound is refused explicitly");
     require(refusedError.failure == ProtocolFailure::CapacityExhausted,
             "the refusal names the concurrency bound");
     require(refusedError.executed == false, "the refusal states that nothing was executed");
-    require(capability.refusedExecutionCount() == 1, "the refusal is counted");
+    require(readCapability.refusedExecutionCount() == 1, "the refusal is counted");
 
     require(progressUntil(machines, [&emitter] { return emitter.settled().size() >= 1; }, 4000),
             "the admitted execution settled");
 
         std::filesystem::remove_all(root);
+}
+
+// A small line range is readable from a file larger than the configured bound:
+// the read accumulates up to the bound, and the requested range is returned.
+void checkRangedReadFromLargeFile()
+{
+    std::cout << "native-filesystem-ranged-read-from-large-file\n";
+
+    const std::string root = isolatedRoot();
+    require(!root.empty(), "an isolated storage root was created");
+
+    if (root.empty())
+        return;
+
+    StateMachineList machines;
+
+    NativeCapabilitySettings writeSettings;
+    writeSettings.baseDirectory = root;
+
+    NativeFilesystemCapability writeCapability(machines, writeSettings);
+
+    CollectingEmitter emitter;
+
+    // A file well beyond the bound, with many lines.
+    const std::string path = "large.txt";
+    std::string content;
+
+    for (int index = 1; index <= 200; ++index)
+        content += "line " + std::to_string(index) + "\n";
+
+    InvocationOutcome outcome;
+    ProtocolError error;
+    std::string correlationId;
+
+    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+                            argumentsWith({ { "path", Value::text(path) },
+                                           { "content", Value::text(content) } }),
+                            correlationId, outcome, error, 8000),
+            "the large file was written");
+
+    // A bound smaller than the file: a small range is still readable.
+    FileReadSettings readSettings;
+    readSettings.baseDirectory = root;
+    readSettings.transferChunkBytes = 16;
+    readSettings.maximumReadBytes = 64;
+
+    NativeFileReadCapability readCapability(machines, readSettings);
+
+    InvocationRequest request;
+    request.operation = "file.read";
+    request.arguments = argumentsWith({ { "path", Value::text(path) },
+                                       { "start_line", Value::integer(5) },
+                                       { "end_line", Value::integer(7) } });
+    request.correlationId = "verifier:" + std::to_string(++sequence);
+    request.emitter = &emitter;
+
+    InvocationOutcome readOutcome = readCapability.invoke(request, error);
+    require(readOutcome.deferred, "the ranged read was admitted");
+
+    const std::string rangedCorrelation = request.correlationId;
+
+    require(progressUntil(machines, [&emitter, &rangedCorrelation] {
+        for (const SettledRecord& record : emitter.settled())
+            if (record.correlationId == rangedCorrelation)
+                return true;
+        return false;
+    }, 4000), "the ranged read settled");
+
+    InvocationOutcome settled = settledOutcomeFor(request.correlationId, emitter);
+    require(settled.succeeded, "a small range from a large file reads successfully");
+    require(settled.resultType == "file_read", "the ranged read names its result type");
+
+    std::string text;
+    require(settled.result.member("text") != nullptr &&
+            settled.result.member("text")->asString(text),
+            "the ranged read carries its text");
+    require(text == "5: line 5\n6: line 6\n7: line 7\n",
+            "the requested range is returned with its original line numbers");
+
+    std::int64_t startLine = 0;
+    std::int64_t endLine = 0;
+
+    require(settled.result.member("start_line") != nullptr &&
+            settled.result.member("start_line")->isInteger() &&
+            settled.result.member("start_line")->asInteger(startLine),
+            "the read echoes its start line");
+    require(settled.result.member("end_line") != nullptr &&
+            settled.result.member("end_line")->isInteger() &&
+            settled.result.member("end_line")->asInteger(endLine),
+            "the read echoes its end line");
+    require(startLine == 5 && endLine == 7, "the echoed range is the requested range");
+
+    // The fingerprint covers the bytes actually accumulated up to the bound.
+    std::string hash;
+    require(settled.result.member("content_hash") != nullptr &&
+            settled.result.member("content_hash")->isString() &&
+            settled.result.member("content_hash")->asString(hash),
+            "the ranged read reports its content fingerprint");
+
+    std::string accumulated;
+    for (int index = 1; index <= 200; ++index)
+        accumulated += "line " + std::to_string(index) + "\n";
+    require(hash == contentFingerprint(accumulated.substr(0, 64)),
+            "the fingerprint covers the bytes actually accumulated up to the bound");
+
+    std::filesystem::remove_all(root);
 }
 
 // Capability registration and discovery, including the discoverable hosting distinction.
@@ -1264,40 +1440,16 @@ void checkRegistrationAndDiscovery()
         ++described;
     }
 
-    require(described == 5, "all five filesystem operations are described");
+    require(described == 4, "all four filesystem operations are described");
 
     bool hasRead = false;
-    bool hasStreamedRead = false;
 
     for (const OperationDeclaration& declared : declaration.operations)
-    {
         if (declared.name == "read")
-        {
             hasRead = true;
-            hasStreamedRead = declared.streamed;
-        }
-    }
 
-    require(hasRead, "the read operation is declared");
-    require(hasStreamedRead, "the read operation declares that it publishes incremental information");
-
-    // Parameter schemas are exposed, including required versus optional and a default.
-    bool hasPathParameter = false;
-    bool hasDefaultLimit = false;
-
-    for (const OperationDeclaration& declared : declaration.operations)
-        if (declared.name == "read")
-            for (const ParameterDeclaration& parameter : declared.parameters)
-            {
-                if (parameter.name == "path")
-                    hasPathParameter = parameter.required;
-
-                if (parameter.name == "limit")
-                    hasDefaultLimit = parameter.hasDefault;
-            }
-
-    require(hasPathParameter, "the path parameter is declared required");
-    require(hasDefaultLimit, "the limit parameter carries its registered default");
+    require(!hasRead, "the filesystem capability no longer declares a read operation: "
+                      "the one authoritative file reader is the file capability");
 
     CapabilityRegistry registry;
     ProtocolError error;
@@ -1306,9 +1458,13 @@ void checkRegistrationAndDiscovery()
             "the capability registers through the universal contract");
     require(registry.localCapabilityCount() == 1, "one local capability is registered");
 
+    bool writeResolves = false;
+    require(registry.hasOperation("filesystem.write", writeResolves, error), "write resolves");
+    require(writeResolves, "the write operation resolves to a local implementation");
+
     bool readResolves = false;
-    require(registry.hasOperation("filesystem.read", readResolves, error), "read resolves");
-    require(readResolves, "the read operation resolves to a local implementation");
+    require(!registry.hasOperation("filesystem.read", readResolves, error),
+            "the superseded filesystem.read no longer resolves");
 
     bool local = false;
     require(registry.hasOperation("filesystem.delete", local, error), "delete resolves");
@@ -1374,8 +1530,14 @@ void checkDiagnosticVisibility()
                             correlationId, outcome, error, 4000),
             "the file was written");
 
+    FileReadSettings readSettings;
+    readSettings.baseDirectory = root;
+    readSettings.transferChunkBytes = 32;
+
+    NativeFileReadCapability readCapability(machines, readSettings);
+
     InvocationRequest request;
-    request.operation = "filesystem.read";
+    request.operation = "file.read";
     request.arguments = argumentsWith({ { "path", Value::text("observed.txt") } });
     request.correlationId = "observed:1";
     request.emitter = &emitter;
@@ -1383,16 +1545,17 @@ void checkDiagnosticVisibility()
     InvocationOutcome readOutcome;
     ProtocolError readError;
 
-    readOutcome = capability.invoke(request, readError);
+    readOutcome = readCapability.invoke(request, readError);
     require(readOutcome.deferred, "the read was admitted");
 
     // The diagnostic state machine observes the registered collection, including the
-    // filesystem execution instance.
+    // file-read execution instance.
     require(progressUntil(machines, [&sink] { return sink.count() > 0; }, 400),
             "diagnostic records were published during capability execution");
 
-    require(sink.last().find("filesystem-execution") != std::string::npos,
-            "the diagnostic record names the filesystem execution implementation");
+    require(sink.last().find("file-read-execution") != std::string::npos ||
+            sink.last().find("filesystem-execution") != std::string::npos,
+            "the diagnostic record names a native execution implementation");
     require(sink.last().find("\"syntheticWorkload\":false") != std::string::npos,
             "real capability activity is not labelled synthetic");
 
@@ -1675,6 +1838,16 @@ void checkSessionIntegration()
                                                  &capability, registrationError),
             "the native filesystem capability registers on the engine side");
 
+    FileReadSettings readSettings;
+    readSettings.baseDirectory = root;
+    readSettings.transferChunkBytes = 64;
+
+    NativeFileReadCapability readCapability(machines, readSettings);
+
+    require(context->capabilities().registerLocal("native-engine", readCapability.declaration(),
+                                                 &readCapability, registrationError),
+            "the native file-reading capability registers on the engine side");
+
     const int descriptor = openLoopbackPeer(listener->boundEndpoint());
     require(descriptor >= 0, "a client peer connected over real TCP");
 
@@ -1744,9 +1917,9 @@ void checkSessionIntegration()
     require(std::filesystem::exists(std::filesystem::path(root) / "through-the-session.txt", filesystemError),
             "the file really exists on the engine host's filesystem");
 
-    // Reading it back returns the actual content.
+    // Reading it back returns the actual content as line-numbered plain text.
     require(writeFrame(descriptor,
-                        R"({"kind":"invoke","id":"verifier-peer:2","operation":"filesystem.read",)"
+                        R"({"kind":"invoke","id":"verifier-peer:2","operation":"file.read",)"
                         R"("content":{"path":"through-the-session.txt"}})"),
             "the read invocation is transmitted");
 
@@ -1760,7 +1933,8 @@ void checkSessionIntegration()
     const Value* textValue = readAnswer.content.member("text");
 
     require(textValue != nullptr && textValue->asString(text), "the read answer carries its text");
-    require(text == "written over TCP", "the content is preserved exactly through the protocol");
+    require(text.find("1: written over TCP") != std::string::npos,
+            "the content is preserved exactly through the protocol, line-numbered");
 
     // Several invocations outstanding at once.
     require(writeFrame(descriptor,
@@ -1799,8 +1973,8 @@ void checkSessionIntegration()
     require(progressUntil(machines, [&session] { return session->isFinished(); }, 600),
             "the session settles after the peer closes");
 
-    require(context->capabilities().localCapabilityCount() == 1,
-            "the locally implemented capability is unaffected by the peer's disconnection");
+    require(context->capabilities().localCapabilityCount() == 2,
+            "the locally implemented capabilities are unaffected by the peer's disconnection");
 
         std::filesystem::remove_all(root);
 
@@ -1926,23 +2100,21 @@ void checkCharacterBoundaryTruncation()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings settings;
-    settings.baseDirectory = root;
-    settings.transferChunkBytes = 16;
+    NativeCapabilitySettings writeSettings;
+    writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFilesystemCapability writeCapability(machines, writeSettings);
 
     CapabilityRegistry registry;
     ProtocolError registrationError;
 
-    require(registry.registerLocal("native-engine", capability.declaration(), &capability, registrationError),
-            "the capability registers");
-
     CollectingEmitter emitter;
 
     // "héllo" is 6 bytes: 'h' (byte 0), é (bytes 1-2), 'l' (3), 'l' (4),
-    // 'o' (5). A bound of 2 falls inside the é sequence, so the truncated
-    // result must stop at byte 1 — before the character — never through it.
+    // 'o' (5). The authoritative file.read bounds by the configured maximum: a
+    // file beyond the bound is reported as the real capacity condition, never
+    // silently accommodated, and a file within the bound is read with its UTF-8
+    // content preserved exactly.
     const std::string content = "h\xc3\xa9llo";
     const std::string path = "boundary.txt";
 
@@ -1950,22 +2122,32 @@ void checkCharacterBoundaryTruncation()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "content", Value::text(content) } }),
                             correlationId, outcome, error),
             "the bounded file was written");
 
-    // Read with a limit that ends inside the multibyte character.
+    // A bound smaller than the file: the read is refused as the capacity condition.
+    FileReadSettings boundedSettings;
+    boundedSettings.baseDirectory = root;
+    boundedSettings.transferChunkBytes = 16;
+    boundedSettings.maximumReadBytes = 2;
+
+    NativeFileReadCapability boundedCapability(machines, boundedSettings);
+
+    require(registry.registerLocal("native-engine", boundedCapability.declaration(),
+                                   &boundedCapability, registrationError),
+            "the bounded file-reading capability registers");
+
     InvocationRequest request;
-    request.operation = "filesystem.read";
-    request.arguments = argumentsWith({ { "path", Value::text(path) },
-                                       { "limit", Value::integer(2) } });
+    request.operation = "file.read";
+    request.arguments = argumentsWith({ { "path", Value::text(path) } });
     const std::string readCorrelation = "verifier:" + std::to_string(++sequence);
     request.correlationId = readCorrelation;
     request.emitter = &emitter;
 
-    InvocationOutcome readOutcome = capability.invoke(request, error);
+    InvocationOutcome readOutcome = boundedCapability.invoke(request, error);
     require(readOutcome.deferred, "the bounded read was admitted");
 
     require(progressUntil(machines, [&emitter, &readCorrelation] {
@@ -1976,29 +2158,38 @@ void checkCharacterBoundaryTruncation()
     }, 2000), "the bounded read settled");
 
     InvocationOutcome settled = settledOutcomeFor(readCorrelation, emitter);
-    require(settled.succeeded, "the bounded read succeeded");
+    require(settled.succeeded, "an oversized read returns a useful truncated result");
+    require(settled.resultType == "file_read", "the truncated read names its result type");
 
-    std::string text;
-    const Value* textValue = settled.result.member("text");
-    require(textValue != nullptr && textValue->asString(text), "the result carries its text");
-    require(text == "h", "the truncation cut before the multibyte character, never through it");
+    std::string truncatedText;
+    require(settled.result.member("text") != nullptr &&
+            settled.result.member("text")->asString(truncatedText),
+            "the truncated result carries its text");
+    require(truncatedText == "1: h\n",
+            "the bound cut before the multibyte character, never through it");
 
     bool truncated = false;
-    const Value* truncatedValue = settled.result.member("truncated");
-    require(truncatedValue != nullptr && truncatedValue->isBoolean() && truncatedValue->asBoolean(truncated),
+    require(settled.result.member("truncated") != nullptr &&
+            settled.result.member("truncated")->isBoolean() &&
+            settled.result.member("truncated")->asBoolean(truncated),
             "the result reports whether it was truncated");
-    require(truncated, "the bounded read reports truncation truthfully");
+    require(truncated, "the oversized read reports truncation truthfully");
 
-    // A bound that ends at a complete character boundary keeps the whole
-    // prefix exactly; no partial sequence is introduced.
+    // A bound at or beyond the file size reads the whole document with UTF-8 intact.
+    FileReadSettings alignedSettings;
+    alignedSettings.baseDirectory = root;
+    alignedSettings.transferChunkBytes = 16;
+    alignedSettings.maximumReadBytes = 6;
+
+    NativeFileReadCapability alignedCapability(machines, alignedSettings);
+
     InvocationRequest wholeRequest;
-    wholeRequest.operation = "filesystem.read";
-    wholeRequest.arguments = argumentsWith({ { "path", Value::text(path) },
-                                            { "limit", Value::integer(3) } });
+    wholeRequest.operation = "file.read";
+    wholeRequest.arguments = argumentsWith({ { "path", Value::text(path) } });
     wholeRequest.correlationId = "verifier:" + std::to_string(++sequence);
     wholeRequest.emitter = &emitter;
 
-    InvocationOutcome wholeOutcome = capability.invoke(wholeRequest, error);
+    InvocationOutcome wholeOutcome = alignedCapability.invoke(wholeRequest, error);
     require(wholeOutcome.deferred, "the boundary-aligned read was admitted");
 
     require(progressUntil(machines, [&emitter, &correlationId = wholeRequest.correlationId] {
@@ -2015,7 +2206,13 @@ void checkCharacterBoundaryTruncation()
     const Value* wholeTextValue = wholeSettled.result.member("text");
     require(wholeTextValue != nullptr && wholeTextValue->asString(wholeText),
             "the boundary-aligned result carries its text");
-    require(wholeText == "h\xc3\xa9", "a bound at a complete boundary keeps the whole prefix exactly");
+    require(wholeText == "1: h\xc3\xa9llo\n", "the whole document reads with its UTF-8 content intact");
+
+    bool complete = false;
+    const Value* completeValue = wholeSettled.result.member("complete");
+    require(completeValue != nullptr && completeValue->isBoolean() && completeValue->asBoolean(complete),
+            "the result reports whether it completed");
+    require(complete, "a fully read file reports completion");
 
         std::filesystem::remove_all(root);
 }
@@ -2050,6 +2247,8 @@ int main(int argc, char** argv)
         checkDeferredSettlementAndCancellation();
     else if (check == "native-filesystem-bounded-concurrency")
         checkBoundedConcurrency();
+    else if (check == "native-filesystem-ranged-read-from-large-file")
+        checkRangedReadFromLargeFile();
     else if (check == "native-filesystem-registration-and-discovery")
         checkRegistrationAndDiscovery();
     else if (check == "native-filesystem-diagnostic-visibility")

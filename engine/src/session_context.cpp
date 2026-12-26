@@ -408,7 +408,7 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
             const std::string operation = payloadMember(root, "operation");
             const std::string arguments = payloadMember(root, "arguments");
 
-            if (operation == "filesystem.read")
+            if (operation == "file.read")
             {
                 const std::string path = payloadMember(parsePayload(arguments), "path");
 
@@ -508,7 +508,7 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         {
             const alice::engine::json::Node root = parsePayload(item.payload);
 
-            if (payloadMember(root, "operation") == "filesystem.read")
+            if (payloadMember(root, "operation") == "file.read")
             {
                 const std::string path = payloadMember(parsePayload(payloadMember(root, "arguments")), "path");
 

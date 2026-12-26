@@ -11,7 +11,7 @@
 // persistence boundary. The loop requires no additional functionality to
 // accommodate simple, complicated or persistent tools.
 //
-//  - A simple tool (filesystem read) lifecycle:
+//  - A simple tool (file read) lifecycle:
 //
 //        INITIALISE  [ADMIT]  EXECUTE  PUBLISH_RESULT  FINISHED
 //

@@ -280,18 +280,18 @@ void checkAdmissionQuery()
     }
 
     // Three equivalent invocations with three equivalent committed results.
-    require(fixture.commitInvocation("rep-query", "inv-1", "call-1", "filesystem_read",
-                                     "filesystem.read", readArguments(path)),
+    require(fixture.commitInvocation("rep-query", "inv-1", "call-1", "file_read",
+                                     "file.read", readArguments(path)),
             "the first invocation was committed");
     require(fixture.commitResult("rep-query", "inv-1", "succeeded", "hello from the agent", "{}"),
             "the first result was committed");
-    require(fixture.commitInvocation("rep-query", "inv-2", "call-2", "filesystem_read",
-                                     "filesystem.read", readArguments(path)),
+    require(fixture.commitInvocation("rep-query", "inv-2", "call-2", "file_read",
+                                     "file.read", readArguments(path)),
             "the second invocation was committed");
     require(fixture.commitResult("rep-query", "inv-2", "succeeded", "hello from the agent", "{}"),
             "the second result was committed");
-    require(fixture.commitInvocation("rep-query", "inv-3", "call-3", "filesystem_read",
-                                     "filesystem.read", readArguments(path)),
+    require(fixture.commitInvocation("rep-query", "inv-3", "call-3", "file_read",
+                                     "file.read", readArguments(path)),
             "the third invocation was committed");
     require(fixture.commitResult("rep-query", "inv-3", "succeeded", "hello from the agent", "{}"),
             "the third result was committed");
@@ -320,7 +320,7 @@ void checkAdmissionQuery()
             window->executions[0].invocationId == "inv-1" &&
             window->executions[2].invocationId == "inv-3",
             "each execution carries its invocation identity");
-    require(window->executions.size() == 3 && window->executions[0].operation == "filesystem.read",
+    require(window->executions.size() == 3 && window->executions[0].operation == "file.read",
             "the effective operation was read from the committed invocation payload");
     require(window->executions.size() == 3 &&
             window->executions[0].status == "succeeded" &&
@@ -330,7 +330,7 @@ void checkAdmissionQuery()
             "the result identity preserves the invocation correlation");
 
     const RepetitionDecision decision = ToolRepetitionGuard::decide(
-        "filesystem.read", readArguments(path), window->executions);
+        "file.read", readArguments(path), window->executions);
 
     require(decision.intercepted, "the fourth equivalent invocation would be intercepted");
     require(decision.repetitionCount == 3, "the repetition count is the observed matching count");
@@ -344,12 +344,12 @@ void checkAdmissionQuery()
     require(!ToolRepetitionGuard::decide("filesystem.write", readArguments(path),
                                          window->executions).intercepted,
             "a different operation does not match the sequence");
-    require(!ToolRepetitionGuard::decide("filesystem.read", readArguments(root + "/other.txt"),
+    require(!ToolRepetitionGuard::decide("file.read", readArguments(root + "/other.txt"),
                                          window->executions).intercepted,
             "changed arguments interrupt the matching sequence");
 
     // Fewer than three matching executions within the window never intercept.
-    require(!ToolRepetitionGuard::decide("filesystem.read", readArguments(path),
+    require(!ToolRepetitionGuard::decide("file.read", readArguments(path),
                                          std::vector<RecentExecution>(window->executions.begin(),
                                                                      window->executions.end() - 1)).intercepted,
             "fewer than three matching executions never intercept");
@@ -379,23 +379,23 @@ void checkInterleavedMatchesTriggered()
 
     // A matching run interrupted by an unrelated execution: the matching
     // executions are not consecutive, and the guard still selects them.
-    require(fixture.commitInvocation("rep-interleave", "inv-a", "call-a", "filesystem_read",
-                                     "filesystem.read", readArguments(notePath)),
+    require(fixture.commitInvocation("rep-interleave", "inv-a", "call-a", "file_read",
+                                     "file.read", readArguments(notePath)),
             "the first matching invocation was committed");
     require(fixture.commitResult("rep-interleave", "inv-a", "succeeded", "note content", "{}"),
             "its result was committed");
-    require(fixture.commitInvocation("rep-interleave", "inv-b", "call-b", "filesystem_read",
-                                     "filesystem.read", readArguments(otherPath)),
+    require(fixture.commitInvocation("rep-interleave", "inv-b", "call-b", "file_read",
+                                     "file.read", readArguments(otherPath)),
             "the unrelated execution was committed");
     require(fixture.commitResult("rep-interleave", "inv-b", "succeeded", "other content", "{}"),
             "its result was committed");
-    require(fixture.commitInvocation("rep-interleave", "inv-c", "call-c", "filesystem_read",
-                                     "filesystem.read", readArguments(notePath)),
+    require(fixture.commitInvocation("rep-interleave", "inv-c", "call-c", "file_read",
+                                     "file.read", readArguments(notePath)),
             "the second matching invocation was committed");
     require(fixture.commitResult("rep-interleave", "inv-c", "succeeded", "note content", "{}"),
             "its result was committed");
-    require(fixture.commitInvocation("rep-interleave", "inv-d", "call-d", "filesystem_read",
-                                     "filesystem.read", readArguments(notePath)),
+    require(fixture.commitInvocation("rep-interleave", "inv-d", "call-d", "file_read",
+                                     "file.read", readArguments(notePath)),
             "the third matching invocation was committed");
     require(fixture.commitResult("rep-interleave", "inv-d", "succeeded", "note content", "{}"),
             "its result was committed");
@@ -418,7 +418,7 @@ void checkInterleavedMatchesTriggered()
             "the unrelated execution is among the selected window");
 
     const RepetitionDecision decision = ToolRepetitionGuard::decide(
-        "filesystem.read", readArguments(notePath), window->executions);
+        "file.read", readArguments(notePath), window->executions);
 
     require(decision.intercepted,
             "three matching executions separated by an unrelated execution still trigger the guard");
@@ -459,8 +459,8 @@ void checkAlternatingMatchesTriggered()
         const bool matching = index % 2 == 1;
 
         require(fixture.commitInvocation("rep-alternate", invocationId,
-                                         "call-" + std::to_string(index), "filesystem_read",
-                                         "filesystem.read",
+                                         "call-" + std::to_string(index), "file_read",
+                                         "file.read",
                                          readArguments(matching ? notePath : otherPath)),
                 "alternating invocation " + std::to_string(index) + " was committed");
         require(fixture.commitResult("rep-alternate", invocationId, "succeeded",
@@ -483,7 +483,7 @@ void checkAlternatingMatchesTriggered()
     require(window->executions.size() == 6, "all six executions are within the default window");
 
     const RepetitionDecision decision = ToolRepetitionGuard::decide(
-        "filesystem.read", readArguments(notePath), window->executions);
+        "file.read", readArguments(notePath), window->executions);
 
     require(decision.intercepted,
             "an alternating sequence still triggers the guard on its three most recent matches");
@@ -513,18 +513,18 @@ void checkChangedResultPreventsInterception()
 
     const std::string path = root + "/note.txt";
 
-    require(fixture.commitInvocation("rep-changed", "inv-1", "call-1", "filesystem_read",
-                                     "filesystem.read", readArguments(path)),
+    require(fixture.commitInvocation("rep-changed", "inv-1", "call-1", "file_read",
+                                     "file.read", readArguments(path)),
             "the first invocation was committed");
     require(fixture.commitResult("rep-changed", "inv-1", "succeeded", "first content", "{}"),
             "its result was committed");
-    require(fixture.commitInvocation("rep-changed", "inv-2", "call-2", "filesystem_read",
-                                     "filesystem.read", readArguments(path)),
+    require(fixture.commitInvocation("rep-changed", "inv-2", "call-2", "file_read",
+                                     "file.read", readArguments(path)),
             "the second invocation was committed");
     require(fixture.commitResult("rep-changed", "inv-2", "succeeded", "first content", "{}"),
             "its result was committed");
-    require(fixture.commitInvocation("rep-changed", "inv-3", "call-3", "filesystem_read",
-                                     "filesystem.read", readArguments(path)),
+    require(fixture.commitInvocation("rep-changed", "inv-3", "call-3", "file_read",
+                                     "file.read", readArguments(path)),
             "the third invocation was committed");
     // A genuinely changed result interrupts the matching sequence.
     require(fixture.commitResult("rep-changed", "inv-3", "succeeded", "changed content", "{}"),
@@ -543,7 +543,7 @@ void checkChangedResultPreventsInterception()
             "the three matching executions were retrieved within the window");
 
     const RepetitionDecision decision = ToolRepetitionGuard::decide(
-        "filesystem.read", readArguments(path), window->executions);
+        "file.read", readArguments(path), window->executions);
 
     require(!decision.intercepted,
             "genuinely changed results prevent inappropriate interception");
@@ -574,7 +574,7 @@ void checkSessionIsolation()
         const std::string invocationId = "inv-x-" + std::to_string(index);
 
         require(fixture.commitInvocation("rep-session-x", invocationId, "call-x-" + std::to_string(index),
-                                         "filesystem_read", "filesystem.read", readArguments(path)),
+                                         "file_read", "file.read", readArguments(path)),
                 "session X invocation " + std::to_string(index) + " was committed");
         require(fixture.commitResult("rep-session-x", invocationId, "succeeded", "x content", "{}"),
                 "session X result " + std::to_string(index) + " was committed");
@@ -597,7 +597,7 @@ void checkSessionIsolation()
             "session Y observes no executions: repetition state does not leak between sessions");
 
     const RepetitionDecision decisionY = ToolRepetitionGuard::decide(
-        "filesystem.read", readArguments(path), windowY->executions);
+        "file.read", readArguments(path), windowY->executions);
 
     require(!decisionY.intercepted, "session Y is not intercepted by session X's history");
 
@@ -608,7 +608,7 @@ void checkSessionIsolation()
         const std::string invocationId = "inv-y-" + std::to_string(index);
 
         require(fixture.commitInvocation("rep-session-y", invocationId, "call-y-" + std::to_string(index),
-                                         "filesystem_read", "filesystem.read", readArguments(path)),
+                                         "file_read", "file.read", readArguments(path)),
                 "session Y invocation " + std::to_string(index) + " was committed");
         require(fixture.commitResult("rep-session-y", invocationId, "succeeded", "y content", "{}"),
                 "session Y result " + std::to_string(index) + " was committed");
@@ -620,7 +620,7 @@ void checkSessionIsolation()
     require(windowYAfter != nullptr && windowYAfter->executions.size() == 3,
             "session Y observes its own three executions within its window");
     require(windowYAfter != nullptr &&
-            ToolRepetitionGuard::decide("filesystem.read", readArguments(path),
+            ToolRepetitionGuard::decide("file.read", readArguments(path),
                                         windowYAfter->executions).intercepted,
             "session Y's own equivalent sequence is intercepted independently");
 
@@ -649,7 +649,7 @@ void checkRefusedResultIsNotAnExecution()
         const std::string invocationId = "inv-" + std::to_string(index);
 
         require(fixture.commitInvocation("rep-refused", invocationId, "call-" + std::to_string(index),
-                                         "filesystem_read", "filesystem.read", readArguments(path)),
+                                         "file_read", "file.read", readArguments(path)),
                 "invocation " + std::to_string(index) + " was committed");
         require(fixture.commitResult("rep-refused", invocationId, "succeeded", "hello from the agent", "{}"),
                 "result " + std::to_string(index) + " was committed");
@@ -658,8 +658,8 @@ void checkRefusedResultIsNotAnExecution()
     // The fourth equivalent invocation is refused before execution: its
     // corrective response is committed truthfully, correlated to the
     // invocation, and never counted as an executed tool result.
-    require(fixture.commitInvocation("rep-refused", "inv-4", "call-4", "filesystem_read",
-                                     "filesystem.read", readArguments(path)),
+    require(fixture.commitInvocation("rep-refused", "inv-4", "call-4", "file_read",
+                                     "file.read", readArguments(path)),
             "the refused invocation was committed");
     require(fixture.commitResult("rep-refused", "inv-4", "refused", repetitionWarning,
                                  "{\"intervention\":\"tool-repetition-refused\"}"),
@@ -671,7 +671,7 @@ void checkRefusedResultIsNotAnExecution()
     require(window != nullptr && window->executions.size() == 3,
             "the synthetic repetition-refusal result is not mistaken for an executed tool result");
     require(window != nullptr &&
-            ToolRepetitionGuard::decide("filesystem.read", readArguments(path),
+            ToolRepetitionGuard::decide("file.read", readArguments(path),
                                         window->executions).intercepted,
             "a retry of the equivalent invocation is still intercepted");
 
@@ -728,14 +728,17 @@ void checkWorkerNative()
     NativeCapabilitySettings capabilitySettings;
     capabilitySettings.baseDirectory = root;
 
-    auto filesystem = std::make_unique<NativeFilesystemCapability>(machines, capabilitySettings);
+    FileReadSettings fileReadSettings;
+    fileReadSettings.baseDirectory = root;
+
+    auto fileRead = std::make_unique<NativeFileReadCapability>(machines, fileReadSettings);
 
     CapabilityRegistry capabilities;
     ProtocolError registrationError;
 
-    require(capabilities.registerLocal("native-engine", filesystem->declaration(), filesystem.get(),
+    require(capabilities.registerLocal("native-engine", fileRead->declaration(), fileRead.get(),
                                        registrationError),
-            "the native filesystem capability was registered");
+            "the native file-reading capability was registered");
 
     // The Mission Commander of the session: it observes and records the
     // intervention occurrence; no supervisory decision is established in
@@ -763,8 +766,8 @@ void checkWorkerNative()
 
     for (int index = 1; index <= 3; ++index)
         require(fixture.commitInvocation("rep-worker-session", "inv-" + std::to_string(index),
-                                         "call-" + std::to_string(index), "filesystem_read",
-                                         "filesystem.read", readArguments(path)),
+                                         "call-" + std::to_string(index), "file_read",
+                                         "file.read", readArguments(path)),
                 "invocation " + std::to_string(index) + " was committed");
 
     // Three equivalent invocations execute through the real capability and
@@ -772,8 +775,8 @@ void checkWorkerNative()
     for (int index = 1; index <= 3; ++index)
     {
         auto worker = std::make_shared<ToolWorker>(
-            "rep-worker-session", "inv-" + std::to_string(index), "filesystem.read",
-            "filesystem_read", "call-" + std::to_string(index), readArguments(path),
+            "rep-worker-session", "inv-" + std::to_string(index), "file.read",
+            "file_read", "call-" + std::to_string(index), readArguments(path),
             &capabilities, fixture.store, &guard);
 
         workers.registerThread("tool-worker-rep-" + std::to_string(index), worker);
@@ -802,11 +805,11 @@ void checkWorkerNative()
                 "worker " + std::to_string(index) + " returned the equivalent result");
     }
 
-    require(filesystem->invocationCount() == 3, "exactly three capability invocations were executed");
+    require(fileRead->invocationCount() == 3, "exactly three capability invocations were executed");
 
     // The fourth equivalent invocation is intercepted before execution.
     auto fourth = std::make_shared<ToolWorker>(
-        "rep-worker-session", "inv-4", "filesystem.read", "filesystem_read", "call-4",
+        "rep-worker-session", "inv-4", "file.read", "file_read", "call-4",
         readArguments(path), &capabilities, fixture.store, &guard);
 
     workers.registerThread("tool-worker-rep-4", fourth);
@@ -832,11 +835,11 @@ void checkWorkerNative()
     require(fourth->resultStatus() == "refused", "the fourth equivalent invocation was refused before execution");
     require(fourth->resultContent() == repetitionWarning,
             "the corrective warning was returned through the normal tool-result mechanism");
-    require(filesystem->invocationCount() == 3, "the refused invocation was not executed");
+    require(fileRead->invocationCount() == 3, "the refused invocation was not executed");
 
     // A different subsequent invocation executes normally.
     auto different = std::make_shared<ToolWorker>(
-        "rep-worker-session", "inv-5", "filesystem.read", "filesystem_read", "call-5",
+        "rep-worker-session", "inv-5", "file.read", "file_read", "call-5",
         readArguments(root + "/other.txt"), &capabilities, fixture.store, &guard);
 
     workers.registerThread("tool-worker-rep-5", different);
@@ -860,7 +863,7 @@ void checkWorkerNative()
     require(finished, "the different invocation finished");
     require(different->resultStatus() == "failed",
             "a different subsequent invocation executes normally (the missing file is reported truthfully)");
-    require(filesystem->invocationCount() == 4, "the different invocation was executed");
+    require(fileRead->invocationCount() == 4, "the different invocation was executed");
 
     // The Mission Commander received the intervention occurrence.
     require(!publishedOccurrences.empty(), "the intervention occurrence was published through the notification infrastructure");
@@ -903,8 +906,8 @@ void checkWorkerNative()
             require(kind == "repetition-intervention", "the occurrence identifies the intervention");
             require(sessionId == "rep-worker-session", "the occurrence carries the session identity");
             require(invocationId == "inv-4", "the occurrence carries the invocation identity");
-            require(operation == "filesystem.read", "the occurrence carries the capability operation");
-            require(capability == "filesystem", "the occurrence carries the capability namespace");
+            require(operation == "file.read", "the occurrence carries the capability operation");
+            require(capability == "file", "the occurrence carries the capability namespace");
             require(repetitionCount == 3, "the occurrence carries the repetition count");
             require(occurredAtMs > 0, "the occurrence carries its timestamp");
 
@@ -1191,8 +1194,8 @@ void checkExpiredWindow()
         const std::string invocationId = "inv-m-" + std::to_string(index);
 
         require(fixture.commitInvocation("rep-expired", invocationId,
-                                         "call-m-" + std::to_string(index), "filesystem_read",
-                                         "filesystem.read", readArguments(notePath)),
+                                         "call-m-" + std::to_string(index), "file_read",
+                                         "file.read", readArguments(notePath)),
                 "matching invocation " + std::to_string(index) + " was committed");
         require(fixture.commitResult("rep-expired", invocationId, "succeeded", "note content", "{}"),
                 "its result was committed");
@@ -1205,8 +1208,8 @@ void checkExpiredWindow()
         const std::string invocationId = "inv-u-" + std::to_string(index);
 
         require(fixture.commitInvocation("rep-expired", invocationId,
-                                         "call-u-" + std::to_string(index), "filesystem_read",
-                                         "filesystem.read", readArguments(otherPath)),
+                                         "call-u-" + std::to_string(index), "file_read",
+                                         "file.read", readArguments(otherPath)),
                 "unrelated invocation " + std::to_string(index) + " was committed");
         require(fixture.commitResult("rep-expired", invocationId, "succeeded", "other content", "{}"),
                 "its result was committed");
@@ -1227,7 +1230,7 @@ void checkExpiredWindow()
     require(window->lookbackPersisted, "the persisted setting is reported as persisted");
 
     const RepetitionDecision decision = ToolRepetitionGuard::decide(
-        "filesystem.read", readArguments(notePath), window->executions);
+        "file.read", readArguments(notePath), window->executions);
 
     require(!decision.intercepted,
             "matching executions that expired out of the window do not trigger the guard");
@@ -1241,7 +1244,7 @@ void checkExpiredWindow()
     require(widened != nullptr && widened->executions.size() == 8,
             "the widened window holds all eight executions");
     require(widened != nullptr &&
-            ToolRepetitionGuard::decide("filesystem.read", readArguments(notePath),
+            ToolRepetitionGuard::decide("file.read", readArguments(notePath),
                                         widened->executions).intercepted,
             "the matches inside the widened window trigger the guard");
 

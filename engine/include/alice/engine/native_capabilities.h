@@ -4,8 +4,8 @@
 //
 // Native capability implementations (Assignment 8).
 //
-// The first useful engine-native capabilities: filesystem read, write, delete, list
-// and stat. They are registered, discovered and invoked through exactly the same
+// The first useful engine-native capabilities: file reading (the one authoritative
+// implementation), filesystem write, delete, list and stat. They are registered, discovered and invoked through exactly the same
 // universal capability contract as any bridged TypeScript capability, any remote
 // capability or any future native one. Nothing here knows which invocation language
 // originated a request, and nothing here knows which transport carries it.
@@ -56,17 +56,24 @@ namespace alice::engine::capabilities
 // the implementation language, the hosting process, the network transport and the
 // serialization format.
 constexpr const char* filesystemNamespace = "filesystem";
+// The capability identity of the one authoritative native file-reading
+// implementation (Mission 3). Hierarchical, not a flat function name, and
+// independent of the implementation language, the hosting process, the network
+// transport and the serialization format. It replaces the superseded
+// filesystem.read and source.read readers; one implementation exists.
+constexpr const char* fileNamespace = "file";
 
 // Reporting information only. It states where a capability is implemented and which
 // environment its operations act against, so the distinction is discoverable without
 // becoming part of the functional contract.
 constexpr const char* nativeHostingOrigin = "native-engine-c++";
 
-// Which operations this capability provides.
+// Which operations this capability provides. Reading is deliberately absent:
+// the one authoritative file-reading implementation is the file capability's
+// read operation (Mission 3), so no second file reader exists here.
 enum class FilesystemOperation
 {
     Unknown,
-    Read,
     Write,
     Delete,
     List,
@@ -478,12 +485,12 @@ private:
 //
 // The capability identity. Hierarchical, not a flat function name.
 constexpr const char* sourceNamespace = "source";
-
-// Which operations this capability provides.
+// Which operations this capability provides. Reading is deliberately absent:
+// the one authoritative file-reading implementation is the file capability's
+// read operation (Mission 3), so no second file reader exists here.
 enum class SourceOperation
 {
     Unknown,
-    Read,
     Create,
     Append,
     Replace,
@@ -611,7 +618,6 @@ protected:
 private:
     void validate();
     void executeOperation();
-    void executeRead();
     void executeCreate();
     void executeAppend();
     void executeReplace();
@@ -683,6 +689,183 @@ public:
 private:
     StateMachineList& machines_;
     SourceEditSettings settings_;
+
+    std::size_t invocationCount_ = 0;
+    std::size_t spawnedExecutionCount_ = 0;
+    std::size_t settledExecutionCount_ = 0;
+    std::size_t refusedExecutionCount_ = 0;
+    std::size_t deferredRefusalCount_ = 0;
+
+    std::size_t inFlight_ = 0;
+};
+// The one authoritative native file-reading capability (Mission 3).
+//
+// One registration through the universal capability contract with a single
+// read operation. It accepts a file path and an optional inclusive line
+// range, reads the file as real operating-system work progressed in bounded
+// increments on its own independent execution state machine, and returns
+// human-readable line-numbered plain text together with the canonical path,
+// the whole-document content fingerprint, the total line count and the
+// actual returned range. It replaces the superseded filesystem.read and
+// source.read readers; exactly one file-reading implementation exists.
+//
+// The structured result keeps path and content_hash as queryable members of
+// the committed WAS result content, so SQLite can query the canonical path
+// and fingerprint directly and the existing stale-fingerprint recovery used
+// by source editing stays compatible.
+// ---------------------------------------------------------------------------
+
+// Explicit resource boundaries of the native file-reading capability.
+struct FileReadSettings
+{
+    // Working-directory semantics for a relative path, not a restriction: an
+    // absolute path is used exactly as supplied.
+    std::string baseDirectory;
+
+    // The workspace resolver used to resolve workspace-relative paths through
+    // the originating session's project association. Null leaves relative paths
+    // resolving against baseDirectory.
+    projects::WorkspaceResolver* workspaceResolver = nullptr;
+
+    // Bound on the file bytes one read accumulates. A file beyond it is
+    // reported as the real capacity condition, never silently accommodated.
+    std::size_t maximumReadBytes = 4u * 1024u * 1024u;
+
+    // Bounded increment of blocking file work per execution opportunity.
+    std::size_t transferChunkBytes = 64u * 1024u;
+
+    // Bounded number of simultaneously running file-read executions.
+    std::size_t maximumConcurrentWorkers = 32;
+
+    // The execution's own timeout. Each execution owns and checks it.
+    std::chrono::milliseconds operationTimeout{ 30000 };
+
+    bool validate(std::string& message) const;
+};
+
+// Implementation-specific states of one file-read execution.
+namespace fileRead
+{
+
+enum State : StateValue
+{
+    // Resolve the path and the operation's preconditions.
+    VALIDATE = 0x0100,
+
+    // Perform the operating-system read work.
+    EXECUTE = 0x0101,
+
+    // Continue one bounded increment of blocking file work.
+    PROGRESS = 0x0102,
+
+    // Account for the known outcome, report it and release owned resources.
+    SETTLE = 0x0103
+};
+
+}
+
+class NativeFileReadCapability;
+
+// One file-read execution. It owns its identity, state, timing, result and
+// cleanup. Several instances coexist, so several reads remain in flight
+// independently. A cancellation request reaches this execution directly; it
+// establishes nothing about the outcome, and the execution reports what
+// actually happened.
+class FileReadWorker final : public StateMachine
+{
+public:
+    FileReadWorker(const StateMachineList& machines,
+                   FileReadSettings settings,
+                   NativeFileReadCapability* owner,
+                   std::string path,
+                   protocol::Value arguments,
+                   std::string correlationId,
+                   protocol::InvocationEmitter* emitter,
+                   std::string sessionId);
+
+    ~FileReadWorker() override;
+
+    FileReadWorker(const FileReadWorker&) = delete;
+    FileReadWorker& operator=(const FileReadWorker&) = delete;
+
+    std::string implementationName() const override;
+    std::string describeState(StateValue value) const override;
+
+    std::string path() const;
+
+    void requestCancellation();
+    bool cancellationRequested() const;
+
+    bool settled() const;
+    protocol::InvocationOutcome outcome() const;
+
+protected:
+    void execute() override;
+
+private:
+    void validate();
+    void executeOperation();
+    void progress();
+    void assembleResult();
+    void settle(const protocol::InvocationOutcome& settledOutcome);
+    bool timedOut() const;
+
+    const StateMachineList& machines_;
+    FileReadSettings settings_;
+    NativeFileReadCapability* owner_;
+    std::string path_;
+    protocol::Value arguments_;
+    std::string correlationId_;
+    protocol::InvocationEmitter* emitter_;
+    std::string sessionId_;
+
+    std::chrono::steady_clock::time_point enteredAt_{};
+    std::atomic<bool> cancellationRequested_{ false };
+    bool settled_ = false;
+    protocol::InvocationOutcome outcome_;
+
+    // Owned runtime resources of this execution, released when it settles.
+    std::FILE* file_ = nullptr;
+    std::string accumulated_;
+    std::size_t transferred_ = 0;
+
+    // The bound this execution accumulates within, limited by the configured
+    // maximum. A read reaches the bound and is reported as truncated rather than
+    // refused outright, so a small range stays readable from a large file.
+    std::size_t bound_ = 0;
+};
+
+// One registration describes the read operation. An invocation claims its
+// correlation identity for deferred settlement, admits one independent
+// execution and returns: the terminal response arrives later from that
+// execution, correlated to the identity that produced it. The capability
+// performs no blocking work inside the invocation itself.
+class NativeFileReadCapability final : public protocol::CapabilityImplementation
+{
+public:
+    NativeFileReadCapability(StateMachineList& machines, FileReadSettings settings);
+
+    const protocol::CapabilityDeclaration& declaration() const override;
+
+    protocol::InvocationOutcome invoke(const protocol::InvocationRequest& request,
+                                        protocol::ProtocolError& error) override;
+
+    // Accounting for verification only. Counts, never contents.
+    std::size_t invocationCount() const;
+    std::size_t spawnedExecutionCount() const;
+    std::size_t settledExecutionCount() const;
+    std::size_t refusedExecutionCount() const;
+    std::size_t deferredRefusalCount() const;
+
+    std::size_t maximumConcurrentExecutions() const;
+
+    // Called by one of its own executions when it settles, so the in-flight
+    // count reflects executions that have actually settled.
+    void recordExecutionSettled();
+
+private:
+    StateMachineList& machines_;
+    FileReadSettings settings_;
 
     std::size_t invocationCount_ = 0;
     std::size_t spawnedExecutionCount_ = 0;

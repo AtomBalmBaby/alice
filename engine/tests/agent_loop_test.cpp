@@ -724,6 +724,9 @@ struct AgentFixture
     // Mission 11.9: the native source-editing capability, registered so its
     // operations reach the model-facing catalog for the autonomous cycle.
     std::unique_ptr<NativeSourceEditCapability> sourceEditCapability;
+    // Mission 3: the one authoritative native file-reading capability, registered so
+    // its read operation reaches the model-facing catalog for the autonomous cycle.
+    std::unique_ptr<NativeFileReadCapability> fileReadCapability;
     // The project registry and the workspace resolution (Mission 11.7 defect
     // correction): the loop's persistent Bash session establishes a command's
     // working directory through the session's project association.
@@ -938,6 +941,22 @@ struct AgentFixture
             return false;
         }
 
+        // Mission 3: the one authoritative native file-reading capability.
+        FileReadSettings fileReadSettings;
+        fileReadSettings.baseDirectory = root;
+        fileReadSettings.workspaceResolver = &workspaceResolver;
+
+        fileReadCapability = std::make_unique<NativeFileReadCapability>(machines, fileReadSettings);
+
+        ProtocolError fileReadRegistrationError;
+
+        if (!capabilities.registerLocal("native-engine", fileReadCapability->declaration(),
+                                        fileReadCapability.get(), fileReadRegistrationError))
+        {
+            std::cout << "  file-reading registration failed: " << fileReadRegistrationError.describe() << '\n';
+            return false;
+        }
+
         // Mission 11.8: one protocol context sharing the fixture's single
         // capability registry, with the established project authorities bound.
         protocolContext = std::make_shared<ProtocolContext>(ProtocolSessionSettings(), &capabilities);
@@ -1064,6 +1083,21 @@ struct AgentFixture
                                         sourceEditCapability.get(), sourceRegistrationError))
         {
             std::cout << "  source-edit registration failed: " << sourceRegistrationError.describe() << '\n';
+            return false;
+        }
+
+        FileReadSettings fileReadSettings;
+        fileReadSettings.baseDirectory = root;
+        fileReadSettings.workspaceResolver = &workspaceResolver;
+
+        fileReadCapability = std::make_unique<NativeFileReadCapability>(machines, fileReadSettings);
+
+        ProtocolError fileReadRegistrationError;
+
+        if (!capabilities.registerLocal("native-engine", fileReadCapability->declaration(),
+                                        fileReadCapability.get(), fileReadRegistrationError))
+        {
+            std::cout << "  file-read registration failed: " << fileReadRegistrationError.describe() << '\n';
             return false;
         }
 
@@ -1756,7 +1790,7 @@ void checkEndToEnd()
         std::string("{\\\"path\\\":\\\"") + path + "\\\"}";
 
     server.pushScript(toolCallScript("call-write-1", "filesystem_write", writeArguments));
-    server.pushScript(toolCallScript("call-read-1", "filesystem_read", readArguments));
+    server.pushScript(toolCallScript("call-read-1", "file_read", readArguments));
     server.pushScript(finalTextScript("The file was written and read successfully."));
 
     AgentFixture fixture;
@@ -1841,7 +1875,7 @@ void checkEndToEnd()
                 "the second inference request carries the committed write tool result with its call identity");
 
         const std::vector<Value> third = requestMessages(bodies[2]);
-        require(hasAssistantToolCall(third, "call-read-1", "filesystem_read"),
+        require(hasAssistantToolCall(third, "call-read-1", "file_read"),
                 "the third inference request carries the model-generated read tool call");
         require(hasToolResult(third, "call-read-1"),
                 "the third inference request carries the committed read tool result with its call identity");
@@ -1953,7 +1987,7 @@ void checkFailedTool()
     const std::string readArguments =
         std::string("{\\\"path\\\":\\\"") + root + "/missing.txt\\\"}";
 
-    server.pushScript(toolCallScript("call-missing", "filesystem_read", readArguments));
+    server.pushScript(toolCallScript("call-missing", "file_read", readArguments));
     server.pushScript(finalTextScript("The read failed; nothing was fabricated."));
 
     AgentFixture fixture;
@@ -2625,9 +2659,9 @@ void checkSettledResultsAreHistory()
             "the carrying request's outcome event was committed");
     require(fixture.commitRecord(sessionId, sessionId + ":tool:1",
                                 recordToolInvocation, "assistant", "infer-" + sessionId + "-2",
-                                "", "filesystem_read",
-                                "{\"index\":1,\"callId\":\"call-1\",\"functionName\":\"filesystem_read\","
-                                "\"operation\":\"filesystem.read\",\"operationResolved\":true,"
+                                "", "file_read",
+                                "{\"index\":1,\"callId\":\"call-1\",\"functionName\":\"file_read\","
+                                "\"operation\":\"file.read\",\"operationResolved\":true,"
                                 "\"receiver\":\"native-engine\",\"arguments\":{\"path\":\""
                                 + root + "/note.txt\"},\"argumentsParsed\":true,"
                                 "\"complete\":true,\"problem\":\"\"}"),
@@ -3122,7 +3156,7 @@ void checkRecoveryCycle()
     Value readArguments = Value::object();
     readArguments.setMember("path", Value::text(root + "/recovered-cycle.txt"));
 
-    server.pushScript(toolCallFixtureScript("call-read-1", "filesystem_read", readArguments.serialize()));
+    server.pushScript(toolCallFixtureScript("call-read-1", "file_read", readArguments.serialize()));
     server.pushScript(finalTextScript("Recovered multi-step cycle complete."));
 
     fixture.makeConnection(sessionId);
@@ -3168,7 +3202,7 @@ void checkRecoveryCycle()
     {
         const std::vector<Value> second = requestMessages(bodies[1]);
 
-        require(hasAssistantToolCall(second, "call-read-1", "filesystem_read"),
+        require(hasAssistantToolCall(second, "call-read-1", "file_read"),
                 "the post-recovery cycle carried the model-generated read invocation");
         require(hasToolResult(second, "call-read-1"),
                 "the post-recovery cycle carried the read result with its call identity");
@@ -3894,7 +3928,7 @@ void checkProjectCapabilityRouting()
             "the beta session was created and associated");
 
     // Two connected participants advertising the same capability for their
-    // respective projects, over the real protocol path. The filesystem.read
+    // respective projects, over the real protocol path. The file.read
     // declaration explicitly requires a project-bound participant, so the
     // native/remote overlap resolves deterministically to the participant.
     ProtocolParticipantClient alphaClient;
@@ -3905,7 +3939,7 @@ void checkProjectCapabilityRouting()
     alphaClient.announce("participant-alpha", canonicalAlpha);
     alphaClient.declare("participant-alpha", canonicalAlpha,
                         { participantOperationDeclaration("idefs", "participant-alpha-host", "read", false),
-                          participantOperationDeclaration("filesystem", "participant-alpha-host", "read", true) });
+                          participantOperationDeclaration("file", "participant-alpha-host", "read", true) });
     alphaClient.startServing();
 
     require(fixture.drive([&]
@@ -3918,7 +3952,7 @@ void checkProjectCapabilityRouting()
     betaClient.announce("participant-beta", canonicalBeta);
     betaClient.declare("participant-beta", canonicalBeta,
                        { participantOperationDeclaration("idefs", "participant-beta-host", "read", false),
-                         participantOperationDeclaration("filesystem", "participant-beta-host", "read", true) });
+                         participantOperationDeclaration("file", "participant-beta-host", "read", true) });
     betaClient.startServing();
 
     require(fixture.drive([&]
@@ -3940,26 +3974,26 @@ void checkProjectCapabilityRouting()
             "the beta catalog never carries the unrelated project's capability");
 
     // Deterministic native/remote overlap: the participant-required remote
-    // filesystem.read is chosen and the native one is not offered twice.
-    bool remoteFilesystemReadChosen = false;
-    bool nativeFilesystemReadOffered = false;
+    // file.read is chosen and the native one is not offered twice.
+    bool remoteFileReadChosen = false;
+    bool nativeFileReadOffered = false;
 
     for (const CapabilityDeclaration& declaration : alphaCatalog)
     {
-        if (declaration.namespaceName != "filesystem")
+        if (declaration.namespaceName != "file")
             continue;
 
         for (const OperationDeclaration& operation : declaration.operations)
             if (operation.name == "read")
             {
                 if (declaration.participantRequired)
-                    remoteFilesystemReadChosen = true;
+                    remoteFileReadChosen = true;
                 else
-                    nativeFilesystemReadOffered = true;
+                    nativeFileReadOffered = true;
             }
     }
 
-    require(remoteFilesystemReadChosen && !nativeFilesystemReadOffered,
+    require(remoteFileReadChosen && !nativeFileReadOffered,
             "the participant-required remote implementation is chosen deterministically");
 
     // Catalog selection, translation and the encoded request agree.
@@ -4157,7 +4191,7 @@ void checkProjectCapabilityRouting()
     betaReconnect.announce("participant-beta", canonicalBeta);
     betaReconnect.declare("participant-beta", canonicalBeta,
                           { participantOperationDeclaration("idefs", "participant-beta-host", "read", false),
-                            participantOperationDeclaration("filesystem", "participant-beta-host", "read", true) });
+                            participantOperationDeclaration("file", "participant-beta-host", "read", true) });
     betaReconnect.startServing();
 
     require(fixture.drive([&]
@@ -4209,7 +4243,7 @@ void checkProjectCapabilityRouting()
 // workspace-relative filesystem operations through the real AgentLoop, and
 // unassociated legacy sessions. No VS Code instance or remote participant is
 // connected for the standalone phase: the engine operates with engine-wide
-// capabilities only. A project-associated session's native filesystem read of a
+// capabilities only. A project-associated session's native file read of a
 // relative path resolves through the session's project workspace. After a
 // project-bound participant connects, an unassociated legacy session's catalog
 // still carries engine-wide capabilities only, and a project-bound operation is
@@ -4245,9 +4279,9 @@ void checkLegacySessionRouting()
     const std::string absoluteReadArguments =
         std::string("{\\\"path\\\":\\\"") + projectAlpha + "/probe.txt\\\"}";
 
-    server.pushScript(toolCallScript("call-alpha-read", "filesystem_read", relativeReadArguments));
+    server.pushScript(toolCallScript("call-alpha-read", "file_read", relativeReadArguments));
     server.pushScript(finalTextScript("Alpha workspace read acknowledged."));
-    server.pushScript(toolCallScript("call-legacy-read", "filesystem_read", absoluteReadArguments));
+    server.pushScript(toolCallScript("call-legacy-read", "file_read", absoluteReadArguments));
     server.pushScript(finalTextScript("Legacy session read acknowledged."));
 
     AgentFixture fixture;
@@ -4471,7 +4505,7 @@ void checkSourceEditCycle()
                                            createArguments.serialize()));
     server.pushScript(toolCallFixtureScript("call-edit-1", "source_edit",
                                            editArguments.serialize()));
-    server.pushScript(toolCallFixtureScript("call-read-1", "source_read",
+    server.pushScript(toolCallFixtureScript("call-read-1", "file_read",
                                            readArguments.serialize()));
     server.pushScript(finalTextScript("The source file was created, edited and read back."));
 
@@ -4592,7 +4626,7 @@ void checkSourceEditCycle()
                 "the third request carries the edit call and its committed result");
 
         const std::vector<Value> fourth = requestMessages(bodies[3]);
-        require(hasAssistantToolCall(fourth, "call-read-1", "source_read") &&
+        require(hasAssistantToolCall(fourth, "call-read-1", "file_read") &&
                 hasToolResult(fourth, "call-read-1"),
                 "the fourth request carries the read call and its committed result");
     }
@@ -4650,10 +4684,10 @@ void checkToolRepetitionInterception()
     const std::string readArguments = readArgumentsValue.serialize();
 
     // Four consecutive identical calls, then the model settles.
-    server.pushScript(toolCallFixtureScript("call-read-1", "filesystem_read", readArguments));
-    server.pushScript(toolCallFixtureScript("call-read-2", "filesystem_read", readArguments));
-    server.pushScript(toolCallFixtureScript("call-read-3", "filesystem_read", readArguments));
-    server.pushScript(toolCallFixtureScript("call-read-4", "filesystem_read", readArguments));
+    server.pushScript(toolCallFixtureScript("call-read-1", "file_read", readArguments));
+    server.pushScript(toolCallFixtureScript("call-read-2", "file_read", readArguments));
+    server.pushScript(toolCallFixtureScript("call-read-3", "file_read", readArguments));
+    server.pushScript(toolCallFixtureScript("call-read-4", "file_read", readArguments));
     server.pushScript(finalTextScript("The redundant call was intercepted."));
 
     AgentFixture fixture;
@@ -4705,7 +4739,7 @@ void checkToolRepetitionInterception()
                   << " submitted=" << fixture.submittedCount(sessionId)
                   << " invocations=" << fixture.countRecords(sessionId, recordToolInvocation)
                   << " results=" << fixture.countRecords(sessionId, recordToolResult)
-                  << " capabilityInvocations=" << fixture.filesystem->invocationCount()
+                  << " capabilityInvocations=" << fixture.fileReadCapability->invocationCount()
                   << " pendingResults=" << diagnosticStatus.pendingResultIds.size()
                   << " pendingInvocations=" << diagnosticStatus.pendingInvocationIds.size()
                   << " intervention=" << diagnosticStatus.interventionReason << '\n';
@@ -4718,7 +4752,7 @@ void checkToolRepetitionInterception()
     }
 
     // Three equivalent calls executed; the fourth was intercepted without execution.
-    require(fixture.filesystem->invocationCount() == 3,
+    require(fixture.fileReadCapability->invocationCount() == 3,
             "exactly three capability invocations were executed; the fourth was not");
 
     require(fixture.countRecords(sessionId, recordToolInvocation) == 4,
@@ -4830,11 +4864,11 @@ void checkToolRepetitionInterleaved()
 
     // note, other, note, note, note — the fifth call matches the three most
     // recent note reads within the window even though they are not consecutive.
-    server.pushScript(toolCallFixtureScript("call-1", "filesystem_read", noteArguments));
-    server.pushScript(toolCallFixtureScript("call-2", "filesystem_read", otherArguments));
-    server.pushScript(toolCallFixtureScript("call-3", "filesystem_read", noteArguments));
-    server.pushScript(toolCallFixtureScript("call-4", "filesystem_read", noteArguments));
-    server.pushScript(toolCallFixtureScript("call-5", "filesystem_read", noteArguments));
+    server.pushScript(toolCallFixtureScript("call-1", "file_read", noteArguments));
+    server.pushScript(toolCallFixtureScript("call-2", "file_read", otherArguments));
+    server.pushScript(toolCallFixtureScript("call-3", "file_read", noteArguments));
+    server.pushScript(toolCallFixtureScript("call-4", "file_read", noteArguments));
+    server.pushScript(toolCallFixtureScript("call-5", "file_read", noteArguments));
     server.pushScript(finalTextScript("The redundant call was intercepted."));
 
     AgentFixture fixture;
@@ -4876,7 +4910,7 @@ void checkToolRepetitionInterleaved()
 
     // Four calls executed; the fifth matching call was intercepted before
     // execution: its three most recent matches lie inside the window.
-    require(fixture.filesystem->invocationCount() == 4,
+    require(fixture.fileReadCapability->invocationCount() == 4,
             "exactly four capability invocations were executed; the fifth was not");
 
     require(fixture.countRecords(sessionId, recordToolInvocation) == 5,
@@ -4998,10 +5032,10 @@ void checkRepetitionCorrectiveInstruction(bool autoContinue)
     // commander may establish ordinary continuation obligations after the
     // terminal settlement; the corrective intervention itself is asserted
     // exactly once regardless.
-    server.pushScript(toolCallFixtureScript("call-read-1", "filesystem_read", readArguments));
-    server.pushScript(toolCallFixtureScript("call-read-2", "filesystem_read", readArguments));
-    server.pushScript(toolCallFixtureScript("call-read-3", "filesystem_read", readArguments));
-    server.pushScript(toolCallFixtureScript("call-read-4", "filesystem_read", readArguments));
+    server.pushScript(toolCallFixtureScript("call-read-1", "file_read", readArguments));
+    server.pushScript(toolCallFixtureScript("call-read-2", "file_read", readArguments));
+    server.pushScript(toolCallFixtureScript("call-read-3", "file_read", readArguments));
+    server.pushScript(toolCallFixtureScript("call-read-4", "file_read", readArguments));
     server.pushScript(finalTextScript("The redundant call was intercepted."));
     server.pushScript(finalTextScript("Confirmed."));
     server.pushScript(finalTextScript("Confirmed again."));
@@ -5118,7 +5152,7 @@ void checkRepetitionCorrectiveInstruction(bool autoContinue)
     }
 
     // Three equivalent calls executed; the fourth was intercepted without execution.
-    require(fixture.filesystem->invocationCount() == 3,
+    require(fixture.fileReadCapability->invocationCount() == 3,
             "exactly three capability invocations were executed; the fourth was not");
 
     require(fixture.countRecords(sessionId, recordToolInvocation) == 4,
@@ -5383,7 +5417,7 @@ void checkRejectedToolCallRecovery()
     // dispatchable invocation.
     require(fixture.countRecords(sessionId, recordToolInvocation) == 0,
             "the rejected invocation was never committed as an executable invocation");
-    require(fixture.filesystem->invocationCount() == 0,
+    require(fixture.fileReadCapability->invocationCount() == 0,
             "no capability was executed for the rejected invocation");
 
     // Exactly one corrective instruction, carrying the supervisor role and its

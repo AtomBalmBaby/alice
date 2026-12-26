@@ -319,8 +319,8 @@ test("the transcript copy retrieves the complete committed conversation through 
                 seq,
                 kind: "tool_invocation",
                 role: "assistant",
-                content: "filesystem_read",
-                payload: "{\"operation\":\"filesystem.read\",\"arguments\":{\"path\":\"note-" + seq + ".txt\"}}"
+                content: "file_read",
+                payload: "{\"operation\":\"file.read\",\"arguments\":{\"path\":\"note-" + seq + ".txt\"}}"
             });
         else if (seq % 10 === 5)
             records.push({
@@ -363,7 +363,7 @@ test("the transcript copy retrieves the complete committed conversation through 
 
     const invocationLine = lines.find((line) => line.includes("tool_invocation"));
     assert.ok(invocationLine !== undefined, "tool invocations appear in the transcript");
-    assert.ok(invocationLine.includes("filesystem.read"), "the committed operation is identified");
+    assert.ok(invocationLine.includes("file.read"), "the committed operation is identified");
     assert.ok(invocationLine.includes("note-3.txt"), "the committed arguments are preserved");
 
     const resultLine = lines.find((line) => line.includes("tool_result"));

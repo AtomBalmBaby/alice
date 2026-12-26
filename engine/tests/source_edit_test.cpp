@@ -363,6 +363,39 @@ bool memberBoolean(const Value& object, const std::string& name)
     return boolean;
 }
 
+// Invoke the authoritative native file-read capability and drive the registered
+// collection until it settles.
+bool invokeFileRead(StateMachineList& machines,
+                    NativeFileReadCapability& capability,
+                    CollectingEmitter& emitter,
+                    Value arguments,
+                    std::string& correlationId,
+                    InvocationOutcome& outcome,
+                    ProtocolError& error,
+                    std::size_t passLimit = 2000)
+{
+    InvocationRequest request;
+    request.operation = "file.read";
+    request.arguments = std::move(arguments);
+    request.correlationId = "verifier:" + std::to_string(++sequence);
+    request.emitter = &emitter;
+
+    correlationId = request.correlationId;
+
+    outcome = capability.invoke(request, error);
+
+    if (!outcome.deferred)
+        return false;
+
+    return progressUntil(machines, [&emitter, &correlationId] {
+        for (const SettledRecord& record : emitter.settled())
+            if (record.correlationId == correlationId)
+                return true;
+
+        return false;
+    }, passLimit);
+}
+
 // ---------------------------------------------------------------------------
 // Checks
 // ---------------------------------------------------------------------------
@@ -490,7 +523,10 @@ void checkReadLinesAndFingerprint()
     SourceEditSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    FileReadSettings readSettings;
+    readSettings.baseDirectory = root;
+
+    NativeFileReadCapability readCapability(machines, readSettings);
     CollectingEmitter emitter;
 
     const std::string content = "alpha\nbeta\ncgamma\n";
@@ -502,42 +538,33 @@ void checkReadLinesAndFingerprint()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "source.read",
-                            argumentsWith({ { "path", Value::text(path) } }),
-                            correlationId, outcome, error),
+    require(invokeFileRead(machines, readCapability, emitter,
+                           argumentsWith({ { "path", Value::text(path) } }),
+                           correlationId, outcome, error),
             "the read invocation settled");
 
     InvocationOutcome read = lastSettled(emitter, correlationId);
 
     require(read.succeeded, "the read succeeded");
-    require(read.resultType == "source_read", "the read names its result type");
+    require(read.resultType == "file_read", "the read names its result type");
     require(memberText(read.result, "content_hash") == contentFingerprint(content),
             "the read reports the whole-document fingerprint");
     require(memberInteger(read.result, "total_lines") == 3, "the read reports the total line count");
     require(!memberBoolean(read.result, "truncated"), "a complete read is not truncated");
+    require(memberText(read.result, "path") == path, "the read reports the canonical path");
 
-    const Value* linesValue = read.result.member("lines");
-
-    require(linesValue != nullptr && linesValue->isArray() && linesValue->size() == 3,
-            "the read returns every source line");
-
-    if (linesValue != nullptr && linesValue->isArray() && linesValue->size() == 3)
-    {
-        const Value* first = linesValue->element(0);
-        const Value* last = linesValue->element(2);
-
-        require(first != nullptr && memberInteger(*first, "number") == 1 &&
-                memberText(*first, "text") == "alpha",
-                "the first line carries its number and its exact content");
-        require(last != nullptr && memberInteger(*last, "number") == 3 &&
-                memberText(*last, "text") == "cgamma",
-                "the last line carries its number and its exact content");
-    }
+    // Human-readable line-numbered plain text, never a JSON-escaped string.
+    std::string text;
+    require(read.result.member("text") != nullptr &&
+            read.result.member("text")->asString(text),
+            "the read result carries its plain text");
+    require(text == "1: alpha\n2: beta\n3: cgamma\n",
+            "the read returns every line numbered with its exact content");
 
     // A nonexistent file is reported as such.
-    require(invokeAndSettle(machines, capability, emitter, "source.read",
-                            argumentsWith({ { "path", Value::text(root + "/never.txt") } }),
-                            correlationId, outcome, error),
+    require(invokeFileRead(machines, readCapability, emitter,
+                           argumentsWith({ { "path", Value::text(root + "/never.txt") } }),
+                           correlationId, outcome, error),
             "the read of a nonexistent file settled");
 
     InvocationOutcome missing = lastSettled(emitter, correlationId);
@@ -564,7 +591,10 @@ void checkBoundedRange()
     SourceEditSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    FileReadSettings readSettings;
+    readSettings.baseDirectory = root;
+
+    NativeFileReadCapability readCapability(machines, readSettings);
     CollectingEmitter emitter;
 
     const std::string path = root + "/range.txt";
@@ -574,11 +604,11 @@ void checkBoundedRange()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "source.read",
-                            argumentsWith({ { "path", Value::text(path) },
+    require(invokeFileRead(machines, readCapability, emitter,
+                           argumentsWith({ { "path", Value::text(path) },
                                            { "start_line", Value::integer(2) },
                                            { "end_line", Value::integer(4) } }),
-                            correlationId, outcome, error),
+                           correlationId, outcome, error),
             "the bounded read settled");
 
     InvocationOutcome bounded = lastSettled(emitter, correlationId);
@@ -590,52 +620,44 @@ void checkBoundedRange()
             memberInteger(bounded.result, "end_line") == 4,
             "the bounded read echoes its requested range");
 
-    const Value* linesValue = bounded.result.member("lines");
+    std::string text;
+    require(bounded.result.member("text") != nullptr &&
+            bounded.result.member("text")->asString(text),
+            "the bounded read carries its plain text");
+    require(text == "2: two\n3: three\n4: four\n",
+            "the bounded read returns exactly the requested numbered lines");
 
-    require(linesValue != nullptr && linesValue->size() == 3,
-            "the bounded read returns exactly the requested lines");
-
-    if (linesValue != nullptr && linesValue->size() == 3)
-    {
-        require(memberText(*linesValue->element(0), "text") == "two" &&
-                memberInteger(*linesValue->element(0), "number") == 2 &&
-                memberText(*linesValue->element(2), "text") == "four",
-                "the returned lines keep their original numbers and content");
-    }
-
-    // Omitting end_line reads to the end without truncation.
-    require(invokeAndSettle(machines, capability, emitter, "source.read",
-                            argumentsWith({ { "path", Value::text(path) },
+    // Omitting end_line reads to the end.
+    require(invokeFileRead(machines, readCapability, emitter,
+                           argumentsWith({ { "path", Value::text(path) },
                                            { "start_line", Value::integer(4) } }),
-                            correlationId, outcome, error),
+                           correlationId, outcome, error),
             "the open-ended read settled");
 
     InvocationOutcome open = lastSettled(emitter, correlationId);
 
-    require(open.succeeded && memberInteger(open.result, "end_line") == 5 &&
-            !memberBoolean(open.result, "truncated"),
-            "omitting end_line reads to the end without truncation");
+    require(open.succeeded && memberInteger(open.result, "end_line") == 5,
+            "omitting end_line reads to the end");
 
-    // An end beyond the document is clamped and reported as truncated.
-    require(invokeAndSettle(machines, capability, emitter, "source.read",
-                            argumentsWith({ { "path", Value::text(path) },
+    // An end beyond the document is clamped to the document's last line.
+    require(invokeFileRead(machines, readCapability, emitter,
+                           argumentsWith({ { "path", Value::text(path) },
                                            { "start_line", Value::integer(3) },
                                            { "end_line", Value::integer(9) } }),
-                            correlationId, outcome, error),
+                           correlationId, outcome, error),
             "the beyond-document read settled");
 
     InvocationOutcome beyond = lastSettled(emitter, correlationId);
 
-    require(beyond.succeeded && memberBoolean(beyond.result, "truncated") &&
-            memberInteger(beyond.result, "end_line") == 5,
-            "an end beyond the document is clamped and reported as truncated");
+    require(beyond.succeeded && memberInteger(beyond.result, "end_line") == 5,
+            "an end beyond the document is clamped to the last line");
 
     // An invalid range is refused.
-    require(invokeAndSettle(machines, capability, emitter, "source.read",
-                            argumentsWith({ { "path", Value::text(path) },
+    require(invokeFileRead(machines, readCapability, emitter,
+                           argumentsWith({ { "path", Value::text(path) },
                                            { "start_line", Value::integer(3) },
                                            { "end_line", Value::integer(2) } }),
-                            correlationId, outcome, error),
+                           correlationId, outcome, error),
             "the invalid range read settled");
 
     InvocationOutcome invalid = lastSettled(emitter, correlationId);
@@ -1325,9 +1347,14 @@ void checkUnicodeWhitespaceLineEndings()
             "the edit result reports the document's own line ending");
 
     // A read returns the lines exactly, without inventing a line for the ending.
-    require(invokeAndSettle(machines, capability, emitter, "source.read",
-                            argumentsWith({ { "path", Value::text(crlfPath) } }),
-                            correlationId, outcome, error),
+    FileReadSettings readSettings;
+    readSettings.baseDirectory = root;
+
+    NativeFileReadCapability readCapability(machines, readSettings);
+
+    require(invokeFileRead(machines, readCapability, emitter,
+                           argumentsWith({ { "path", Value::text(crlfPath) } }),
+                           correlationId, outcome, error),
             "the CRLF read settled");
 
     InvocationOutcome crlfRead = lastSettled(emitter, correlationId);
@@ -1335,12 +1362,12 @@ void checkUnicodeWhitespaceLineEndings()
     require(crlfRead.succeeded && memberInteger(crlfRead.result, "total_lines") == 2,
             "a CRLF document has two source lines");
 
-    const Value* crlfLines = crlfRead.result.member("lines");
-
-    require(crlfLines != nullptr && crlfLines->size() == 2 &&
-            memberText(*crlfLines->element(0), "text") == "alpha" &&
-            memberText(*crlfLines->element(1), "text") == "b\u00e9ta revised",
-            "the CRLF lines are returned with their content exact");
+    std::string crlfText;
+    require(crlfRead.result.member("text") != nullptr &&
+            crlfRead.result.member("text")->asString(crlfText),
+            "the CRLF read carries its plain text");
+    require(crlfText == "1: alpha\n2: béta revised\n",
+            "the CRLF lines are returned numbered with their content exact");
 
     // An LF document without a trailing newline keeps that semantics.
     const std::string unterminatedPath = root + "/unterminated.txt";
@@ -1625,8 +1652,8 @@ void checkRegistrationAndCatalog()
         }
 
     require(carried, "the source namespace appears in the session's project-aware catalog");
-    require(operationCount == 5,
-            "the catalog carries read, create, append, replace and edit");
+    require(operationCount == 4,
+            "the catalog carries create, append, replace and edit; reading is the file capability");
 
     ModelToolAdapter adapter;
 

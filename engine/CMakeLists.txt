@@ -492,6 +492,7 @@ set(NATIVE_CAPABILITY_CHECKS
     native-filesystem-independent-progression
     native-filesystem-deferred-settlement-and-cancellation
     native-filesystem-bounded-concurrency
+    native-filesystem-ranged-read-from-large-file
     native-filesystem-registration-and-discovery
     native-filesystem-diagnostic-visibility
     native-filesystem-session-integration

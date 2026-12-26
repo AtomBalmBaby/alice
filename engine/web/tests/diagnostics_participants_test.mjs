@@ -99,8 +99,8 @@ test("absence states absence: an engine-wide participant states no workspace and
             projectId: "",
             scopeState: "engine-wide",
             connectionState: "connected",
-            namespaces: ["filesystem"],
-            operations: ["filesystem.read"]
+            namespaces: ["file"],
+            operations: ["file.read"]
         }
     ];
 
@@ -110,7 +110,7 @@ test("absence states absence: an engine-wide participant states no workspace and
     assert.ok(text.includes("engine-wide"), "the undeclared workspace is stated as engine-wide, never invented");
     assert.ok(!text.includes("workspace: /"), "no workspace path is invented for an undeclared participant");
     assert.ok(!text.includes("project:"), "no project association is invented");
-    assert.ok(text.includes("filesystem"), "the registered namespace is presented");
+    assert.ok(text.includes("file"), "the registered namespace is presented");
 });
 
 test("empty namespaces state none, not an invented inventory", () =>

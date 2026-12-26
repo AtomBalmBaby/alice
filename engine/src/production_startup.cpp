@@ -329,6 +329,32 @@ int runProductionEngine(const ProductionEnginePaths& paths)
         std::cout << "the filesystem capability could not be registered: " << registrationError.describe() << '\n';
         return 1;
     }
+    // --- Native file-reading capability (Mission 3) -------------------------
+    //
+    // The one authoritative native file-reading implementation: line-numbered
+    // plain text with the canonical path, whole-document content fingerprint,
+    // total line count and the actual returned line range. It replaces the
+    // superseded filesystem.read and source.read readers. Workspace-relative
+    // paths resolve through the originating session's project association. A
+    // registration failure is reported, never accommodated; the engine continues
+    // without it.
+    capabilities::FileReadSettings fileReadSettings;
+
+    if (!paths.storageRoot.empty())
+        fileReadSettings.baseDirectory = paths.storageRoot;
+
+    fileReadSettings.workspaceResolver = &workspaceResolver;
+
+    auto fileReadCapability = std::make_unique<capabilities::NativeFileReadCapability>(
+        machines, fileReadSettings);
+
+    if (!context->capabilities().registerLocal("native-engine", fileReadCapability->declaration(),
+                                              fileReadCapability.get(), registrationError))
+    {
+        std::cout << "the file-reading capability could not be registered: "
+                  << registrationError.describe()
+                  << "\n; the engine continues without the file-reading capability.\n";
+    }
     // --- Native bash capability ---------------------------------------------
     //
     // The engine's own shell execution, declared and served through the same universal
