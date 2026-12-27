@@ -1496,6 +1496,7 @@ void ProtocolSession::forwardRoutedResult(std::string_view requesterId, const Me
     response.hasSettlement = true;
     response.succeeded = answered.succeeded;
     response.resultType = answered.resultType;
+    response.presentation = answered.presentation;
     response.content = answered.content;
 
     if (!answered.succeeded && answered.hasError)
@@ -1693,6 +1694,7 @@ void ProtocolSession::respondResult(std::string_view correlationId, const Invoca
     response.hasSettlement = true;
     response.succeeded = outcome.succeeded;
     response.resultType = outcome.resultType;
+    response.presentation = outcome.presentation;
     response.content = outcome.result;
 
     if (!outcome.succeeded)
@@ -1938,6 +1940,7 @@ void ProtocolSession::handleResult(const Message& message)
         outcome.succeeded = message.succeeded;
         outcome.result = message.content;
         outcome.resultType = message.resultType;
+    outcome.presentation = message.presentation;
         if (message.hasError)
             outcome.error = message.error;
         routedEmitter->settle(requesterId, outcome);

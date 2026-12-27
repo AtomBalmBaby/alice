@@ -171,6 +171,7 @@ void ToolWorker::settle(std::string_view correlationId, const protocol::Invocati
 
     resultStatus_ = outcome.succeeded ? "succeeded" : "failed";
     resultContent_ = outcome.succeeded ? outcome.result.serialize() : outcome.error.describe();
+    presentation_ = outcome.presentation;
 }
 
 std::chrono::milliseconds ToolWorker::executionWait() const
@@ -338,6 +339,7 @@ void ToolWorker::execute()
             resultStatus_ = outcome.succeeded ? "succeeded" : "failed";
             resultContent_ = outcome.succeeded ? outcome.result.serialize()
                                               : outcome.error.describe();
+    presentation_ = outcome.presentation;
 
             state = worker::PUBLISH_RESULT;
         }
@@ -424,6 +426,15 @@ void ToolWorker::publishStep()
 
                 if (!executionProject_.empty())
                     metadata.setMember("executionProject", protocol::Value::text(executionProject_));
+
+                // The capability's concise model-facing presentation, supplied
+                // through the universal contract. It travels with the result
+                // record so the inference delivery boundary honours it and a
+                // rebuilt context preserves it. Absence stays absence: a
+                // capability that supplies none keeps the compatible fallback.
+                if (!presentation_.empty())
+                    metadata.setMember("presentation",
+                                       protocol::Value::text(presentation_));
 
                 // The truthful refusal marker: the repetition intervention
                 // refused this invocation before execution, and the result is

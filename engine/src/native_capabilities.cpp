@@ -4505,6 +4505,31 @@ void FileReadWorker::assembleResult()
         rendered += "\n";
     }
 
+    // The concise model-facing presentation supplied through the universal
+    // capability contract: the actionable facts the model needs — the canonical
+    // path, the returned range, the whole-document fingerprint and the truthful
+    // completeness state — then the source content as line-numbered plain text
+    // exactly once. The authoritative structured result below retains the exact
+    // source bytes, the fingerprint, the ranges and the completeness members for
+    // capability composition; composition binds those members, never this
+    // presentation, and never consumes incomplete content as though it were
+    // complete.
+    std::string presentation = path_;
+    presentation += "\n";
+    presentation += "lines " + std::to_string(startLine) + "-" + std::to_string(endLine);
+    presentation += " of " + std::to_string(static_cast<std::int64_t>(totalLines));
+    presentation += "; fingerprint " + contentFingerprint(text);
+
+    if (truncatedByBound)
+        presentation += "; truncated at " +
+                          std::to_string(static_cast<std::int64_t>(boundedSize)) +
+                          " bytes; the content is incomplete";
+    else
+        presentation += "; complete";
+
+    presentation += "\n";
+    presentation += rendered;
+
     protocol::Value result = protocol::Value::object();
     result.setMember("path", protocol::Value::text(path_));
     result.setMember("content_hash", protocol::Value::text(contentFingerprint(text)));
@@ -4536,6 +4561,7 @@ void FileReadWorker::assembleResult()
     outcome_.succeeded = true;
     outcome_.resultType = "file_read";
     outcome_.result = std::move(result);
+    outcome_.presentation = std::move(presentation);
 }
 
 void FileReadWorker::settle(const protocol::InvocationOutcome& settledOutcome)
@@ -4668,11 +4694,12 @@ const protocol::CapabilityDeclaration& NativeFileReadCapability::declaration() c
         declaration.namespaceName = fileNamespace;
         declaration.description =
             "The one authoritative native file-reading capability, performed by the C++ engine "
-            "against the filesystem of the machine hosting the engine. It returns human-readable "
-            "line-numbered plain text — never a JSON-escaped string — together with the canonical "
-            "path, the whole-document content fingerprint, the total line count and the actual "
-            "returned line range. Reading an entire file or a specific inclusive line range is "
-            "straightforward. Relative paths resolve against the originating session's project "
+            "against the filesystem of the machine hosting the engine. Its model-facing "
+            "presentation carries the canonical path, the returned line range, the "
+            "whole-document content fingerprint and the truthful completeness state, "
+            "then the source content as human-readable line-numbered plain text exactly "
+            "once — never a JSON-escaped string. Reading an entire file or a specific "
+            "inclusive line range is straightforward. Relative paths resolve against the "
             "workspace. The content fingerprint is the same whole-document fingerprint the source "
             "editing capability verifies and recovers stale fingerprints through the committed WAS "
             "records, so read-to-edit interoperability is preserved.";
@@ -6284,9 +6311,53 @@ void FileSearchWorker::assemble()
     result.setMember("after_file", protocol::Value::text(cursorPath_));
     result.setMember("after_line", protocol::Value::integer(cursorLine_));
 
+    // The concise model-facing presentation supplied through the universal
+    // capability contract: each file's path once, then its matching lines as
+    // "<line>: <content>", grouped by filename; then the truthful summary and
+    // the actionable continuation. The structured result above retains the
+    // complete queryable evidence; the provider-facing delivery carries only
+    // this presentation, never the structured matches array alongside it.
+    std::string presentation;
+
+    std::size_t index = 0;
+
+    while (index < matchLines_.size())
+    {
+        const std::string& path = matchLines_[index].first;
+
+        presentation += path;
+        presentation += "\n";
+
+        while (index < matchLines_.size() && matchLines_[index].first == path)
+        {
+            presentation += std::to_string(matchLines_[index].second);
+            presentation += ": ";
+            presentation += matchContents_[index];
+            presentation += "\n";
+            ++index;
+        }
+    }
+
+    presentation += std::to_string(static_cast<std::int64_t>(matchLines_.size()));
+    presentation += matchLines_.size() == 1 ? " match returned." : " matches returned.";
+
+    if (limitReached_ || resultBounded_)
+    {
+        presentation += " More matches available.";
+
+        if (!cursorPath_.empty())
+        {
+            presentation += "\nContinuation: after_file=" + cursorPath_;
+            presentation += " after_line=" + std::to_string(cursorLine_);
+        }
+    }
+    else if (truncated_)
+        presentation += " Some presented lines or files were cut at their configured bounds.";
+
     outcome_.succeeded = true;
     outcome_.resultType = "file_search";
     outcome_.result = std::move(result);
+    outcome_.presentation = std::move(presentation);
 }
 
 void FileSearchWorker::settle(const protocol::InvocationOutcome& settledOutcome)
@@ -6432,12 +6503,12 @@ const protocol::CapabilityDeclaration& NativeFileSearchCapability::declaration()
         declaration.description =
             "Bounded native source discovery. Searches one file or a directory "
             "recursively for literal text or a regular expression, respecting "
-            ".gitignore rules and excluding binary files by default. Results "
-            "present matching content exactly once as concise plain text "
-            "(<path>:<line>: <content>) and retain path-and-line metadata as "
-            "structured WAS evidence, with truthful truncation reporting and a "
-            "continuation cursor. No indexing subsystem exists and no external "
-            "shell command is ever invoked.";
+            ".gitignore rules and excluding binary files by default. The model-facing "
+            "presentation groups matching lines under each file's path once, followed "
+            "by \"<line>: <content>\" lines, with a truthful match summary and an "
+            "actionable continuation cursor. Path-and-line metadata is retained as "
+            "structured WAS evidence, with truthful truncation reporting. No indexing "
+            "subsystem exists and no external shell command is ever invoked.";
         declaration.origin = nativeHostingOrigin;
 
         declaration.operations.push_back(operation(

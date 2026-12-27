@@ -111,6 +111,23 @@ std::string payloadMember(const alice::engine::json::Node& payload, const std::s
     return text;
 }
 
+// The concise model-facing presentation committed with one tool result record
+// through the universal capability contract. Empty when the capability supplied
+// none: the projection then retains its compatible fallback, the authoritative
+// serialized content. This is a generic committed fact, never operation-name
+// dependent filtering: the authoritative record itself is never altered and the
+// complete structured result remains queryable through WAS.
+std::string committedPresentation(const std::string& payload)
+{
+    const alice::engine::json::Node root = parsePayload(payload);
+    const alice::engine::json::Node* data = root.member("data");
+
+    if (data == nullptr)
+        return std::string();
+
+    return payloadMember(*data, "presentation");
+}
+
 }
 
 // ---------------------------------------------------------------------------
@@ -333,7 +350,22 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         item.parentId = record.parentId;
         item.content = record.content;
         item.payload = record.payload;
-        item.estimatedTokens = TokenEstimator::estimate(record.content) +
+
+        // The model-facing content of a committed tool result is its committed
+        // presentation when the capability supplied one through the universal
+        // contract; otherwise the projection retains its compatible fallback,
+        // the authoritative serialized content. The authoritative record itself
+        // is never altered, and the complete structured result remains queryable
+        // through WAS.
+        if (record.kind == session::recordToolResult)
+        {
+            const std::string presentation = committedPresentation(record.payload);
+
+            if (!presentation.empty())
+                item.content = presentation;
+        }
+
+        item.estimatedTokens = TokenEstimator::estimate(item.content) +
                                 TokenEstimator::estimate(record.payload) / 2;
         // The intended operation the model stated is available to context
         // management as committed information. A record that states none carries
@@ -708,7 +740,19 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
         item.parentId = record.parentId;
         item.content = record.content;
         item.payload = record.payload;
-        item.estimatedTokens = TokenEstimator::estimate(record.content) +
+
+        // The model-facing content of a committed tool result is its committed
+        // presentation when the capability supplied one through the universal
+        // contract; otherwise the projection retains its compatible fallback.
+        if (record.kind == session::recordToolResult)
+        {
+            const std::string presentation = committedPresentation(record.payload);
+
+            if (!presentation.empty())
+                item.content = presentation;
+        }
+
+        item.estimatedTokens = TokenEstimator::estimate(item.content) +
                                 TokenEstimator::estimate(record.payload) / 2;
 
         if (record.kind == session::recordToolInvocation)

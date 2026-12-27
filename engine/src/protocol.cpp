@@ -1527,6 +1527,9 @@ std::string encodeMessage(const Message& message, ProtocolError& error)
     if (!message.resultType.empty())
         envelope.setMember("resultType", Value::text(message.resultType));
 
+    if (!message.presentation.empty())
+        envelope.setMember("presentation", Value::text(message.presentation));
+
     if (message.hasError)
         envelope.setMember("error", errorToObject(message.error));
 
@@ -1693,6 +1696,14 @@ bool decodeMessage(std::string_view payload, Message& output, ProtocolError& err
     }
 
     output.resultType = resultType;
+
+    if (!readAbsentableString(root, "presentation", output.presentation))
+    {
+        error.failure = ProtocolFailure::MalformedMessage;
+        error.message = "presentation must be a string";
+        error.retryable = false;
+        return false;
+    }
 
     const Value* errorMember = root.member("error");
     if (errorMember != nullptr)

@@ -574,10 +574,16 @@ struct Message
     // Declared result representation of a successful response or declaration.
     std::string resultType;
 
+    // The concise model-facing presentation of a successful response's result,
+    // supplied by the capability through the universal contract. Absent on the
+    // wire when empty, so an existing response is unchanged; a consumer that
+    // does not carry it retains its compatible fallback, and a peer that does
+    // not understand the field ignores it rather than refusing the response.
+    std::string presentation;
+
     // Structured failure. Present only when hasError is true.
     ProtocolError error;
     bool hasError = false;
-
     // Variable content: invocation arguments, result data, notification data and
     // stream chunk data. Empty when the kind carries no content.
     Value content;

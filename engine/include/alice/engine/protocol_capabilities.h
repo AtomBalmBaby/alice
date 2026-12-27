@@ -84,6 +84,16 @@ struct InvocationOutcome
     // participant's associated project for a remote one. Empty states absence;
     // nothing is invented.
     std::string executionProject;
+
+    // The concise model-facing presentation of this result, supplied by the
+    // capability through the universal contract. It is what the inference
+    // delivery boundary presents to the model for this result. Empty when the
+    // capability supplies none: the delivery boundary then retains its
+    // compatible fallback, the serialized authoritative result. The
+    // authoritative structured result is never altered, replaced or discarded
+    // by it, and capability composition continues to consume the typed
+    // authoritative result exactly as before.
+    std::string presentation;
 };
 
 // Incremental publication and deferred settlement for one invocation, provided by

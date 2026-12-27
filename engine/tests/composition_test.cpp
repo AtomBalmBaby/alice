@@ -341,6 +341,9 @@ struct CompositionFixture
     ThreadedRegistry threadWorkers;
     std::shared_ptr<DatabaseScope> scope;
     std::shared_ptr<SessionStore> store;
+    // The check's explicitly small read bound for the fixture's file-reading
+    // capability. Zero leaves the compiled default.
+    std::size_t fileReadMaximumBytes = 0;
 
     std::unique_ptr<NativeFileReadCapability> fileRead;
     std::unique_ptr<NativeFileManipulationCapability> fileManipulation;
@@ -394,7 +397,10 @@ struct CompositionFixture
     {
         FileReadSettings readSettings;
         readSettings.baseDirectory = root;
-
+        // The check's explicitly small read bound, when one is set: a source
+        // beyond it reports truncation truthfully rather than being refused.
+        if (fileReadMaximumBytes > 0)
+            readSettings.maximumReadBytes = fileReadMaximumBytes;
         fileRead = std::make_unique<NativeFileReadCapability>(machines, readSettings);
 
         FileManipulationSettings manipulationSettings;
@@ -1700,6 +1706,58 @@ void checkRegistrationAndCatalog()
 
 }
 
+// 14. Composition refuses explicitly incomplete source content rather than
+// silently consuming it as though it were complete.
+void checkRejectsIncompleteSourceContent()
+{
+    std::cout << "compose-rejects-incomplete-source-content\n";
+
+    std::string message;
+    CompositionFixture fixture;
+
+    // The fixture's explicitly small read bound: the source exceeds it, so its
+    // read result truthfully reports truncation.
+    fixture.fileReadMaximumBytes = 64;
+
+    if (!fixture.establish("session-incomplete", message))
+    {
+        require(false, "the fixture was established: " + message);
+        return;
+    }
+
+    std::string large;
+
+    for (int index = 0; index < 20; ++index)
+        large += "line " + std::to_string(index) + " of the source\n";
+
+    writeFileText(fixture.path("src/large.txt"), large);
+
+    Value arguments = composeArguments({
+        stepValue("source", "file.read",
+                  stringArguments({ { "path", Value::text("src/large.txt") } })),
+        stepValue("", "file.write",
+                  stringArguments({ { "path", Value::text("out/copied.txt") },
+                                    { "content", referenceValue("source", "content") } }))
+    });
+
+    CompositionRun run;
+
+    require(driveComposition(fixture, "session-incomplete", "invocation-incomplete", arguments, run),
+            "the composed invocation settled through the real tool worker");
+
+    require(run.status == "failed",
+            "composition refuses an explicitly incomplete source instead of consuming it: "
+            + run.content);
+
+    require(run.content.find("incomplete") != std::string::npos,
+            "the refusal states the source is explicitly incomplete");
+
+    require(!std::filesystem::exists(fixture.path("out/copied.txt")),
+            "the incomplete content was never written downstream");
+
+    cleanup(fixture.root);
+}
+
 int main(int argc, char** argv)
 {
     const std::string check = argc > 1 ? argv[1] : std::string();
@@ -1730,6 +1788,8 @@ int main(int argc, char** argv)
         checkRestartReconciliation();
     else if (check == "compose-registration-and-catalog")
         checkRegistrationAndCatalog();
+    else if (check == "compose-rejects-incomplete-source-content")
+        checkRejectsIncompleteSourceContent();
     else
     {
         std::cerr << "unknown check: " << check << '\n';

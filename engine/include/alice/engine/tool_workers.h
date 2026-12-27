@@ -186,6 +186,12 @@ private:
     std::string resultStatus_;
     std::string resultContent_;
 
+    // The capability's concise model-facing presentation, supplied through the
+    // universal contract and committed with the result record so the inference
+    // delivery boundary honours it and a rebuilt context preserves it. Empty
+    // when the capability supplies none: the compatible fallback stands.
+    std::string presentation_;
+
     // Mission 11.8 execution provenance: the identity that actually executed the
     // operation and the project it acted against, established by the capability
     // registry at dispatch and recorded through the existing result metadata.

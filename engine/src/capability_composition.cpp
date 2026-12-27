@@ -53,6 +53,37 @@ std::string clipSummary(const std::string& summary)
     return summary.substr(0, text::truncateAtCharacterBoundary(summary, summaryBound));
 }
 
+// Whether one settled result explicitly reports incomplete content: a truthful
+// `truncated` true or an explicitly `complete` false. Absence stays absence: a
+// result stating no completeness claim is not treated as incomplete.
+bool reportsIncompleteResult(const protocol::Value& result)
+{
+    if (!result.isObject())
+        return false;
+
+    const protocol::Value* truncated = result.member("truncated");
+
+    if (truncated != nullptr && truncated->isBoolean())
+    {
+        bool value = false;
+
+        if (truncated->asBoolean(value) && value)
+            return true;
+    }
+
+    const protocol::Value* complete = result.member("complete");
+
+    if (complete != nullptr && complete->isBoolean())
+    {
+        bool value = true;
+
+        if (complete->asBoolean(value) && !value)
+            return true;
+    }
+
+    return false;
+}
+
 protocol::ParameterDeclaration parameter(const std::string& name, const std::string& type,
                                          const std::string& description, bool required)
 {
@@ -864,6 +895,10 @@ bool CompositionExecution::resolveReference(const protocol::Value& reference,
         return false;
     }
 
+    // The source's explicit completeness state, established before any binding:
+    // composition never consumes incomplete content as though it were complete.
+    const bool sourceIncomplete = reportsIncompleteResult(source.result);
+
     protocol::Value selected = source.result;
 
     // Selection of a structured result member.
@@ -930,6 +965,16 @@ bool CompositionExecution::resolveReference(const protocol::Value& reference,
         selected = protocol::Value::text(std::move(rangeSelected));
     }
 
+    // Textual content from an explicitly incomplete source is refused rather
+    // than silently bound as though it were complete.
+    if (sourceIncomplete && selected.isString())
+    {
+        message = "reference " + ref + " names step " + std::to_string(resolved + 1) +
+                  " whose content is explicitly incomplete (truncated); composition "
+                  "never consumes incomplete content as though it were complete — "
+                  "read the complete range or narrow it before composing";
+        return false;
+    }
     bound = std::move(selected);
 
     return true;

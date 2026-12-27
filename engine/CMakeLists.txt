@@ -512,6 +512,8 @@ set(NATIVE_CAPABILITY_CHECKS
     native-file-search-oversized-line
     native-file-search-aggregate-bound-and-continuation
     native-file-search-provider-representation
+    native-file-search-universal-presentation
+    native-file-read-universal-presentation
     capability-file-namespace-catalog
     bash-policy-refusals
     bash-session-persistent-state
@@ -618,6 +620,7 @@ set(COMPOSITION_CHECKS
     compose-ordinary-invocations-unchanged
     compose-restart-reconciliation
     compose-registration-and-catalog
+    compose-rejects-incomplete-source-content
 )
 
 foreach(check IN LISTS COMPOSITION_CHECKS)
@@ -754,7 +757,9 @@ set(AGENT_LOOP_CHECKS
     agent-loop-reasoning-budget-request-parameters
     agent-loop-reasoning-budget-off-ladder-refused
     agent-loop-reasoning-budget-unsupported-provider
-    agent-loop-rejected-tool-corrective)
+    agent-loop-rejected-tool-corrective
+    agent-loop-universal-result-presentation
+    agent-loop-external-capability-presentation)
 
 foreach(check IN LISTS AGENT_LOOP_CHECKS)
     add_test(NAME ${check} COMMAND engine_agent_loop_test ${check})
