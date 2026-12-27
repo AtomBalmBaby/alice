@@ -4,7 +4,7 @@
 // Every check runs the actual production interfaces: the SessionStore's single
 // bounded retrieval over the existing session database, the deterministic
 // admission decision, the real ToolWorker state machine through the real
-// native filesystem capability, and the real Mission Commander observation.
+// native file capability, and the real Mission Commander observation.
 // The guard is consulted at the common tool-dispatch admission boundary, so
 // native and remotely supplied capabilities are covered identically; the
 // remote path is exercised through the registry's own remote router.
@@ -341,7 +341,7 @@ void checkAdmissionQuery()
     require(!decision.reason.empty(), "the intervention reason is reported");
 
     // A different operation or different arguments does not match.
-    require(!ToolRepetitionGuard::decide("filesystem.write", readArguments(path),
+    require(!ToolRepetitionGuard::decide("file.write", readArguments(path),
                                          window->executions).intercepted,
             "a different operation does not match the sequence");
     require(!ToolRepetitionGuard::decide("file.read", readArguments(root + "/other.txt"),
@@ -725,8 +725,6 @@ void checkWorkerNative()
     StateMachineList machines;
     ThreadedRegistry workers;
 
-    NativeCapabilitySettings capabilitySettings;
-    capabilitySettings.baseDirectory = root;
 
     FileReadSettings fileReadSettings;
     fileReadSettings.baseDirectory = root;

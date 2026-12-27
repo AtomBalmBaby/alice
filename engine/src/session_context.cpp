@@ -415,7 +415,7 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
                 if (!path.empty())
                     latestReadSeqByPath[path] = item.seq;
             }
-            else if (operation == "filesystem.list")
+            else if (operation == "file.list")
                 latestListingSeqByArguments[arguments] = item.seq;
         }
         else if (item.kind == session::recordToolResult)

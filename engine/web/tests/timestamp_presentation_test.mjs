@@ -208,7 +208,7 @@ test("NOW presents the originating timestamps of its own items", () =>
         submittedAtMs: submittedAt,
         thinkingStartedAtMs: reasoningAt,
         prefillStartedAtMs: submittedAt,
-        toolCalls: [{ index: 0, callId: "call-1", functionName: "filesystem_stat",
+        toolCalls: [{ index: 0, callId: "call-1", functionName: "file_stat",
             startedAtMs: startedAt, resultAtMs: resultAt, complete: true, resultStatus: "succeeded" }]
     }, 1);
 
@@ -220,8 +220,8 @@ test("NOW presents the originating timestamps of its own items", () =>
 
     assert.ok(constituents.some((fact) => fact === "reasoning began " + localRender(reasoningAt)));
     assert.ok(constituents.some((fact) => fact === "prefill began " + localRender(submittedAt)));
-    assert.ok(constituents.some((fact) => fact === "filesystem_stat began " + localRender(startedAt)));
-    assert.ok(constituents.some((fact) => fact === "filesystem_stat result " + localRender(resultAt)));
+    assert.ok(constituents.some((fact) => fact === "file_stat began " + localRender(startedAt)));
+    assert.ok(constituents.some((fact) => fact === "file_stat result " + localRender(resultAt)));
 
     // An activity whose origin was never captured states nothing: it does not
     // borrow the session creation time or the observation time.

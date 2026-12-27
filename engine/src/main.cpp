@@ -5,7 +5,7 @@
  * path, distinct from every synthetic demonstration mode. It initializes the
  * configuration loader, the database subsystem, the change notification
  * subsystem, the listening TCP endpoint, the universal communication protocol
- * sessions and the native filesystem capabilities through their own state
+ * sessions and the native file capabilities through their own state
  * machines, and publishes live engine diagnostics to subscribed participants
  * over the protocol. It requires no inference provider and remains operational
  * with no connected extension. Stop with SIGINT/SIGTERM or the duration limit.
@@ -16,7 +16,7 @@
  * and the engine exits with failure; it is never silently reselected.
 
  * --engine-storage-root=DIR: the isolated storage root for database scopes and
- * the base directory of the native filesystem capabilities. Empty uses the
+ * the base directory of the native file capabilities. Empty uses the
  * configured default from the engine configuration's "database" section.
 
  * --engine-config=FILE / --providers-config=FILE name the configuration files

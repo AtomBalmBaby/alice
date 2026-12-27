@@ -89,7 +89,7 @@ int runCapabilityDemonstration(const CapabilityDemonstrationPaths& paths)
     std::cout << "Assignment 8: native capability integration\n";
     std::cout << '\n';
     std::cout << "This is real capability execution, not a synthetic fixture. The native\n";
-    std::cout << "filesystem capabilities act against the filesystem of the machine hosting\n";
+    std::cout << "the file capability acts against the filesystem of the machine hosting\n";
     std::cout << "the engine, restricted here to an isolated storage root created for this run.\n";
     std::cout << "Diagnostics reach subscribed participants through the protocol, not through\n";
     std::cout << "standard output.\n";
@@ -118,7 +118,7 @@ int runCapabilityDemonstration(const CapabilityDemonstrationPaths& paths)
 
     std::cout << "isolated storage root: " << storageRoot << '\n';
 
-    capabilities::NativeCapabilitySettings capabilitySettings;
+    capabilities::FileManipulationSettings capabilitySettings;
     capabilitySettings.baseDirectory = storageRoot;
 
     std::string settingsMessage;
@@ -129,14 +129,14 @@ int runCapabilityDemonstration(const CapabilityDemonstrationPaths& paths)
         return 1;
     }
 
-    capabilities::NativeFilesystemCapability filesystemCapability(machines, capabilitySettings);
+    capabilities::NativeFileManipulationCapability fileCapability(machines, capabilitySettings);
 
     protocol::ProtocolError registrationError;
 
-    if (!context->capabilities().registerLocal("native-engine", filesystemCapability.declaration(),
-                                              &filesystemCapability, registrationError))
+    if (!context->capabilities().registerLocal("native-engine", fileCapability.declaration(),
+                                              &fileCapability, registrationError))
     {
-        std::cout << "the filesystem capability could not be registered: " << registrationError.describe() << '\n';
+        std::cout << "the file capability could not be registered: " << registrationError.describe() << '\n';
         return 1;
     }
 
@@ -158,7 +158,7 @@ int runCapabilityDemonstration(const CapabilityDemonstrationPaths& paths)
     ::signal(SIGINT, requestCapabilityShutdown);
     ::signal(SIGTERM, requestCapabilityShutdown);
 
-    std::cout << "admitted the listening endpoint, the native filesystem capability and the\n";
+    std::cout << "admitted the listening endpoint, the consolidated native file capability and the\n";
     std::cout << "engine diagnostics publisher. Stop with SIGINT or SIGTERM.\n";
     std::cout << '\n';
 
@@ -179,7 +179,7 @@ int runCapabilityDemonstration(const CapabilityDemonstrationPaths& paths)
             diagnostics->requestState(alice::engine::system::SHUTDOWN);
 
             // Every admitted session is asked to settle as well, and every in-flight
-            // filesystem execution is asked to settle its responsibilities. Closing the
+            // The file execution is asked to settle its responsibilities. Closing the
             // listening socket does not settle an established connection.
             for (const transport::ConnectionStatus& status : directory->statuses())
             {
@@ -206,10 +206,10 @@ int runCapabilityDemonstration(const CapabilityDemonstrationPaths& paths)
     std::cout << "demonstration finished.\n";
     std::cout << "listening endpoint bound: " << listener->boundEndpoint().describe() << '\n';
     std::cout << "connections accepted: " << listener->acceptedCount() << '\n';
-    std::cout << "capability invocations: " << filesystemCapability.invocationCount() << '\n';
-    std::cout << "filesystem executions spawned: " << filesystemCapability.spawnedExecutionCount() << '\n';
-    std::cout << "filesystem executions settled: " << filesystemCapability.settledExecutionCount() << '\n';
-    std::cout << "filesystem executions refused: " << filesystemCapability.refusedExecutionCount() << '\n';
+    std::cout << "capability invocations: " << fileCapability.invocationCount() << '\n';
+    std::cout << "file executions spawned: " << fileCapability.spawnedExecutionCount() << '\n';
+    std::cout << "file executions settled: " << fileCapability.settledExecutionCount() << '\n';
+    std::cout << "file executions refused: " << fileCapability.refusedExecutionCount() << '\n';
     std::cout << "diagnostic records emitted: " << diagnostics->emittedCount() << '\n';
     std::cout << "diagnostic publications reached: " << context->diagnostics().publishedCount() << '\n';
     std::cout << "instances retired: " << machines.retiredCount() << '\n';

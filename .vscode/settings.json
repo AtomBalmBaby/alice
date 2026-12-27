@@ -1,0 +1,17 @@
+{
+    "cmake.ignoreCMakeListsMissing": true,
+    "chat.mcp.serverSampling": {},
+    "workbench.colorCustomizations": 
+    {
+        "titleBar.activeBackground": "#2c0f9e",
+        "titleBar.activeForeground": "#ffffff",
+        "activityBar.background": "#2c0f9e",
+        "statusBar.background": "#2c0f9e",
+        "statusBar.foreground": "#ffffff"
+    },
+    "window.title": "${rootName}${separator}${irty}${activeEditorShort}",
+    "chat.customizations.mcpServerMigration.enabled": true,
+    "chat.mcp.collisionBehavior": "suffix",
+    "chat.mcp.gallery.enabled": true,
+    "js/ts.tsdk.path": "node_modules/typescript/lib"
+}

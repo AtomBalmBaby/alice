@@ -4,8 +4,13 @@
 //
 // Native capability implementations (Assignment 8).
 //
-// The first useful engine-native capabilities: file reading (the one authoritative
-// implementation), filesystem write, delete, list and stat. They are registered, discovered and invoked through exactly the same
+// The engine-native capabilities: the consolidated file manipulation capability
+// (write, edit, append, delete, move, copy, list, stat), the one authoritative
+// file-reading implementation (Mission 3) and the one authoritative file-search
+// implementation (Mission 4). They are registered, discovered and invoked through exactly the same
+// universal capability contract as any bridged TypeScript capability, any remote
+// capability or any future native one. Nothing here knows which invocation language
+// originated a request, and nothing here knows which transport carries it.
 // universal capability contract as any bridged TypeScript capability, any remote
 // capability or any future native one. Nothing here knows which invocation language
 // originated a request, and nothing here knows which transport carries it.
@@ -57,15 +62,14 @@
 namespace alice::engine::capabilities
 {
 
-// The capability identity. Hierarchical, not a flat function name, and independent of
-// the implementation language, the hosting process, the network transport and the
-// serialization format.
-constexpr const char* filesystemNamespace = "filesystem";
-// The capability identity of the one authoritative native file-reading
-// implementation (Mission 3). Hierarchical, not a flat function name, and
-// independent of the implementation language, the hosting process, the network
-// transport and the serialization format. It replaces the superseded
-// filesystem.read and source.read readers; one implementation exists.
+// The capability identity of the consolidated native file capabilities. Hierarchical,
+// not a flat function name, and independent of the implementation language, the
+// hosting process, the network transport and the serialization format. The file
+// capability's read operation (Mission 3) and search operation (Mission 4) remain
+// the one authoritative implementations of their kind; the file manipulation
+// capability below serves write, edit, append, delete, move, copy, list and stat.
+// The superseded filesystem and source namespaces are removed: one authoritative
+// implementation exists per operation.
 constexpr const char* fileNamespace = "file";
 
 // Reporting information only. It states where a capability is implemented and which
@@ -73,27 +77,49 @@ constexpr const char* fileNamespace = "file";
 // becoming part of the functional contract.
 constexpr const char* nativeHostingOrigin = "native-engine-c++";
 
-// Which operations this capability provides. Reading is deliberately absent:
-// the one authoritative file-reading implementation is the file capability's
-// read operation (Mission 3), so no second file reader exists here.
-enum class FilesystemOperation
+// Which operations the consolidated native file-manipulation capability provides.
+// Reading is deliberately absent: the one authoritative file-reading implementation
+// is the file capability's read operation (Mission 3), so no second file reader
+// exists here. Whole-file creation and replacement is one operation (write): a
+// file that exists is replaced only against its verified fingerprint, reconciling
+// the superseded create-or-refuse and replace semantics into one authoritative
+// operation. Targeted text replacement is provided by the edit operation's
+// replace_text against the fingerprint-verified snapshot, so no competing
+// replace operation exists.
+enum class FileOperation
 {
     Unknown,
     Write,
+    Edit,
+    Append,
     Delete,
+    Move,
+    Copy,
     List,
     Stat
 };
 
 // Resolve one declared operation name.
-FilesystemOperation filesystemOperationFromName(std::string_view name);
+FileOperation fileOperationFromName(std::string_view name);
 
-// Explicit resource boundaries and the working directory of relative paths.
-//
-// `baseDirectory` is working-directory semantics for a relative path, not a restriction:
-// an absolute path is used exactly as supplied. No editor file-operation policy is
-// reproduced in the native engine.
-struct NativeCapabilitySettings
+// The whole-document content fingerprint: "sha256:" followed by the lowercase
+// hex SHA-256 digest of the document bytes, through the established libcrypto
+// boundary. Deterministic across processes and restarts. The canonical path and
+// fingerprint established by file.read are the identity every fingerprint
+// verification in this capability compares against.
+std::string contentFingerprint(const std::string& bytes);
+
+// Whether a supplied fingerprint matches the document bytes. The problem — an
+// unsupported algorithm or a malformed digest — is reported rather than
+// accommodated.
+bool verifyContentFingerprint(const std::string& bytes, const std::string& fingerprint,
+                              std::string& message);
+
+// Explicit resource boundaries of the consolidated native file-manipulation
+// capability. `baseDirectory` is working-directory semantics for a relative path,
+// not a restriction: an absolute path is used exactly as supplied. No editor
+// file-operation policy is reproduced in the native engine.
+struct FileManipulationSettings
 {
     std::string baseDirectory;
 
@@ -103,90 +129,92 @@ struct NativeCapabilitySettings
     // absolute path is always used exactly as supplied.
     projects::WorkspaceResolver* workspaceResolver = nullptr;
 
+    // The session store resolver used for the stale-fingerprint recovery query.
+    // It returns the session's published store for one session identity, or null
+    // when none is published. The EXISTS query runs through the existing
+    // SQL-backed memory on the existing database execution boundary; no second
+    // history store exists. Null leaves a stale fingerprint refused.
+    std::function<std::shared_ptr<alice::engine::session::SessionStore>(const std::string& sessionId)>
+        sessionStoreResolver;
+
     std::size_t maximumReadBytes = 4u * 1024u * 1024u;
     std::size_t maximumWriteBytes = 4u * 1024u * 1024u;
     std::size_t maximumListEntries = 4096u;
 
-    // Bounded increment of blocking file work performed per execution opportunity.
-    std::size_t transferChunkBytes = 64u * 1024u;
+    // Bound on the number of edits one invocation may apply.
+    std::size_t maximumEdits = 256;
 
-    // Bounded number of simultaneously running filesystem executions.
+    // Bounded number of simultaneously running file-manipulation executions.
     std::size_t maximumConcurrentWorkers = 32;
 
+    // Bounded increment of blocking file work performed per execution opportunity.
+    std::size_t transferChunkBytes = 64u * 1024u;
     // The execution's own timeout. Each execution owns and checks it.
     std::chrono::milliseconds operationTimeout{ 30000 };
 
     bool validate(std::string& message) const;
 };
 
-// Named here so an execution can account for its own settlement when it finishes.
-class NativeFilesystemCapability;
-
-// One filesystem execution. It is an ordinary independently registered state machine.
-namespace filesystem
+// Implementation-specific states of one file-manipulation execution.
+namespace fileManipulation
 {
 
-// Implementation-specific states. Progression is decided by this implementation alone,
-// through ordinary switch statements: no dispatch table and no transition map.
 enum State : StateValue
 {
     // Resolve the path and the operation's preconditions.
     VALIDATE = 0x0100,
 
-    // Perform the operating-system operation. A small operation completes here.
+    // Perform the operation against the filesystem.
     EXECUTE = 0x0101,
 
-    // Continue one bounded increment of blocking file work, publishing increments.
-    PROGRESS = 0x0102,
+    // A stale expected_hash is verified against the committed WAS records
+    // through one SQL EXISTS query on the existing database execution boundary.
+    // The execution returns promptly while the query runs.
+    STALE_CHECK = 0x0103,
 
     // Account for the known outcome, report it and release owned resources.
-    SETTLE = 0x0103
+    SETTLE = 0x0102
 };
 
 }
 
-//
-// One filesystem execution.
-//
-// It owns its identity, state, timing, result and cleanup. Several instances coexist, so
-// several filesystem operations remain in flight independently and each progresses on its
-// own. A cancellation request reaches this execution directly; it does not establish that
-// cancellation succeeded, and the execution reports what actually happened.
-//
-class FilesystemWorker final : public StateMachine
+// Named here so an execution can account for its own settlement when it finishes.
+class NativeFileManipulationCapability;
+
+// One file-manipulation execution. It owns its identity, state, timing, result
+// and cleanup. Several instances coexist, so several operations remain in flight
+// independently. A cancellation request reaches this execution directly; it
+// establishes nothing about the outcome, and the execution reports what actually
+// happened.
+class FileManipulationWorker final : public StateMachine
 {
 public:
-    FilesystemWorker(const StateMachineList& machines,
-                      NativeCapabilitySettings settings,
-                      NativeFilesystemCapability* owner,
-                      FilesystemOperation operation,
-                      std::string path,
-                      protocol::Value arguments,
-                      std::string correlationId,
-                      protocol::InvocationEmitter* emitter);
+    FileManipulationWorker(const StateMachineList& machines,
+                           FileManipulationSettings settings,
+                           NativeFileManipulationCapability* owner,
+                           FileOperation operation,
+                           std::string path,
+                           protocol::Value arguments,
+                           std::string correlationId,
+                           protocol::InvocationEmitter* emitter,
+                           std::string sessionId);
 
-    ~FilesystemWorker() override;
+    ~FileManipulationWorker() override;
 
-    FilesystemWorker(const FilesystemWorker&) = delete;
-    FilesystemWorker& operator=(const FilesystemWorker&) = delete;
+    FileManipulationWorker(const FileManipulationWorker&) = delete;
+    FileManipulationWorker& operator=(const FileManipulationWorker&) = delete;
 
     std::string implementationName() const override;
     std::string describeState(StateValue value) const override;
 
-    FilesystemOperation operation() const;
+    FileOperation operation() const;
     std::string path() const;
 
     // Cancellation reaches this execution. It requests cancellation; it does not assert it.
     void requestCancellation();
     bool cancellationRequested() const;
 
-    // Accounting for verification only. Counts, never contents.
-    std::size_t incrementsEmitted() const;
-    std::size_t bytesTransferred() const;
     bool settled() const;
-
-    // The settled outcome, readable after settlement. Before settlement it is not a
-    // claimed result; it is whatever is actually known.
     protocol::InvocationOutcome outcome() const;
 
 protected:
@@ -195,48 +223,55 @@ protected:
 private:
     void validate();
     void executeOperation();
-    void progress();
-    void settle(const protocol::InvocationOutcome& settled);
+    void executeWrite();
+    void executeEdit();
+    void executeAppend();
+    void executeDelete();
+    void executeMove();
+    void executeCopy();
+    void executeList();
+    void executeStat();
+    void resolveFingerprint(const std::string& expected, const std::string& text);
+    void performWrite(const std::string& text, const std::string& warning);
+    void performEdit(const std::string& text, const std::string& warning);
+    void performAppend(const std::string& text, const std::string& warning);
+    void settle(const protocol::InvocationOutcome& settledOutcome);
     bool timedOut() const;
 
     const StateMachineList& machines_;
-    NativeCapabilitySettings settings_;
-    NativeFilesystemCapability* owner_;
-    FilesystemOperation operation_;
+    FileManipulationSettings settings_;
+    NativeFileManipulationCapability* owner_;
+    FileOperation operation_;
     std::string path_;
     protocol::Value arguments_;
     std::string correlationId_;
     protocol::InvocationEmitter* emitter_;
+    std::string sessionId_;
 
-    // Owned runtime resources of this execution, released when it settles.
-    std::FILE* file_ = nullptr;
-    std::string accumulated_;
-    std::size_t transferred_ = 0;
-
-    // The bound this execution works within, limited by the configured maximum.
-    std::size_t bound_ = 0;
-
-    std::size_t incrementsEmitted_ = 0;
-    std::string streamId_;
-    bool streamOpen_ = false;
-
+    std::chrono::steady_clock::time_point enteredAt_{};
     std::atomic<bool> cancellationRequested_{ false };
     bool settled_ = false;
     protocol::InvocationOutcome outcome_;
+
+    // Stale-fingerprint recovery state. The current file text is held while the
+    // committed-history EXISTS query runs; the warning text is carried into the
+    // successful result when the query establishes issuance.
+    std::string pendingText_;
+    bool staleCheckPending_ = false;
+    std::shared_ptr<alice::engine::session::SessionStore> staleStore_;
+    session::Submitted<session::SourceFingerprintOutcome> staleSubmission_;
+    std::string staleOwner_;
 };
 
-//
-// The native filesystem capability.
-//
-// One registration describes every operation. An invocation claims its correlation
-// identity for deferred settlement, admits one independent execution and returns: the
-// terminal response arrives later from that execution, correlated to the identity that
-// produced it. The capability performs no blocking work inside the invocation itself.
-//
-class NativeFilesystemCapability final : public protocol::CapabilityImplementation
+// One registration describes every operation. An invocation claims its
+// correlation identity for deferred settlement, admits one independent execution
+// and returns: the terminal response arrives later from that execution,
+// correlated to the identity that produced it. The capability performs no
+// blocking work inside the invocation itself.
+class NativeFileManipulationCapability final : public protocol::CapabilityImplementation
 {
 public:
-        NativeFilesystemCapability(StateMachineList& machines, NativeCapabilitySettings settings);
+    NativeFileManipulationCapability(StateMachineList& machines, FileManipulationSettings settings);
 
     const protocol::CapabilityDeclaration& declaration() const override;
 
@@ -248,27 +283,24 @@ public:
     std::size_t spawnedExecutionCount() const;
     std::size_t settledExecutionCount() const;
     std::size_t refusedExecutionCount() const;
-    std::size_t cancelledExecutionCount() const;
     std::size_t deferredRefusalCount() const;
 
     std::size_t maximumConcurrentExecutions() const;
 
-    // Called by one of its own executions when it settles, so the in-flight count reflects
-    // executions that have actually settled rather than those merely spawned.
+    // Called by one of its own executions when it settles, so the in-flight
+    // count reflects executions that have actually settled.
     void recordExecutionSettled();
 
 private:
-        StateMachineList& machines_;
-    NativeCapabilitySettings settings_;
+    StateMachineList& machines_;
+    FileManipulationSettings settings_;
 
     std::size_t invocationCount_ = 0;
     std::size_t spawnedExecutionCount_ = 0;
     std::size_t settledExecutionCount_ = 0;
     std::size_t refusedExecutionCount_ = 0;
-    std::size_t cancelledExecutionCount_ = 0;
     std::size_t deferredRefusalCount_ = 0;
 
-    // Executions currently in flight, so the concurrency bound is observable.
     std::size_t inFlight_ = 0;
 };
 
@@ -465,264 +497,14 @@ private:
 };
 
 // ---------------------------------------------------------------------------
-// Native source editing capability (Mission 11.9, Mission 20 ergonomics).
-//
-// Source editing over the filesystem of the machine hosting the engine: reading
-// source files with line numbers and whole-document content fingerprints,
-// creating files, appending content, replacing complete contents and applying coordinated line
-// edits against one original document snapshot. It extends the existing native
-// capability architecture: one registration through the same universal
-// capability contract, one independent execution state machine per invocation,
-// explicit resource boundaries and the established workspace resolution through
-// the originating session's project association. No parallel filesystem or
-// editing subsystem exists, no VS Code participant is required and the engine's
-// process working directory is never consulted as a fallback beyond the
-// configured base directory of an invocation without a resolved association.
-//
-// Edit integrity preserves the semantics established in the legacy
-// implementation: fingerprint-based stale-document detection, validation of all
-// edits before any modification, deterministic bottom-to-top application
-// against the original snapshot, rejection of ambiguous or overlapping edits,
-// atomic file replacement where supported, no partial modification when
-// validation fails, and truthful reporting of the changes actually applied.
-//
-// Mission 20 ergonomics: ordinary multiline strings are accepted for content
-// (an ordinary string is joined with the document's own line ending; the legacy
-// array of complete lines stays accepted); content is appended through a
-// dedicated operation; line and range argument names are standardized across
-// operations; every successful operation returns the resulting whole-document
-// fingerprint. A stale expected_hash is recovered through one SQL EXISTS query
-// against the committed WAS records: when the fingerprint was previously issued
-// by a successful native source operation for the same session and canonical
-// path, the edit proceeds against the current file with an explicit warning;
-// otherwise the existing fingerprint refusal stands. No history table, cache or
-// state machine is introduced; when the fingerprints match, no history query
-// happens at all.
-//
-// The capability identity. Hierarchical, not a flat function name.
-constexpr const char* sourceNamespace = "source";
-// Which operations this capability provides. Reading is deliberately absent:
-// the one authoritative file-reading implementation is the file capability's
-// read operation (Mission 3), so no second file reader exists here.
-enum class SourceOperation
-{
-    Unknown,
-    Create,
-    Append,
-    Replace,
-    Edit
-};
-
-// Resolve one declared operation name.
-SourceOperation sourceOperationFromName(std::string_view name);
-
-// The whole-document content fingerprint: "sha256:" followed by the lowercase
-// hex SHA-256 digest of the document bytes, through the established libcrypto
-// boundary. Deterministic across processes and restarts.
-std::string contentFingerprint(const std::string& bytes);
-
-// Whether a supplied fingerprint matches the document bytes. The problem — an
-// unsupported algorithm or a malformed digest — is reported rather than
-// accommodated.
-bool verifyContentFingerprint(const std::string& bytes, const std::string& fingerprint,
-                              std::string& message);
-
-// Explicit resource boundaries of the native source-editing capability.
-struct SourceEditSettings
-{
-    // Working-directory semantics for a relative path, not a restriction: an
-    // absolute path is used exactly as supplied.
-    std::string baseDirectory;
-
-    // The workspace resolver used to resolve workspace-relative paths through
-    // the originating session's project association. Null leaves relative paths
-    // resolving against baseDirectory.
-    projects::WorkspaceResolver* workspaceResolver = nullptr;
-
-    // Mission 20: the session store resolver used for the stale-fingerprint
-    // recovery query. It returns the session's published store for one session
-    // identity, or null when none is published. The EXISTS query runs through
-    // the existing SQL-backed memory on the existing database execution
-    // boundary; no second history store exists. Null leaves a stale fingerprint
-    // refused exactly as before.
-    std::function<std::shared_ptr<alice::engine::session::SessionStore>(const std::string& sessionId)>
-        sessionStoreResolver;
-
-    std::size_t maximumReadBytes = 4u * 1024u * 1024u;
-    std::size_t maximumWriteBytes = 4u * 1024u * 1024u;
-
-    // Bound on the number of edits one invocation may apply.
-    std::size_t maximumEdits = 256;
-
-    // Bounded increment of blocking file work per execution opportunity.
-    std::size_t transferChunkBytes = 64u * 1024u;
-
-    // Bounded number of simultaneously running source-editing executions.
-    std::size_t maximumConcurrentWorkers = 32;
-
-    // The execution's own timeout. Each execution owns and checks it.
-    std::chrono::milliseconds operationTimeout{ 30000 };
-
-    bool validate(std::string& message) const;
-};
-
-// Implementation-specific states of one source-editing execution.
-namespace sourceEdit
-{
-
-enum State : StateValue
-{
-    // Resolve the path and the operation's preconditions.
-    VALIDATE = 0x0100,
-
-    // Perform the source operation against the filesystem.
-    EXECUTE = 0x0101,
-
-    // Mission 20: a stale expected_hash is verified against the committed WAS
-    // records through one SQL EXISTS query on the existing database execution
-    // boundary. The execution returns promptly while the query runs.
-    STALE_CHECK = 0x0103,
-
-    // Account for the known outcome, report it and release owned resources.
-    SETTLE = 0x0102
-};
-
-}
-
-class NativeSourceEditCapability;
-
-//
-// One source-editing execution. It owns its identity, state, timing, result
-// and cleanup. Several instances coexist, so several source operations remain
-// in flight independently. A cancellation request reaches this execution
-// directly; it establishes nothing about the outcome, and the execution reports
-// what actually happened.
-//
-class SourceEditWorker final : public StateMachine
-{
-public:
-    SourceEditWorker(const StateMachineList& machines,
-                      SourceEditSettings settings,
-                      NativeSourceEditCapability* owner,
-                      SourceOperation operation,
-                      std::string path,
-                      protocol::Value arguments,
-                      std::string correlationId,
-                      protocol::InvocationEmitter* emitter,
-                      std::string sessionId);
-
-    ~SourceEditWorker() override;
-
-    SourceEditWorker(const SourceEditWorker&) = delete;
-    SourceEditWorker& operator=(const SourceEditWorker&) = delete;
-
-    std::string implementationName() const override;
-    std::string describeState(StateValue value) const override;
-
-    SourceOperation operation() const;
-    std::string path() const;
-
-    void requestCancellation();
-    bool cancellationRequested() const;
-
-    bool settled() const;
-    protocol::InvocationOutcome outcome() const;
-
-protected:
-    void execute() override;
-
-private:
-    void validate();
-    void executeOperation();
-    void executeCreate();
-    void executeAppend();
-    void executeReplace();
-    void executeEdit();
-    void resolveFingerprint(const std::string& expected, const std::string& text);
-    void performAppend(const std::string& text, const std::string& warning);
-    void performReplace(const std::string& text, const std::string& warning);
-    void performEdit(const std::string& text, const std::string& warning);
-    void settle(const protocol::InvocationOutcome& settledOutcome);
-    bool timedOut() const;
-
-    const StateMachineList& machines_;
-    SourceEditSettings settings_;
-    NativeSourceEditCapability* owner_;
-    SourceOperation operation_;
-    std::string path_;
-    protocol::Value arguments_;
-    std::string correlationId_;
-    protocol::InvocationEmitter* emitter_;
-    std::string sessionId_;
-
-    std::chrono::steady_clock::time_point enteredAt_{};
-    std::atomic<bool> cancellationRequested_{ false };
-    bool settled_ = false;
-    protocol::InvocationOutcome outcome_;
-
-    // Mission 20 stale-fingerprint recovery state. The current file text is
-    // held while the committed-history EXISTS query runs; the warning text is
-    // carried into the successful result when the query establishes issuance.
-    std::string pendingText_;
-    std::string staleWarning_;
-    bool staleCheckPending_ = false;
-    std::shared_ptr<alice::engine::session::SessionStore> staleStore_;
-    session::Submitted<session::SourceFingerprintOutcome> staleSubmission_;
-    std::string staleOwner_;
-};
-
-//
-// One registration describes every operation. An invocation claims its
-// correlation identity for deferred settlement, admits one independent
-// execution and returns: the terminal response arrives later from that
-// execution, correlated to the identity that produced it. The capability
-// performs no blocking work inside the invocation itself beyond its own
-// bounded file work.
-//
-class NativeSourceEditCapability final : public protocol::CapabilityImplementation
-{
-public:
-    NativeSourceEditCapability(StateMachineList& machines, SourceEditSettings settings);
-
-    const protocol::CapabilityDeclaration& declaration() const override;
-
-    protocol::InvocationOutcome invoke(const protocol::InvocationRequest& request,
-                                        protocol::ProtocolError& error) override;
-
-    // Accounting for verification only. Counts, never contents.
-    std::size_t invocationCount() const;
-    std::size_t spawnedExecutionCount() const;
-    std::size_t settledExecutionCount() const;
-    std::size_t refusedExecutionCount() const;
-    std::size_t deferredRefusalCount() const;
-
-    std::size_t maximumConcurrentExecutions() const;
-
-    // Called by one of its own executions when it settles, so the in-flight
-    // count reflects executions that have actually settled.
-    void recordExecutionSettled();
-
-private:
-    StateMachineList& machines_;
-    SourceEditSettings settings_;
-
-    std::size_t invocationCount_ = 0;
-    std::size_t spawnedExecutionCount_ = 0;
-    std::size_t settledExecutionCount_ = 0;
-    std::size_t refusedExecutionCount_ = 0;
-    std::size_t deferredRefusalCount_ = 0;
-
-    std::size_t inFlight_ = 0;
-};
-// ---------------------------------------------------------------------------
 // The native file-search capability (Mission 4).
 //
 // Routine source discovery through grep, find, sed and shell pipelines is
 // replaced by this native capability. It searches a single file or a directory
 // recursively, with literal text or regular expressions, case sensitivity,
-// filename glob filters and optional surrounding context lines. Directory
-// traversal respects .gitignore rules by default. Results carry canonical
-// file paths, line numbers and matching content as structured, directly
+// traversal respects .gitignore rules and excludes binary files by default.
+// Results present matching content exactly once as readable plain text and
+// retain canonical path-and-line metadata as structured WAS evidence.
 // queryable WAS evidence, presented to the model as readable plain text.
 //
 // No search database or indexing subsystem exists. Search performs real
@@ -752,6 +534,16 @@ struct FileSearchSettings
 
     // The execution's own timeout. Each execution owns and checks it.
     std::chrono::milliseconds operationTimeout{ 30000 };
+
+    // Byte bound of one presented matching line. A line beyond it is presented
+    // truncated at a UTF-8 character boundary, and the cut is reported.
+    std::size_t maximumLineBytes = 4096;
+
+    // Aggregate byte bound of the serialized result, independent of the
+    // match-count limit. JSON serialization overhead is accounted. Reaching
+    // the bound stops the search, reports truncation and leaves a
+    // continuation cursor.
+    std::size_t maximumResultBytes = 64u * 1024u;
 
     bool validate(std::string& message) const;
 };
@@ -786,6 +578,16 @@ struct GitignoreRule
 {
     std::string pattern;
     bool directoryOnly = false;
+};
+
+// One compiled .gitignore rule set bound to the directory whose .gitignore
+// produced it. Its rules are evaluated against paths relative to that base,
+// so an ancestor rule applies to the whole subtree below the search root and
+// a descended directory's own rules apply to its contents and descendants.
+struct GitignoreScope
+{
+    std::filesystem::path base;
+    std::vector<GitignoreRule> rules;
 };
 
 class NativeFileSearchCapability;
@@ -837,6 +639,12 @@ private:
     void appendContext(const std::string& canonicalPath, const std::vector<std::string>& lines,
                        long long firstLine, long long lastLine);
 
+    // Present one match under the byte bounds, advancing the continuation
+    // cursor. Returns false when the aggregate serialized bound stopped the
+    // search at this position.
+    bool presentMatch(const std::string& canonicalPath, long long lineNumber,
+                      const std::string& content);
+
     const StateMachineList& machines_;
     FileSearchSettings settings_;
     NativeFileSearchCapability* owner_;
@@ -855,24 +663,39 @@ private:
     long long contextLines_ = 0;
     long long limit_ = 0;         // bounded result count; 0 means unbounded within limits
     long long afterLine_ = 0;     // continuation cursor: matches after this line number
+    std::string afterFile_;       // continuation cursor file: resume the search after it
+    bool includeBinary_ = false;  // explicit operator control: search binary files too
+    bool includeIgnored_ = false; // explicit operator control: search ignored files too
 
     std::regex expression_;       // compiled pattern when regex_
 
     // Directory traversal state.
-    std::vector<std::filesystem::path> candidates_;   // files still to search
-    // Compiled .gitignore rules of the directories traversed so far.
-    std::vector<GitignoreRule> ignoreRules_;
+    std::vector<std::filesystem::path> candidates_;   // sorted files still to search
     std::size_t candidateIndex_ = 0;
-    std::vector<long long> afterLines_;               // per-file continuation cursors
+    // Continuation resume position: the candidate to resume at and the line
+    // to resume after within it.
+    std::size_t resumeIndex_ = 0;
+    long long resumeAfterLine_ = 0;
 
     // Accumulated structured matches: canonical path, line number, content.
     std::vector<std::pair<std::string, long long>> matchLines_;
     std::vector<std::string> matchContents_;
 
+    // Result bounding state, reported truthfully.
+    bool truncated_ = false;             // a byte bound actually cut the result
+    bool resultBounded_ = false;         // the aggregate serialized bound stopped the search
+    bool limitReached_ = false;          // the match-count limit stopped the search
+    std::size_t serializedEstimate_ = 0; // accumulated serialized bytes of presented matches
+    std::size_t envelopeBaseBytes_ = 0;  // serialized bytes of the fixed result members
+    // Continuation cursor: the last match position considered, presented or
+    // not. An oversized line advances it, so continuation never stalls on one
+    // line.
+    std::string cursorPath_;
+    long long cursorLine_ = 0;
+
     // Bounded increments of file work: the file currently being read.
     std::FILE* file_ = nullptr;
     std::string currentPath_;
-    std::string accumulated_;   // bytes read of the current file
     std::size_t transferred_ = 0;
 
     std::chrono::steady_clock::time_point enteredAt_{};
@@ -935,7 +758,7 @@ private:
 // The structured result keeps path and content_hash as queryable members of
 // the committed WAS result content, so SQLite can query the canonical path
 // and fingerprint directly and the existing stale-fingerprint recovery used
-// by source editing stays compatible.
+// by file editing stays compatible.
 // ---------------------------------------------------------------------------
 
 // Explicit resource boundaries of the native file-reading capability.

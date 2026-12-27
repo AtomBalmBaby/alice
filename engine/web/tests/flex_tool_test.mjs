@@ -569,9 +569,9 @@ test("the tool invocation is a compact transaction and the subject keeps the can
     // its stated purpose, and the listing invocation states none.
     const history =
     [
-        { id: "rec-18", seq: 18, kind: "tool_invocation", role: "assistant", content: "filesystem_delete",
-            payload: JSON.stringify({ index: 0, callId: "call-1", functionName: "filesystem_delete",
-                operation: "filesystem.delete", arguments: { path: "/tmp/lorem_100.txt" },
+        { id: "rec-18", seq: 18, kind: "tool_invocation", role: "assistant", content: "file_delete",
+            payload: JSON.stringify({ index: 0, callId: "call-1", functionName: "file_delete",
+                operation: "file.delete", arguments: { path: "/tmp/lorem_100.txt" },
                 argumentsParsed: true, complete: true, problem: "", purpose: "Delete temporary lorem file" }),
             recordedAt: "2026-12-20T22:41:08Z" },
         { id: "rec-9", seq: 9, kind: "tool_invocation", role: "assistant", content: "bash_run",
@@ -596,7 +596,7 @@ test("the tool invocation is a compact transaction and the subject keeps the can
     assert.ok(stated.classList.contains("compact"), "the tool invocation is the compact transaction");
     assert.equal(stated.querySelector(".message-head").textContent, "", "the metadata head stays empty");
     assert.equal(stated.querySelector(".message-body").textContent,
-        "Tool #18  filesystem_delete  {\"path\":\"/tmp/lorem_100.txt\"}");
+        "Tool #18  file_delete  {\"path\":\"/tmp/lorem_100.txt\"}");
 
     // bash.run presents its command itself, not the surrounding JSON argument
     // structure: the command text appears and no JSON wrapper.
@@ -613,7 +613,7 @@ test("the tool invocation is a compact transaction and the subject keeps the can
     const statedSubject = loaded.subjectFromRecord(history[0]);
 
     assert.equal(statedSubject.purpose, "Delete temporary lorem file");
-    assert.equal(statedSubject.identity, "filesystem_delete — Delete temporary lorem file");
+    assert.equal(statedSubject.identity, "file_delete — Delete temporary lorem file");
     assert.ok(!statedSubject.facts.some((fact) => fact.startsWith("purpose:")));
 
     const absentSubject = loaded.subjectFromRecord(history[1]);
@@ -624,12 +624,12 @@ test("the tool invocation is a compact transaction and the subject keeps the can
     // The purpose is read from the record's own canonical metadata, never from
     // the operation arguments, and an unparsable payload states none.
     assert.equal(loaded.subjectFromRecord({ id: "rec-3", seq: 3, kind: "tool_invocation",
-        role: "assistant", content: "filesystem_delete",
+        role: "assistant", content: "file_delete",
         payload: JSON.stringify({ arguments: { purpose: "not invocation metadata" } }),
-        recordedAt: "" }).identity, "filesystem_delete");
+        recordedAt: "" }).identity, "file_delete");
 
     assert.equal(loaded.subjectFromRecord({ id: "rec-4", seq: 4, kind: "tool_invocation",
-        role: "assistant", content: "filesystem_delete", payload: "{not json",
+        role: "assistant", content: "file_delete", payload: "{not json",
         recordedAt: "" }).purpose, "");
 });
 
@@ -641,12 +641,12 @@ test("NOW presents the operation name with the purpose it states", () =>
     const stated =
         subjectFromActivity(
             { requestId: "req-1", provider: "openai", model: "gpt-4o", submitted: true, terminal: false,
-              toolCalls: [{ index: 0, callId: "call-1", functionName: "filesystem_delete",
+              toolCalls: [{ index: 0, callId: "call-1", functionName: "file_delete",
                   purpose: "Delete temporary lorem file", complete: true }] },
             1);
 
     assert.equal(stated.purpose, "Delete temporary lorem file");
-    assert.equal(stated.identity, "filesystem_delete — Delete temporary lorem file");
+    assert.equal(stated.identity, "file_delete — Delete temporary lorem file");
 
     // A call that stated no purpose presents the operation name alone.
     const absent =
@@ -672,13 +672,13 @@ test("the universal widget presents the identity and nothing for an absent one",
     widget.mount(container);
 
     widget.update(subjectFromRecord({ id: "rec-1", seq: 1, kind: "tool_invocation", role: "assistant",
-        content: "filesystem_delete", recordedAt: "",
-        payload: JSON.stringify({ operation: "filesystem.delete", purpose: "Delete temporary lorem file" }) }));
+        content: "file_delete", recordedAt: "",
+        payload: JSON.stringify({ operation: "file.delete", purpose: "Delete temporary lorem file" }) }));
 
     const identity = container.querySelector(".content-subject-identity");
 
     assert.ok(identity !== null);
-    assert.equal(identity.textContent, "filesystem_delete — Delete temporary lorem file");
+    assert.equal(identity.textContent, "file_delete — Delete temporary lorem file");
     assert.notEqual(identity.style.display, "none");
 
     // Without a purpose the identity is the operation name alone; a subject that

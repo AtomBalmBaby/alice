@@ -610,7 +610,7 @@ struct CommanderFixture
     std::shared_ptr<SessionStore> store;
     std::shared_ptr<ContextManager> contextManager;
 
-    std::unique_ptr<NativeFilesystemCapability> filesystem;
+    std::unique_ptr<NativeFileManipulationCapability> fileCapability;
     std::unique_ptr<NativeSessionCapability> sessionCapability;
     std::unique_ptr<NativeMissionCapability> missionCapability;
 
@@ -789,18 +789,18 @@ struct CommanderFixture
                                                            &capabilities);
         machines.admit(contextManager);
 
-        NativeCapabilitySettings filesystemSettings;
-        filesystemSettings.baseDirectory = root;
-        filesystemSettings.workspaceResolver = &workspaceResolver;
+        FileManipulationSettings fileSettings;
+        fileSettings.baseDirectory = root;
+        fileSettings.workspaceResolver = &workspaceResolver;
 
-        filesystem = std::make_unique<NativeFilesystemCapability>(machines, filesystemSettings);
+        fileCapability = std::make_unique<NativeFileManipulationCapability>(machines, fileSettings);
 
         ProtocolError registrationError;
 
-        if (!capabilities.registerLocal("native-engine", filesystem->declaration(),
-                                        filesystem.get(), registrationError))
+        if (!capabilities.registerLocal("native-engine", fileCapability->declaration(),
+                                        fileCapability.get(), registrationError))
         {
-            std::cout << "  filesystem registration failed: " << registrationError.describe() << '\n';
+            std::cout << "  file capability registration failed: " << registrationError.describe() << '\n';
             return false;
         }
 
@@ -874,18 +874,18 @@ struct CommanderFixture
                                                            &capabilities);
         machines.admit(contextManager);
 
-        NativeCapabilitySettings filesystemSettings;
-        filesystemSettings.baseDirectory = root;
-        filesystemSettings.workspaceResolver = &workspaceResolver;
+        FileManipulationSettings fileSettings;
+        fileSettings.baseDirectory = root;
+        fileSettings.workspaceResolver = &workspaceResolver;
 
-        filesystem = std::make_unique<NativeFilesystemCapability>(machines, filesystemSettings);
+        fileCapability = std::make_unique<NativeFileManipulationCapability>(machines, fileSettings);
 
         ProtocolError registrationError;
 
-        if (!capabilities.registerLocal("native-engine", filesystem->declaration(),
-                                        filesystem.get(), registrationError))
+        if (!capabilities.registerLocal("native-engine", fileCapability->declaration(),
+                                        fileCapability.get(), registrationError))
         {
-            std::cout << "  filesystem registration failed: " << registrationError.describe() << '\n';
+            std::cout << "  file capability registration failed: " << registrationError.describe() << '\n';
             return false;
         }
 
@@ -1172,9 +1172,9 @@ void checkPrematureTermination()
     const std::string statArguments =
         std::string("{\\\"path\\\":\\\"") + path + "\\\"}";
 
-    server.pushScript(toolCallScript("call-write-1", "filesystem_write", writeArguments));
+    server.pushScript(toolCallScript("call-write-1", "file_write", writeArguments));
     server.pushScript(finalTextScript("The file was written successfully."));
-    server.pushScript(toolCallScript("call-stat-1", "filesystem_stat", statArguments));
+    server.pushScript(toolCallScript("call-stat-1", "file_stat", statArguments));
     server.pushScript(dispositionScript("call-done-1", "complete"));
     server.pushScript(finalTextScript("Mission complete."));
 
@@ -1529,7 +1529,7 @@ void checkAutoContinueDisabled()
     const std::string writeArguments =
         std::string("{\\\"path\\\":\\\"") + path + "\\\",\\\"content\\\":\\\"cycle\\\"}";
 
-    server.pushScript(toolCallScript("call-w", "filesystem_write", writeArguments));
+    server.pushScript(toolCallScript("call-w", "file_write", writeArguments));
     server.pushScript(finalTextScript("Written."));
 
     CommanderFixture fixture;
@@ -1762,7 +1762,7 @@ void checkRepeatedTermination()
     const std::string writeArguments =
         std::string("{\\\"path\\\":\\\"") + path + "\\\",\\\"content\\\":\\\"cycle\\\"}";
 
-    server.pushScript(toolCallScript("call-w", "filesystem_write", writeArguments));
+    server.pushScript(toolCallScript("call-w", "file_write", writeArguments));
     server.pushScript(finalTextScript("First terminal response."));
     server.pushScript(finalTextScript("Second terminal response."));
     server.pushScript(finalTextScript("Third terminal response."));
@@ -1841,13 +1841,13 @@ void checkTwoSessions()
 
     // Session A continues through three obligations and suspends; session B
     // never continues. Each server serves only its own session's scripts.
-    serverA.pushScript(toolCallScript("call-a-w", "filesystem_write", writeArgumentsA));
+    serverA.pushScript(toolCallScript("call-a-w", "file_write", writeArgumentsA));
     serverA.pushScript(finalTextScript("A terminal 1."));
     serverA.pushScript(finalTextScript("A terminal 2."));
     serverA.pushScript(finalTextScript("A terminal 3."));
     serverA.pushScript(finalTextScript("A terminal 4."));
 
-    serverB.pushScript(toolCallScript("call-b-w", "filesystem_write", writeArgumentsB));
+    serverB.pushScript(toolCallScript("call-b-w", "file_write", writeArgumentsB));
     serverB.pushScript(finalTextScript("B terminal 1."));
 
     CommanderFixture fixture;
@@ -1930,7 +1930,7 @@ void checkRestartRecovery()
         std::string("{\\\"path\\\":\\\"") + path + "\\\",\\\"content\\\":\\\"restart\\\"}";
 
     // Phase one: the mission settles terminally with work outstanding.
-    server.pushScript(toolCallScript("call-w", "filesystem_write", writeArguments));
+    server.pushScript(toolCallScript("call-w", "file_write", writeArguments));
     server.pushScript(finalTextScript("Phase one settled."));
 
     {
@@ -2412,8 +2412,8 @@ void checkRepetitionCorrective()
         Value occurrence = Value::object();
         occurrence.setMember("sessionId", Value::text(sessionId));
         occurrence.setMember("invocationId", Value::text(invocationId));
-        occurrence.setMember("operation", Value::text("filesystem_read"));
-        occurrence.setMember("capability", Value::text("filesystem"));
+        occurrence.setMember("operation", Value::text("file_read"));
+        occurrence.setMember("capability", Value::text("file"));
         occurrence.setMember("repetitionCount", Value::integer(3));
 
         Value preceding = Value::array(std::vector<Value>());

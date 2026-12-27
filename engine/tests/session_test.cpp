@@ -439,8 +439,8 @@ void checkInferenceCommitOnce()
 
     call.index = 0;
     call.callId = "call-1";
-    call.functionName = "filesystem_read";
-    call.operation = "filesystem.read";
+    call.functionName = "file_read";
+    call.operation = "file.read";
     call.operationResolved = true;
     call.arguments = "{\"path\":\"README.md\"}";
     call.argumentsParsed = true;
@@ -669,8 +669,8 @@ void checkTruthfulOutcomes()
 
     incomplete.index = 0;
     incomplete.callId = "call-2";
-    incomplete.functionName = "filesystem_write";
-    incomplete.operation = "filesystem.write";
+    incomplete.functionName = "file_write";
+    incomplete.operation = "file.write";
     incomplete.operationResolved = true;
     incomplete.arguments = "{\"path\":\"out.txt\",\"content\":\"partial";
     incomplete.argumentsParsed = false;
@@ -748,8 +748,8 @@ void checkUnresolvedToolRelationships()
 
     auto invocation = store.appendRecord(
         "session-unresolved", "invocation-pending-1", recordToolInvocation, "assistant",
-        "req-1", "", "filesystem.read",
-        "{\"index\":0,\"operation\":\"filesystem.read\",\"arguments\":{\"path\":\"state.json\"},"
+        "req-1", "", "file.read",
+        "{\"index\":0,\"operation\":\"file.read\",\"arguments\":{\"path\":\"state.json\"},"
         "\"complete\":true}",
         "test-u3");
 
@@ -925,8 +925,8 @@ void checkLargeHistoryShrinkage()
 
         auto read = store.appendRecord(
             "session-large", "read-" + roundText, recordToolInvocation, "assistant",
-            "req-" + roundText, "", "filesystem.read",
-            "{\"index\":0,\"operation\":\"filesystem.read\","
+            "req-" + roundText, "", "file.read",
+            "{\"index\":0,\"operation\":\"file.read\","
             "\"arguments\":{\"path\":\"src/same-file.ts\"},\"complete\":true}",
             "test-l3");
 
@@ -1540,14 +1540,14 @@ void checkHandoffPendingExecutionIdentities()
 
     auto invocation = store.appendRecord(
         "session-handoff-pending", "invocation-pending-1", recordToolInvocation, "assistant",
-        "req-1", "", "filesystem.read",
-        "{\"index\":0,\"operation\":\"filesystem.read\",\"arguments\":{\"path\":\"pending.json\"},"
+        "req-1", "", "file.read",
+        "{\"index\":0,\"operation\":\"file.read\",\"arguments\":{\"path\":\"pending.json\"},"
         "\"complete\":true}",
         "test-p2");
 
     require(runStoreOperation(store, invocation), "the pending invocation was committed");
 
-    auto execution = store.recordExecution("session-handoff-pending", "filesystem.read",
+    auto execution = store.recordExecution("session-handoff-pending", "file.read",
                                            "invocation-pending-1", "condition-stable",
                                            "result-stable", "outcome_unrecorded", "test-p3");
 
@@ -1582,7 +1582,7 @@ void checkHandoffPendingExecutionIdentities()
                 "the pending invocation identity survives the handoff");
     }
 
-    auto repetition = store.detectRepetition("session-handoff-pending", "filesystem.read", 1,
+    auto repetition = store.detectRepetition("session-handoff-pending", "file.read", 1,
                                              "test-p7");
 
     require(runStoreOperation(store, repetition), "the execution record was queried after handoff");
@@ -1740,14 +1740,14 @@ void checkNowObservability()
 
     tracker.observePrefill("session-now", "req-now-1", progress);
 
-    tracker.toolStarted("session-now", "req-now-1", 0, "call-1", "filesystem_read");
+    tracker.toolStarted("session-now", "req-now-1", 0, "call-1", "file_read");
     tracker.toolArguments("session-now", "req-now-1", 0, "{\"path\":\"");
 
     inference::CanonicalToolCall settled;
 
     settled.index = 0;
     settled.callId = "call-1";
-    settled.functionName = "filesystem_read";
+    settled.functionName = "file_read";
     settled.complete = false;
     settled.problem = "the arguments were not fully assembled";
 
@@ -1832,7 +1832,7 @@ void checkNowOriginTimestamps()
 
     tracker.observePrefill("session-origin", "req-origin-1", progress);
 
-    tracker.toolStarted("session-origin", "req-origin-1", 0, "call-1", "filesystem_read");
+    tracker.toolStarted("session-origin", "req-origin-1", 0, "call-1", "file_read");
 
     const std::optional<SessionNow> evolving = tracker.snapshot("session-origin");
 
@@ -3065,8 +3065,8 @@ void checkHistoryWindowChronology()
 
         auto invocation = store.appendRecord("session-window-chronology", "invocation-" + number,
                                             recordToolInvocation, "assistant", "req-" + number, "",
-                                            "filesystem.read",
-                                            "{\"index\":0,\"operation\":\"filesystem.read\"}",
+                                            "file.read",
+                                            "{\"index\":0,\"operation\":\"file.read\"}",
                                             "test-c2");
 
         if (!runStoreOperation(store, invocation))

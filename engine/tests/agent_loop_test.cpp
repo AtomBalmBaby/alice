@@ -6,7 +6,7 @@
 // admitted through the threaded registry; the ProviderConnection consumes the
 // outgoing inference queue in its own thread and communicates through the
 // production inference provider interface over an isolated scripted fixture
-// server; tool workers execute through the real native filesystem capability
+// server; tool workers execute through the real consolidated native file capability
 // against real temporary files inside an isolated storage root. No substitute
 // agentic loop, no directly invoked tools standing in for model-generated
 // invocations, and no manual forcing of subsequent inference states.
@@ -420,7 +420,7 @@ std::shared_ptr<const ProviderConfiguration> fixtureProviders(std::uint16_t port
     return configuration;
 }
 
-// A scripted response that requests one native filesystem tool call.
+// A scripted response that requests one native file tool call.
 ResponseScript toolCallScript(const std::string& callId, const std::string& functionName,
                               const std::string& argumentsJson)
 {
@@ -810,11 +810,8 @@ struct AgentFixture
     // The context manager: the sole authority for session context. Every
     // session-backed inference request obtains its context from it.
     std::shared_ptr<ContextManager> contextManager;
-    std::unique_ptr<NativeFilesystemCapability> filesystem;
+    std::unique_ptr<NativeFileManipulationCapability> fileCapability;
     std::unique_ptr<NativeBashCapability> bashCapability;
-    // Mission 11.9: the native source-editing capability, registered so its
-    // operations reach the model-facing catalog for the autonomous cycle.
-    std::unique_ptr<NativeSourceEditCapability> sourceEditCapability;
     // Mission 3: the one authoritative native file-reading capability, registered so
     // its read operation reaches the model-facing catalog for the autonomous cycle.
     std::unique_ptr<NativeFileReadCapability> fileReadCapability;
@@ -975,20 +972,29 @@ struct AgentFixture
                                                            &capabilities);
         machines.admit(contextManager);
 
-        NativeCapabilitySettings filesystemSettings;
-        filesystemSettings.baseDirectory = root;
+        FileManipulationSettings fileSettings;
+        fileSettings.baseDirectory = root;
         // Mission 11.7/11.8: workspace-relative paths resolve through the
         // originating session's project association, exactly as production does.
-        filesystemSettings.workspaceResolver = &workspaceResolver;
+        fileSettings.workspaceResolver = &workspaceResolver;
 
-        filesystem = std::make_unique<NativeFilesystemCapability>(machines, filesystemSettings);
+        // Mission 8: the fixture's stale-fingerprint recovery resolves this
+        // fixture's own published store, exactly as production resolves the
+        // engine scope's published store.
+        fileSettings.sessionStoreResolver = [this](const std::string& sessionId)
+        {
+            (void)sessionId;
+            return store;
+        };
+
+        fileCapability = std::make_unique<NativeFileManipulationCapability>(machines, fileSettings);
 
         ProtocolError registrationError;
 
-        if (!capabilities.registerLocal("native-engine", filesystem->declaration(), filesystem.get(),
+        if (!capabilities.registerLocal("native-engine", fileCapability->declaration(), fileCapability.get(),
                                         registrationError))
         {
-            std::cout << "  filesystem registration failed: " << registrationError.describe() << '\n';
+            std::cout << "  file capability registration failed: " << registrationError.describe() << '\n';
             return false;
         }
 
@@ -1018,32 +1024,8 @@ struct AgentFixture
             std::cout << "  bash registration failed: " << bashRegistrationError.describe() << '\n';
             return false;
         }
-        // Mission 11.9: the native source-editing capability. Workspace-relative
-        // paths resolve through the originating session's project association,
-        // exactly as production does.
-        SourceEditSettings sourceSettings;
-        sourceSettings.baseDirectory = root;
-        sourceSettings.workspaceResolver = &workspaceResolver;
-
-        // Mission 20: the fixture's stale-fingerprint recovery resolves this
-        // fixture's own published store, exactly as production resolves the
-        // engine scope's published store.
-        sourceSettings.sessionStoreResolver = [this](const std::string& sessionId)
-        {
-            (void)sessionId;
-            return store;
-        };
-
-        sourceEditCapability = std::make_unique<NativeSourceEditCapability>(machines, sourceSettings);
-
-        ProtocolError sourceRegistrationError;
-
-        if (!capabilities.registerLocal("native-engine", sourceEditCapability->declaration(),
-                                        sourceEditCapability.get(), sourceRegistrationError))
-        {
-            std::cout << "  source-editing registration failed: " << sourceRegistrationError.describe() << '\n';
-            return false;
-        }
+// Mission 8: the consolidated native file-manipulation capability serves the
+        // editing operations of the autonomous cycle.
 
         // Mission 3: the one authoritative native file-reading capability.
         FileReadSettings fileReadSettings;
@@ -1153,53 +1135,18 @@ struct AgentFixture
                                                            &capabilities);
         machines.admit(contextManager);
 
-        NativeCapabilitySettings filesystemSettings;
-        filesystemSettings.baseDirectory = root;
-        filesystemSettings.workspaceResolver = &workspaceResolver;
+        FileManipulationSettings fileFixtureSettings;
+        fileFixtureSettings.baseDirectory = root;
+        fileFixtureSettings.workspaceResolver = &workspaceResolver;
 
-        filesystem = std::make_unique<NativeFilesystemCapability>(machines, filesystemSettings);
+        fileCapability = std::make_unique<NativeFileManipulationCapability>(machines, fileFixtureSettings);
 
         ProtocolError registrationError;
 
-        if (!capabilities.registerLocal("native-engine", filesystem->declaration(), filesystem.get(),
+        if (!capabilities.registerLocal("native-engine", fileCapability->declaration(), fileCapability.get(),
                                         registrationError))
         {
-            std::cout << "  filesystem registration failed: " << registrationError.describe() << '\n';
-            return false;
-        }
-
-        // Mission 7: the bash capability establishes each session's working
-        // directory through the originating session's project association.
-        NativeBashSettings bashFixtureSettings;
-        bashFixtureSettings.workspaceResolver = &workspaceResolver;
-        // Mission 7: committed execution evidence retrieval resolves through
-        // this fixture's session store. No second evidence database exists.
-        std::shared_ptr<SessionStore> fixtureStore = store;
-        bashFixtureSettings.storeResolver = [fixtureStore](const std::string& sessionId)
-        {
-            (void)sessionId;
-            return fixtureStore;
-        };
-
-        bashCapability = std::make_unique<NativeBashCapability>(machines, bashFixtureSettings);
-
-        ProtocolError bashRegistrationError;
-
-        if (!capabilities.registerLocal("native-engine", bashCapability->declaration(),
-                                        bashCapability.get(), bashRegistrationError))
-        {
-            std::cout << "  bash registration failed: " << bashRegistrationError.describe() << '\n';
-            return false;
-        }
-
-        sourceEditCapability = std::make_unique<NativeSourceEditCapability>(machines, SourceEditSettings());
-
-        ProtocolError sourceRegistrationError;
-
-        if (!capabilities.registerLocal("native-engine", sourceEditCapability->declaration(),
-                                        sourceEditCapability.get(), sourceRegistrationError))
-        {
-            std::cout << "  source-edit registration failed: " << sourceRegistrationError.describe() << '\n';
+            std::cout << "  file capability registration failed: " << registrationError.describe() << '\n';
             return false;
         }
 
@@ -1930,7 +1877,7 @@ void checkEndToEnd()
     const std::string readArguments =
         std::string("{\\\"path\\\":\\\"") + path + "\\\"}";
 
-    server.pushScript(toolCallScript("call-write-1", "filesystem_write", writeArguments));
+    server.pushScript(toolCallScript("call-write-1", "file_write", writeArguments));
     server.pushScript(toolCallScript("call-read-1", "file_read", readArguments));
     server.pushScript(finalTextScript("The file was written and read successfully."));
 
@@ -2010,7 +1957,7 @@ void checkEndToEnd()
                 "the first inference request carries the operator direction");
 
         const std::vector<Value> second = requestMessages(bodies[1]);
-        require(hasAssistantToolCall(second, "call-write-1", "filesystem_write"),
+        require(hasAssistantToolCall(second, "call-write-1", "file_write"),
                 "the second inference request carries the model-generated write tool call");
         require(hasToolResult(second, "call-write-1"),
                 "the second inference request carries the committed write tool result with its call identity");
@@ -2062,9 +2009,9 @@ void checkMultipleCycles()
     const std::string listArguments =
         std::string("{\\\"path\\\":\\\"") + root + "\\\"}";
 
-    server.pushScript(toolCallScript("call-w", "filesystem_write", writeArguments));
-    server.pushScript(toolCallScript("call-s", "filesystem_stat", statArguments));
-    server.pushScript(toolCallScript("call-l", "filesystem_list", listArguments));
+    server.pushScript(toolCallScript("call-w", "file_write", writeArguments));
+    server.pushScript(toolCallScript("call-s", "file_stat", statArguments));
+    server.pushScript(toolCallScript("call-l", "file_list", listArguments));
     server.pushScript(finalTextScript("Three operations completed."));
 
     AgentFixture fixture;
@@ -2194,7 +2141,7 @@ void checkPauseResume()
     const std::string writeArguments =
         std::string("{\\\"path\\\":\\\"") + path + "\\\",\\\"content\\\":\\\"paused\\\"}";
 
-    server.pushScript(toolCallScript("call-p", "filesystem_write", writeArguments));
+    server.pushScript(toolCallScript("call-p", "file_write", writeArguments));
     server.pushScript(finalTextScript("Done after resume."));
 
     AgentFixture fixture;
@@ -2271,8 +2218,8 @@ void checkPendingDispositions()
     const std::string writeArguments =
         std::string("{\\\"path\\\":\\\"") + path + "\\\",\\\"content\\\":\\\"held\\\"}";
 
-    server.pushScript(toolCallScript("call-h", "filesystem_write", writeArguments));
-    server.pushScript(toolCallScript("call-h2", "filesystem_write",
+    server.pushScript(toolCallScript("call-h", "file_write", writeArguments));
+    server.pushScript(toolCallScript("call-h2", "file_write",
                                    std::string("{\\\"path\\\":\\\"") + path + "\\\",\\\"content\\\":\\\"held-two\\\"}"));
 
     AgentFixture fixture;
@@ -2434,7 +2381,7 @@ void checkCancellation()
     const std::string writeArguments =
         std::string("{\\\"path\\\":\\\"") + path + "\\\",\\\"content\\\":\\\"cancelled\\\"}";
 
-    server.pushScript(toolCallScript("call-c", "filesystem_write", writeArguments));
+    server.pushScript(toolCallScript("call-c", "file_write", writeArguments));
     server.pushScript(finalTextScript("Stopped."));
 
     AgentFixture fixture;
@@ -2571,9 +2518,9 @@ void checkMultipleSessions()
     // cycle. Session A completes fully before session B is created, so the
     // fixture server's scripted responses correspond to the right session's
     // turns and the instances remain independently registered.
-    server.pushScript(toolCallScript("call-a", "filesystem_write", writeA));
+    server.pushScript(toolCallScript("call-a", "file_write", writeA));
     server.pushScript(finalTextScript("A done."));
-    server.pushScript(toolCallScript("call-b", "filesystem_write", writeB));
+    server.pushScript(toolCallScript("call-b", "file_write", writeB));
     server.pushScript(finalTextScript("B done."));
 
     AgentFixture fixture;
@@ -2673,7 +2620,7 @@ void checkRestartRecovery()
     // exactly as an interrupted prior process would leave it.
     std::string fixtureMessage;
     const std::string payload = invocationFixturePayload(
-        "call-recover", "filesystem_write", "filesystem.write",
+        "call-recover", "file_write", "file.write",
         root + "/recovered.txt", "prior", fixtureMessage);
 
     if (payload.empty())
@@ -2682,7 +2629,7 @@ void checkRestartRecovery()
     require(!payload.empty(), "the outstanding invocation fixture was constructed and validated");
 
     require(fixture.commitRecord(sessionId, invocationId, recordToolInvocation, "assistant",
-                                 sessionId, "", "filesystem_write", payload),
+                                 sessionId, "", "file_write", payload),
             "the outstanding invocation was committed");
 
     // Phase two: a fresh loop over the same durable session. Runtime variables
@@ -2910,7 +2857,7 @@ void checkIncompleteToolCall()
 
     script.chunks.push_back(sseRecord(
         "{\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call-trunc\","
-        "\"function\":{\"name\":\"filesystem_write\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}"));
+        "\"function\":{\"name\":\"file_write\",\"arguments\":\"{\\\"path\\\":\"}}]}}]}"));
     script.chunks.push_back(sseRecord("{\"choices\":[{\"finish_reason\":\"length\"}]}"));
     script.chunks.push_back(sseRecord("[DONE]"));
 
@@ -2961,7 +2908,7 @@ void checkIncompleteToolCall()
         require(payload.find("not complete or well-formed JSON") != std::string::npos,
                 "the failure reason is committed with the call");
         require(payload.find("\"callId\":\"call-trunc\"") != std::string::npos &&
-                payload.find("\"functionName\":\"filesystem_write\"") != std::string::npos,
+                payload.find("\"functionName\":\"file_write\"") != std::string::npos,
                 "the call identity is preserved in the record");
         require(payload.find("availableArguments") != std::string::npos &&
                 payload.find("{\\\"path\\\":") != std::string::npos,
@@ -3222,8 +3169,8 @@ void checkMultipleInvocationsSettleBeforeNextRequest()
     argumentsB.setMember("content", Value::text("pair b"));
 
     server.pushScript(multiToolCallScript(
-        { ScriptedToolCall{ "call-pair-a", "filesystem_write", argumentsA.serialize() },
-          ScriptedToolCall{ "call-pair-b", "filesystem_write", argumentsB.serialize() } }));
+        { ScriptedToolCall{ "call-pair-a", "file_write", argumentsA.serialize() },
+          ScriptedToolCall{ "call-pair-b", "file_write", argumentsB.serialize() } }));
     server.pushScript(finalTextScript("Both writes completed."));
 
     AgentFixture fixture;
@@ -3485,7 +3432,7 @@ void checkSupervisoryInstructionReachesNextRequest()
         "Supervisor direction: native file_search is the preferred mechanism for "
         "source discovery.";
 
-    server.pushScript(toolCallScript("call-supervised", "filesystem_write", writeArguments));
+    server.pushScript(toolCallScript("call-supervised", "file_write", writeArguments));
     server.pushScript(finalTextScript("Instruction acknowledged."));
 
     AgentFixture fixture;
@@ -3871,7 +3818,7 @@ void checkRecoveryCycle()
     const std::string invocationId = sessionId + ":tool:0";
     std::string fixtureMessage;
     const std::string payload = invocationFixturePayload(
-        "call-recover", "filesystem_write", "filesystem.write",
+        "call-recover", "file_write", "file.write",
         root + "/recovered-cycle.txt", "prior", fixtureMessage);
 
     if (payload.empty())
@@ -3880,7 +3827,7 @@ void checkRecoveryCycle()
     require(!payload.empty(), "the outstanding invocation fixture was constructed and validated");
 
     require(fixture.commitRecord(sessionId, invocationId, recordToolInvocation, "assistant",
-                                 sessionId, "", "filesystem_write", payload),
+                                 sessionId, "", "file_write", payload),
             "the outstanding invocation was committed");
 
     // Phase two: a fresh loop recovers the outstanding work autonomously and
@@ -5370,19 +5317,19 @@ void checkLegacySessionRouting()
 }
 
 // ---------------------------------------------------------------------------
-// Mission 11.9: the autonomous native agent cycle over the model-facing tool
-// catalog. The real AgentLoop dispatches model-generated source operations
-// through the registered native source-editing capability: create a real source
+// Mission 8: the autonomous native agent cycle over the model-facing tool
+// catalog. The real AgentLoop dispatches model-generated file operations
+// through the consolidated native file capability: create a real source
 // file, edit it against a fingerprint, read it back, with correct result
 // delivery and WAS commitment. No VS Code instance is connected or required,
 // and the engine's process working directory is never consulted.
 // ---------------------------------------------------------------------------
 
-void checkSourceEditCycle()
+void checkFileEditCycle()
 {
-    std::cout << "agent-loop-source-edit-cycle\n";
+    std::cout << "agent-loop-file-edit-cycle\n";
 
-    const std::string root = scratchRoot("source-edit-cycle");
+    const std::string root = scratchRoot("file-edit-cycle");
     cleanup(root);
 
     FixtureHttpServer server;
@@ -5422,9 +5369,9 @@ void checkSourceEditCycle()
     Value readArguments = Value::object();
     readArguments.setMember("path", Value::text(path));
 
-    server.pushScript(toolCallFixtureScript("call-create-1", "source_create",
+    server.pushScript(toolCallFixtureScript("call-create-1", "file_write",
                                            createArguments.serialize()));
-    server.pushScript(toolCallFixtureScript("call-edit-1", "source_edit",
+    server.pushScript(toolCallFixtureScript("call-edit-1", "file_edit",
                                            editArguments.serialize()));
     server.pushScript(toolCallFixtureScript("call-read-1", "file_read",
                                            readArguments.serialize()));
@@ -5434,7 +5381,7 @@ void checkSourceEditCycle()
 
     require(fixture.assemble(server, root), "the fixture engine assembled");
 
-    const std::string sessionId = "mission-11-9-source-edit";
+    const std::string sessionId = "mission-8-file-edit";
 
     require(fixture.createSession(sessionId), "the session was created");
 
@@ -5460,7 +5407,7 @@ void checkSourceEditCycle()
                    static_cast<StateValue>(loop->currentState()) == loop::WAIT;
         }, 60000);
 
-    require(reachedWaiting, "the autonomous source-editing cycle completed and the loop returned to waiting");
+    require(reachedWaiting, "the autonomous file-editing cycle completed and the loop returned to waiting");
 
     if (!reachedWaiting)
     {
@@ -5537,12 +5484,12 @@ void checkSourceEditCycle()
     if (bodies.size() == 4)
     {
         const std::vector<Value> second = requestMessages(bodies[1]);
-        require(hasAssistantToolCall(second, "call-create-1", "source_create") &&
+        require(hasAssistantToolCall(second, "call-create-1", "file_write") &&
                 hasToolResult(second, "call-create-1"),
                 "the second request carries the create call and its committed result");
 
         const std::vector<Value> third = requestMessages(bodies[2]);
-        require(hasAssistantToolCall(third, "call-edit-1", "source_edit") &&
+        require(hasAssistantToolCall(third, "call-edit-1", "file_edit") &&
                 hasToolResult(third, "call-edit-1"),
                 "the third request carries the edit call and its committed result");
 
@@ -6716,8 +6663,8 @@ int main(int argc, char** argv)
         checkProjectCapabilityRouting();
     else if (check == "agent-loop-legacy-session-routing")
         checkLegacySessionRouting();
-    else if (check == "agent-loop-source-edit-cycle")
-        checkSourceEditCycle();
+    else if (check == "agent-loop-file-edit-cycle")
+        checkFileEditCycle();
     else if (check == "agent-loop-tool-repetition-interception")
         checkToolRepetitionInterception();
     else if (check == "agent-loop-tool-repetition-interleaved")

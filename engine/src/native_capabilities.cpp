@@ -1,8 +1,11 @@
 //
-// Native filesystem capability implementation.
+// Native file capability implementation (Mission 8 consolidation).
 //
-// Standard C++ and operating-system facilities are used directly. No VS Code file-operation
-// restriction is reproduced here: the operating system and this capability's own explicit
+// The consolidated file-manipulation capability (write, edit, append, delete, move,
+// copy, list, stat), the one authoritative file-reading capability (Mission 3) and
+// the one authoritative file-search capability (Mission 4) live here. Standard C++
+// and operating-system facilities are used directly. No VS Code file-operation
+// restriction is reproduced: the operating system and each capability's own explicit
 // resource boundaries apply. Every actual operating-system result is returned, including a
 // genuine failure, and a nonexistent file is reported as such rather than accommodated.
 //
@@ -93,13 +96,6 @@ protocol::ProtocolError failure(protocol::ProtocolFailure kind, const std::strin
     return error;
 }
 
-// A monotonic stream identity, allocated by this implementation and never reused.
-std::atomic<std::uint64_t> streamSequence{ 0 };
-
-std::string nextStreamId()
-{
-    return "filesystem-stream-" + std::to_string(streamSequence.fetch_add(1));
-}
 
 std::int64_t integerArgument(const protocol::Value& arguments, const std::string& name, std::int64_t fallback)
 {
@@ -190,30 +186,48 @@ std::size_t boundedRequest(std::int64_t requested, std::size_t maximum)
 
 }
 
-FilesystemOperation filesystemOperationFromName(std::string_view name)
+FileOperation fileOperationFromName(std::string_view name)
 {
     if (name == "write")
-        return FilesystemOperation::Write;
+        return FileOperation::Write;
+
+    if (name == "edit")
+        return FileOperation::Edit;
+
+    if (name == "append")
+        return FileOperation::Append;
 
     if (name == "delete")
-        return FilesystemOperation::Delete;
+        return FileOperation::Delete;
+
+    if (name == "move")
+        return FileOperation::Move;
+
+    if (name == "copy")
+        return FileOperation::Copy;
 
     if (name == "list")
-        return FilesystemOperation::List;
+        return FileOperation::List;
 
     if (name == "stat")
-        return FilesystemOperation::Stat;
+        return FileOperation::Stat;
 
-    return FilesystemOperation::Unknown;
+    return FileOperation::Unknown;
 }
 
-bool NativeCapabilitySettings::validate(std::string& message) const
+bool FileManipulationSettings::validate(std::string& message) const
 {
     message.clear();
 
     if (maximumReadBytes == 0 || maximumWriteBytes == 0 || maximumListEntries == 0)
     {
-        message = "a filesystem boundary must be positive";
+        message = "a file-manipulation boundary must be positive";
+        return false;
+    }
+
+    if (maximumEdits == 0)
+    {
+        message = "the edit bound must be positive";
         return false;
     }
 
@@ -238,824 +252,6 @@ bool NativeCapabilitySettings::validate(std::string& message) const
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// One filesystem execution
-// ---------------------------------------------------------------------------
-
-FilesystemWorker::FilesystemWorker(const StateMachineList& machines,
-                                   NativeCapabilitySettings settings,
-                                   NativeFilesystemCapability* owner,
-                                   FilesystemOperation operation,
-                                   std::string path,
-                                   protocol::Value arguments,
-                                   std::string correlationId,
-                                   protocol::InvocationEmitter* emitter)
-    : machines_(machines),
-      settings_(std::move(settings)),
-      owner_(owner),
-      operation_(operation),
-      path_(std::move(path)),
-      arguments_(std::move(arguments)),
-      correlationId_(std::move(correlationId)),
-      emitter_(emitter),
-      bound_(settings_.maximumReadBytes)
-{
-    state = filesystem::VALIDATE;
-}
-
-FilesystemWorker::~FilesystemWorker()
-{
-    // Owned runtime resources are released here as well, so an execution that never
-    // reached settlement cannot leave a descriptor open.
-    closeFile(file_);
-}
-
-std::string FilesystemWorker::implementationName() const
-{
-    return "filesystem-execution";
-}
-
-std::string FilesystemWorker::describeState(StateValue value) const
-{
-    switch (value)
-    {
-        case filesystem::VALIDATE:
-            return "filesystem:VALIDATE";
-
-        case filesystem::EXECUTE:
-            return "filesystem:EXECUTE";
-
-        case filesystem::PROGRESS:
-            return "filesystem:PROGRESS";
-
-        case filesystem::SETTLE:
-            return "filesystem:SETTLE";
-
-        case alice::engine::system::SHUTDOWN:
-            return "system:SHUTDOWN";
-
-        case alice::engine::system::ERROR:
-            return "system:ERROR";
-
-        case alice::engine::system::FINISHED:
-            return "system:FINISHED";
-
-        default:
-            return "filesystem:unknown";
-    }
-}
-
-FilesystemOperation FilesystemWorker::operation() const
-{
-    return operation_;
-}
-
-std::string FilesystemWorker::path() const
-{
-    return path_;
-}
-
-void FilesystemWorker::requestCancellation()
-{
-    // A request, not an assertion. The execution reports what actually happened.
-    cancellationRequested_.store(true);
-}
-
-bool FilesystemWorker::cancellationRequested() const
-{
-    return cancellationRequested_.load();
-}
-
-std::size_t FilesystemWorker::incrementsEmitted() const
-{
-    return incrementsEmitted_;
-}
-
-std::size_t FilesystemWorker::bytesTransferred() const
-{
-    return transferred_;
-}
-
-bool FilesystemWorker::settled() const
-{
-    return settled_;
-}
-
-protocol::InvocationOutcome FilesystemWorker::outcome() const
-{
-    return outcome_;
-}
-
-bool FilesystemWorker::timedOut() const
-{
-    const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
-        std::chrono::steady_clock::now() - stateEnteredAt());
-
-    return elapsed >= settings_.operationTimeout;
-}
-
-void FilesystemWorker::validate()
-{
-    if (path_.empty())
-    {
-        outcome_.succeeded = false;
-        outcome_.error = failure(protocol::ProtocolFailure::InvalidArgument,
-                                 "a filesystem operation requires a path", false, true);
-
-        return;
-    }
-
-    // A relative path resolves against the engine's working directory. An absolute path
-    // is used exactly as supplied: no editor restriction is applied here.
-    if (!std::filesystem::path(path_).is_absolute() && !settings_.baseDirectory.empty())
-        path_ = (std::filesystem::path(settings_.baseDirectory) / std::filesystem::path(path_))
-                    .lexically_normal().string();
-
-    if (operation_ == FilesystemOperation::Unknown)
-    {
-        outcome_.succeeded = false;
-        outcome_.error = failure(protocol::ProtocolFailure::UnknownOperation,
-                                 "the filesystem capability does not provide this operation", false, false);
-    }
-}
-
-void FilesystemWorker::executeOperation()
-{
-    const std::string path = path_;
-
-    switch (operation_)
-    {
-        case FilesystemOperation::Write:
-        {
-            const std::string content = stringArgument(arguments_, "content", std::string());
-            const bool append = booleanArgument(arguments_, "append", false);
-
-            if (content.size() > settings_.maximumWriteBytes)
-            {
-                outcome_.succeeded = false;
-                outcome_.error = failure(protocol::ProtocolFailure::CapacityExhausted,
-                                         "the content exceeds the configured write bound of " +
-                                         std::to_string(settings_.maximumWriteBytes) + " bytes",
-                                         false,
-                                         false);
-
-                return;
-            }
-
-            file_ = std::fopen(path.c_str(), append ? "ab" : "wb");
-
-            if (file_ == nullptr)
-            {
-                outcome_.succeeded = false;
-                outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                         "the file could not be opened for writing: " + path,
-                                         false,
-                                         true);
-
-                return;
-            }
-
-            accumulated_ = content;
-            transferred_ = 0;
-            bound_ = settings_.maximumWriteBytes;
-
-            streamId_ = nextStreamId();
-            streamOpen_ = true;
-
-            if (emitter_ != nullptr)
-                emitter_->emit(streamId_, "filesystem", protocol::StreamPhase::Begin, protocol::Value::null());
-        }
-
-        break;
-
-        case FilesystemOperation::Delete:
-        {
-            std::error_code error;
-
-            const bool existed = std::filesystem::exists(path, error);
-
-            if (error)
-            {
-                outcome_.succeeded = false;
-                outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                         "the path could not be examined: " + path + " (" + error.message() + ")",
-                                         false,
-                                         true);
-
-                return;
-            }
-
-            if (!existed)
-            {
-                // A nonexistent file is a real result, reported as such rather than
-                // accommodated into a success.
-                outcome_.succeeded = false;
-                outcome_.error = failure(protocol::ProtocolFailure::NotFound,
-                                         "no such file: " + path,
-                                         false,
-                                         false);
-
-                return;
-            }
-
-            const bool removed = std::filesystem::remove(path, error);
-
-            if (!removed)
-            {
-                outcome_.succeeded = false;
-                outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                         "the file could not be deleted: " + path + " (" + error.message() + ")",
-                                         true,
-                                         true);
-
-                return;
-            }
-
-            protocol::Value result = protocol::Value::object();
-            result.setMember("path", protocol::Value::text(path));
-            result.setMember("deleted", protocol::Value::boolean(true));
-
-            outcome_.succeeded = true;
-            outcome_.resultType = "filesystem_delete";
-            outcome_.result = std::move(result);
-        }
-
-        break;
-
-        case FilesystemOperation::Stat:
-        {
-            std::error_code error;
-
-            const std::filesystem::file_status status = std::filesystem::status(path, error);
-
-            if (error || status.type() == std::filesystem::file_type::not_found)
-            {
-                outcome_.succeeded = false;
-                outcome_.error = failure(protocol::ProtocolFailure::NotFound,
-                                         "no such file: " + path,
-                                         false,
-                                         false);
-
-                return;
-            }
-
-            protocol::Value result = protocol::Value::object();
-
-            result.setMember("path", protocol::Value::text(path));
-            result.setMember("exists", protocol::Value::boolean(true));
-            result.setMember("isDirectory",
-                             protocol::Value::boolean(status.type() == std::filesystem::file_type::directory));
-            result.setMember("isRegular",
-                             protocol::Value::boolean(status.type() == std::filesystem::file_type::regular));
-
-            std::error_code symlinkError;
-            result.setMember("isSymbolicLink", protocol::Value::boolean(std::filesystem::is_symlink(path, symlinkError)));
-
-            std::uintmax_t size = 0;
-
-            std::error_code sizeError;
-
-            if (std::filesystem::is_regular_file(path, sizeError))
-                size = std::filesystem::file_size(path, sizeError);
-
-            const std::int64_t asInteger = static_cast<std::int64_t>(size);
-
-            if (protocol::integerIsExactlyRepresentable(asInteger))
-                result.setMember("sizeBytes", protocol::Value::integer(asInteger));
-
-            std::error_code timeError;
-            const auto written = std::filesystem::last_write_time(path, timeError);
-
-            if (!timeError)
-            {
-                const std::int64_t milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
-                    written.time_since_epoch()).count();
-
-                if (protocol::integerIsExactlyRepresentable(milliseconds))
-                    result.setMember("modifiedAtMs", protocol::Value::integer(milliseconds));
-            }
-
-            outcome_.succeeded = true;
-            outcome_.resultType = "filesystem_stat";
-            outcome_.result = std::move(result);
-        }
-
-        break;
-
-        case FilesystemOperation::List:
-        {
-            std::error_code error;
-
-            if (!std::filesystem::is_directory(path, error))
-            {
-                outcome_.succeeded = false;
-                outcome_.error = failure(error ? protocol::ProtocolFailure::Internal
-                                              : protocol::ProtocolFailure::NotFound,
-                                         error ? "the directory could not be examined: " + path + " (" + error.message() + ")"
-                                              : "not a directory: " + path,
-                                         false,
-                                         error ? true : false);
-
-                return;
-            }
-
-            const std::size_t bound = boundedRequest(integerArgument(arguments_, "limit",
-                                                                     static_cast<std::int64_t>(settings_.maximumListEntries)),
-                                                     settings_.maximumListEntries);
-            const std::string pattern = stringArgument(arguments_, "pattern", std::string());
-
-            protocol::Value entries = protocol::Value::array(std::vector<protocol::Value>());
-            std::size_t listed = 0;
-            std::size_t skipped = 0;
-
-            for (const std::filesystem::directory_entry& entry :
-                 std::filesystem::directory_iterator(path, error))
-            {
-                if (error)
-                    break;
-
-                const std::string name = entry.path().filename().string();
-
-                if (!pattern.empty() && name.find(pattern) == std::string::npos)
-                {
-                    ++skipped;
-                    continue;
-                }
-
-                if (listed >= bound)
-                {
-                    ++skipped;
-                    continue;
-                }
-
-                protocol::Value item = protocol::Value::object();
-                item.setMember("name", protocol::Value::text(name));
-                item.setMember("isDirectory", protocol::Value::boolean(entry.is_directory()));
-                item.setMember("isRegular", protocol::Value::boolean(entry.is_regular_file()));
-
-                std::error_code sizeError;
-                const std::uintmax_t size = entry.is_regular_file() ? entry.file_size(sizeError) : 0;
-                const std::int64_t asInteger = static_cast<std::int64_t>(size);
-
-                if (!sizeError && protocol::integerIsExactlyRepresentable(asInteger))
-                    item.setMember("sizeBytes", protocol::Value::integer(asInteger));
-
-                entries.push(std::move(item));
-                ++listed;
-            }
-
-            protocol::Value result = protocol::Value::object();
-            result.setMember("path", protocol::Value::text(path));
-            result.setMember("entries", std::move(entries));
-            result.setMember("count", protocol::Value::integer(static_cast<std::int64_t>(listed)));
-            result.setMember("skipped", protocol::Value::integer(static_cast<std::int64_t>(skipped)));
-            result.setMember("bounded", protocol::Value::boolean(skipped > 0));
-
-            outcome_.succeeded = true;
-            outcome_.resultType = "filesystem_list";
-            outcome_.result = std::move(result);
-        }
-
-        break;
-
-        default:
-        {
-            outcome_.succeeded = false;
-            outcome_.error = failure(protocol::ProtocolFailure::UnknownOperation,
-                                    "the filesystem capability does not provide this operation", false, false);
-        }
-
-        break;
-    }
-}
-
-void FilesystemWorker::progress()
-{
-    if (cancellationRequested_.load())
-    {
-        outcome_.succeeded = false;
-        outcome_.error = failure(protocol::ProtocolFailure::Cancelled,
-                                 "the filesystem execution was cancelled",
-                                 transferred_ > 0,
-                                 false);
-
-        return;
-    }
-
-    if (timedOut())
-    {
-        // The execution owns its own timeout. It reports the elapsed fact rather than
-        // inventing an outcome.
-        outcome_.succeeded = false;
-        outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                 "the filesystem execution exceeded its own timeout of " +
-                                 std::to_string(settings_.operationTimeout.count()) + " ms",
-                                 transferred_ > 0,
-                                 true);
-
-        return;
-    }
-
-    const std::size_t chunk = settings_.transferChunkBytes;
-
-    {
-        const std::size_t remaining = accumulated_.size() - transferred_;
-        const std::size_t requested = remaining < chunk ? remaining : chunk;
-
-        const std::size_t written = std::fwrite(accumulated_.data() + transferred_, 1, requested, file_);
-        transferred_ += written;
-
-        if (emitter_ != nullptr && written > 0)
-        {
-            protocol::Value increment = protocol::Value::object();
-            increment.setMember("streamId", protocol::Value::text(streamId_));
-            increment.setMember("bytes", protocol::Value::integer(static_cast<std::int64_t>(written)));
-            increment.setMember("totalBytes", protocol::Value::integer(static_cast<std::int64_t>(transferred_)));
-
-            emitter_->emit(streamId_, "filesystem", protocol::StreamPhase::Chunk, std::move(increment));
-            ++incrementsEmitted_;
-        }
-
-        // A partial write is only a failure when nothing more can be written. Otherwise
-        // the remaining bounded increment continues at the next opportunity.
-        if (ferror(file_) != 0 || (written < requested && transferred_ >= accumulated_.size()))
-        {
-            outcome_.succeeded = false;
-            outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                     "the file could not be written completely: " + path_,
-                                     transferred_ > 0,
-                                     true);
-
-            return;
-        }
-
-        // Blocking write work is progressed in bounded increments, so an incomplete
-        // transfer is not a completed result and is not settled here.
-        if (transferred_ < accumulated_.size())
-            return;
-
-
-        protocol::Value result = protocol::Value::object();
-        result.setMember("path", protocol::Value::text(path_));
-        result.setMember("bytes", protocol::Value::integer(static_cast<std::int64_t>(transferred_)));
-        result.setMember("appended", protocol::Value::boolean(booleanArgument(arguments_, "append", false)));
-        result.setMember("increments", protocol::Value::integer(static_cast<std::int64_t>(incrementsEmitted_)));
-
-        outcome_.succeeded = true;
-        outcome_.resultType = "filesystem_write";
-        outcome_.result = std::move(result);
-    }
-}
-
-void FilesystemWorker::settle(const protocol::InvocationOutcome& settled)
-{
-    if (settled_)
-        return;
-
-    settled_ = true;
-    outcome_ = settled;
-
-    // Owned runtime resources are released before the outcome is reported, so a settled
-    // execution accounts for what it owns.
-    closeFile(file_);
-
-    if (streamOpen_ && emitter_ != nullptr)
-    {
-        protocol::Value terminal = protocol::Value::object();
-        terminal.setMember("streamId", protocol::Value::text(streamId_));
-        terminal.setMember("settled", protocol::Value::boolean(settled.succeeded));
-
-        emitter_->emit(streamId_, "filesystem",
-                       settled.succeeded ? protocol::StreamPhase::End : protocol::StreamPhase::Fail,
-                       std::move(terminal));
-
-        streamOpen_ = false;
-    }
-
-    if (emitter_ != nullptr && !correlationId_.empty())
-        emitter_->settle(correlationId_, outcome_);
-
-    if (owner_ != nullptr)
-        owner_->recordExecutionSettled();
-}
-
-void FilesystemWorker::execute()
-{
-    switch (state)
-    {
-        case filesystem::VALIDATE:
-        {
-            validate();
-
-            if (!outcome_.error.isNone())
-                state = filesystem::SETTLE;
-            else
-                state = filesystem::EXECUTE;
-        }
-
-        break;
-
-        case filesystem::EXECUTE:
-        {
-            executeOperation();
-
-            // An operation that completed inside one opportunity has its result already;
-            // blocking file work continues in bounded increments.
-            if (!outcome_.error.isNone() || !outcome_.resultType.empty())
-                state = filesystem::SETTLE;
-            else
-                state = filesystem::PROGRESS;
-        }
-
-        break;
-
-        case filesystem::PROGRESS:
-        {
-            progress();
-
-            if (!outcome_.error.isNone() || !outcome_.resultType.empty())
-                state = filesystem::SETTLE;
-        }
-
-        break;
-
-        case filesystem::SETTLE:
-        {
-            settle(outcome_);
-
-            state = alice::engine::system::FINISHED;
-        }
-
-        break;
-
-        case alice::engine::system::SHUTDOWN:
-        {
-            // Shutdown does not relieve an execution of settling its responsibilities.
-            if (!settled_)
-            {
-                outcome_.succeeded = false;
-                outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                         "the filesystem execution was shut down before it settled",
-                                         transferred_ > 0,
-                                         false);
-            }
-
-            state = filesystem::SETTLE;
-        }
-
-        break;
-
-        case alice::engine::system::ERROR:
-        {
-            if (!settled_)
-            {
-                outcome_.succeeded = false;
-                outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                         "the filesystem execution entered error handling",
-                                         transferred_ > 0,
-                                         false);
-            }
-
-            state = filesystem::SETTLE;
-        }
-
-        break;
-
-        default:
-        {
-            state = alice::engine::system::ERROR;
-        }
-
-        break;
-    }
-}
-
-// ---------------------------------------------------------------------------
-// The native filesystem capability
-// ---------------------------------------------------------------------------
-
-NativeFilesystemCapability::NativeFilesystemCapability(StateMachineList& machines,
-                                                        NativeCapabilitySettings settings)
-    : machines_(machines), settings_(std::move(settings))
-{
-}
-
-const protocol::CapabilityDeclaration& NativeFilesystemCapability::declaration() const
-{
-    static const protocol::CapabilityDeclaration declared = [] {
-        protocol::CapabilityDeclaration declaration;
-
-        declaration.namespaceName = filesystemNamespace;
-        declaration.description =
-            "Native filesystem operations performed by the C++ engine against the filesystem of the "
-            "machine hosting the engine. Writing, deleting, listing and inspecting are real "
-            "operating-system operations. Reading is provided by the file capability, so no "
-            "second file reader exists here. No editor file-operation restriction is applied.";
-        declaration.origin = nativeHostingOrigin;
-
-        declaration.operations.push_back(operation(
-            "write",
-            "Write content to a file, creating it when absent, in bounded increments.",
-            "filesystem_write",
-            {
-                parameter("path", "string", "The path to write.", true),
-                parameter("content", "string", "The content to write. Unicode is preserved exactly.", true),
-                parameter("append", "boolean", "Append instead of replacing.", false, false)
-            },
-            true));
-
-        declaration.operations.push_back(operation(
-            "delete",
-            "Delete a file. A nonexistent file is reported as such rather than accommodated.",
-            "filesystem_delete",
-            {
-                parameter("path", "string", "The path to delete.", true)
-            },
-            false));
-
-        declaration.operations.push_back(operation(
-            "list",
-            "List the entries of a directory, bounded by the requested and configured limits.",
-            "filesystem_list",
-            {
-                parameter("path", "string", "The directory to list.", true),
-                parameter("pattern", "string", "A substring each entry name must contain.", false, false),
-                parameter("limit", "integer", "The maximum number of entries to report.", false, false)
-            },
-            false));
-
-        declaration.operations.push_back(operation(
-            "stat",
-            "Inspect a path: existence, kind, size and last modification.",
-            "filesystem_stat",
-            {
-                parameter("path", "string", "The path to inspect.", true)
-            },
-            false));
-
-        return declaration;
-    }();
-
-    return declared;
-}
-
-std::size_t NativeFilesystemCapability::invocationCount() const
-{
-    return invocationCount_;
-}
-
-std::size_t NativeFilesystemCapability::spawnedExecutionCount() const
-{
-    return spawnedExecutionCount_;
-}
-
-std::size_t NativeFilesystemCapability::settledExecutionCount() const
-{
-    return settledExecutionCount_;
-}
-
-std::size_t NativeFilesystemCapability::refusedExecutionCount() const
-{
-    return refusedExecutionCount_;
-}
-
-std::size_t NativeFilesystemCapability::cancelledExecutionCount() const
-{
-    return cancelledExecutionCount_;
-}
-
-std::size_t NativeFilesystemCapability::deferredRefusalCount() const
-{
-    return deferredRefusalCount_;
-}
-
-std::size_t NativeFilesystemCapability::maximumConcurrentExecutions() const
-{
-    return settings_.maximumConcurrentWorkers;
-}
-
-void NativeFilesystemCapability::recordExecutionSettled()
-{
-    if (inFlight_ > 0)
-        --inFlight_;
-
-    ++settledExecutionCount_;
-}
-
-protocol::InvocationOutcome NativeFilesystemCapability::invoke(const protocol::InvocationRequest& request,
-                                                               protocol::ProtocolError& error)
-{
-    error = protocol::ProtocolError();
-
-    ++invocationCount_;
-
-    std::string message;
-
-    if (!settings_.validate(message))
-    {
-        ++refusedExecutionCount_;
-
-        return refusal(error, protocol::ProtocolFailure::Internal, message, false, false);
-    }
-
-    // The operation is dispatched on its own name within the namespace, so one registration
-    // serves every operation and no separate protocol path exists per operation.
-    const std::string suffix = request.operation.size() > std::string(filesystemNamespace).size() + 1
-                                ? request.operation.substr(std::string(filesystemNamespace).size() + 1)
-                                : std::string();
-
-    const FilesystemOperation operation = filesystemOperationFromName(suffix);
-
-    if (operation == FilesystemOperation::Unknown)
-    {
-        ++refusedExecutionCount_;
-
-        return refusal(error, protocol::ProtocolFailure::UnknownOperation,
-                        "the filesystem capability does not provide " + request.operation, false, false);
-    }
-
-    const std::string path = stringArgument(request.arguments, "path", std::string());
-
-    // The explicit concurrency boundary. An execution beyond it is refused explicitly
-    // rather than accommodated, and nothing is invented about it.
-    if (inFlight_ >= settings_.maximumConcurrentWorkers)
-    {
-        ++refusedExecutionCount_;
-
-        return refusal(error, protocol::ProtocolFailure::CapacityExhausted,
-                        "the concurrent filesystem execution bound of " +
-                        std::to_string(settings_.maximumConcurrentWorkers) + " is exhausted",
-                        false, true);
-    }
-
-    if (request.emitter == nullptr)
-    {
-        // Without an emitter there is nowhere to report the outcome, so the invocation is
-        // refused explicitly rather than executed with an unreportable result.
-        ++refusedExecutionCount_;
-
-        return refusal(error, protocol::ProtocolFailure::Internal,
-                        "this invocation provides no emitter to settle its outcome", false, false);
-    }
-
-    if (request.correlationId.empty())
-    {
-        ++refusedExecutionCount_;
-
-        return refusal(error, protocol::ProtocolFailure::InvalidMessage,
-                        "this invocation carries no correlation identity to settle", false, false);
-    }
-
-    // The identity is claimed before any execution is admitted, so an execution can never
-    // exist whose outcome has no correlated destination. A weak reference cell lets a
-    // cancellation request reach the execution without this capability owning it.
-    auto workerReference = std::make_shared<std::weak_ptr<FilesystemWorker>>();
-
-    if (!request.emitter->defer(request.correlationId, [workerReference] {
-            const std::shared_ptr<FilesystemWorker> execution = workerReference->lock();
-
-            if (execution != nullptr)
-                execution->requestCancellation();
-        }))
-    {
-        ++deferredRefusalCount_;
-
-        return refusal(error, protocol::ProtocolFailure::CapacityExhausted,
-                        "the deferred settlement capacity is exhausted", false, true);
-    }
-
-    // Workspace-relative paths resolve against the originating session's
-    // project workspace when the association resolves (Mission 11.7, §5). An
-    // absolute path is used exactly as supplied; baseDirectory remains the
-    // fallback for an invocation without a resolved association.
-    NativeCapabilitySettings workerSettings = settings_;
-
-    if (settings_.workspaceResolver != nullptr && !request.sessionId.empty())
-    {
-        const projects::WorkspaceResolution resolution =
-            settings_.workspaceResolver->resolve(request.sessionId);
-
-        if (resolution.resolved)
-            workerSettings.baseDirectory = resolution.workspaceRoot;
-    }
-
-    // One independent execution per invocation. It owns its own progression, timing,
-    // result and cleanup, and it settles this identity when it finishes.
-    const std::shared_ptr<FilesystemWorker> worker = machines_.create<FilesystemWorker>(
-        machines_, workerSettings, this, operation, path, request.arguments,
-        request.correlationId, request.emitter);
-
-    *workerReference = worker;
-
-    ++spawnedExecutionCount_;
-    ++inFlight_;
-
-    protocol::InvocationOutcome outcome;
-
-    outcome.deferred = true;
-
-    return outcome;
-}
 // ---------------------------------------------------------------------------
 // The native bash capability implementation (Mission 7, Stage 2).
 //
@@ -2531,7 +1727,7 @@ protocol::InvocationOutcome NativeBashCapability::outputGrep(const protocol::Inv
 
 
 // ---------------------------------------------------------------------------
-// Native source-editing capability implementation (Mission 11.9).
+// Native file-manipulation shared primitives (Mission 8 consolidation).
 //
 // The edit semantics ported from the legacy implementation are preserved:
 // fingerprint verification before planning, per-operation validation with
@@ -2639,59 +1835,6 @@ bool verifyContentFingerprint(const std::string& bytes, const std::string& finge
     return contentFingerprint(bytes) == "sha256:" + lowered;
 }
 
-SourceOperation sourceOperationFromName(std::string_view name)
-{
-    if (name == "create")
-        return SourceOperation::Create;
-
-    if (name == "append")
-        return SourceOperation::Append;
-
-    if (name == "replace")
-        return SourceOperation::Replace;
-
-    if (name == "edit")
-        return SourceOperation::Edit;
-
-    return SourceOperation::Unknown;
-}
-
-bool SourceEditSettings::validate(std::string& message) const
-{
-    message.clear();
-
-    if (maximumReadBytes == 0 || maximumWriteBytes == 0)
-    {
-        message = "a source-editing boundary must be positive";
-        return false;
-    }
-
-    if (maximumEdits == 0)
-    {
-        message = "the edit bound must be positive";
-        return false;
-    }
-
-    if (transferChunkBytes == 0)
-    {
-        message = "the transfer increment must be positive";
-        return false;
-    }
-
-    if (maximumConcurrentWorkers == 0)
-    {
-        message = "the concurrent execution bound must be positive";
-        return false;
-    }
-
-    if (operationTimeout.count() <= 0)
-    {
-        message = "the execution timeout must be positive";
-        return false;
-    }
-
-    return true;
-}
 
 namespace
 {
@@ -3496,7 +2639,7 @@ bool writeAtomically(const std::string& path, const std::string& content, std::s
 {
     message.clear();
 
-    const std::string temporary = path + ".alice-source-edit-" +
+    const std::string temporary = path + ".alice-file-edit-" +
         std::to_string(static_cast<unsigned long>(::getpid())) + "-" +
         std::to_string(temporarySequence.fetch_add(1));
 
@@ -3596,18 +2739,30 @@ protocol::ProtocolError readWholeSourceFile(const std::string& path, std::size_t
 }
 
 // ---------------------------------------------------------------------------
-// One source-editing execution
+// The consolidated native file-manipulation execution (Mission 8)
+//
+// One independent execution state machine per invocation, serving the write,
+// edit, append, delete, move, copy, list and stat operations of the file
+// namespace. It owns its identity, state, timing, result and cleanup. Fingerprint-
+// guarded operations verify the whole-document fingerprint established by
+// file.read against the canonical path; a stale fingerprint is recovered through
+// one SQL EXISTS query on the committed WAS records when it was previously
+// issued for the same session and canonical path, with an explicit warning, and
+// is otherwise refused. Every committed change is atomic: the complete content
+// is written to a temporary file in the target's own directory, synchronised and
+// renamed over the target, so a failure before the rename leaves the target
+// untouched and nothing is partially modified.
 // ---------------------------------------------------------------------------
 
-SourceEditWorker::SourceEditWorker(const StateMachineList& machines,
-                                   SourceEditSettings settings,
-                                   NativeSourceEditCapability* owner,
-                                   SourceOperation operation,
-                                   std::string path,
-                                   protocol::Value arguments,
-                                   std::string correlationId,
-                                   protocol::InvocationEmitter* emitter,
-                                   std::string sessionId)
+FileManipulationWorker::FileManipulationWorker(const StateMachineList& machines,
+                                               FileManipulationSettings settings,
+                                               NativeFileManipulationCapability* owner,
+                                               FileOperation operation,
+                                               std::string path,
+                                               protocol::Value arguments,
+                                               std::string correlationId,
+                                               protocol::InvocationEmitter* emitter,
+                                               std::string sessionId)
     : machines_(machines),
       settings_(std::move(settings)),
       owner_(owner),
@@ -3618,31 +2773,31 @@ SourceEditWorker::SourceEditWorker(const StateMachineList& machines,
       emitter_(emitter),
       sessionId_(std::move(sessionId))
 {
-    state = sourceEdit::VALIDATE;
+    state = fileManipulation::VALIDATE;
 }
 
-SourceEditWorker::~SourceEditWorker() = default;
+FileManipulationWorker::~FileManipulationWorker() = default;
 
-std::string SourceEditWorker::implementationName() const
+std::string FileManipulationWorker::implementationName() const
 {
-    return "source-edit-execution";
+    return "file-manipulation-execution";
 }
 
-std::string SourceEditWorker::describeState(StateValue value) const
+std::string FileManipulationWorker::describeState(StateValue value) const
 {
     switch (value)
     {
-        case sourceEdit::VALIDATE:
-            return "source:VALIDATE";
+        case fileManipulation::VALIDATE:
+            return "file:VALIDATE";
 
-        case sourceEdit::EXECUTE:
-            return "source:EXECUTE";
+        case fileManipulation::EXECUTE:
+            return "file:EXECUTE";
 
-        case sourceEdit::STALE_CHECK:
-            return "source:STALE_CHECK";
+        case fileManipulation::STALE_CHECK:
+            return "file:STALE_CHECK";
 
-        case sourceEdit::SETTLE:
-            return "source:SETTLE";
+        case fileManipulation::SETTLE:
+            return "file:SETTLE";
 
         case alice::engine::system::SHUTDOWN:
             return "system:SHUTDOWN";
@@ -3654,42 +2809,42 @@ std::string SourceEditWorker::describeState(StateValue value) const
             return "system:FINISHED";
 
         default:
-            return "source:unknown";
+            return "file:unknown";
     }
 }
 
-SourceOperation SourceEditWorker::operation() const
+FileOperation FileManipulationWorker::operation() const
 {
     return operation_;
 }
 
-std::string SourceEditWorker::path() const
+std::string FileManipulationWorker::path() const
 {
     return path_;
 }
 
-void SourceEditWorker::requestCancellation()
+void FileManipulationWorker::requestCancellation()
 {
     // A request, not an assertion. The execution reports what actually happened.
     cancellationRequested_.store(true);
 }
 
-bool SourceEditWorker::cancellationRequested() const
+bool FileManipulationWorker::cancellationRequested() const
 {
     return cancellationRequested_.load();
 }
 
-bool SourceEditWorker::settled() const
+bool FileManipulationWorker::settled() const
 {
     return settled_;
 }
 
-protocol::InvocationOutcome SourceEditWorker::outcome() const
+protocol::InvocationOutcome FileManipulationWorker::outcome() const
 {
     return outcome_;
 }
 
-bool SourceEditWorker::timedOut() const
+bool FileManipulationWorker::timedOut() const
 {
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - enteredAt_);
@@ -3697,13 +2852,13 @@ bool SourceEditWorker::timedOut() const
     return elapsed >= settings_.operationTimeout;
 }
 
-void SourceEditWorker::validate()
+void FileManipulationWorker::validate()
 {
     if (path_.empty())
     {
         outcome_.succeeded = false;
         outcome_.error = failure(protocol::ProtocolFailure::InvalidArgument,
-                                 "a source operation requires a path", false, true);
+                                 "a file operation requires a path", false, true);
         return;
     }
 
@@ -3714,223 +2869,133 @@ void SourceEditWorker::validate()
                     .lexically_normal().string();
 }
 
-void SourceEditWorker::executeCreate()
+void FileManipulationWorker::executeOperation()
+{
+    switch (operation_)
+    {
+        case FileOperation::Write:
+            executeWrite();
+            break;
+
+        case FileOperation::Edit:
+            executeEdit();
+            break;
+
+        case FileOperation::Append:
+            executeAppend();
+            break;
+
+        case FileOperation::Delete:
+            executeDelete();
+            break;
+
+        case FileOperation::Move:
+            executeMove();
+            break;
+
+        case FileOperation::Copy:
+            executeCopy();
+            break;
+
+        case FileOperation::List:
+            executeList();
+            break;
+
+        case FileOperation::Stat:
+            executeStat();
+            break;
+
+        default:
+            outcome_.succeeded = false;
+            outcome_.error = failure(protocol::ProtocolFailure::UnknownOperation,
+                                     "the file capability does not provide this operation",
+                                     false, false);
+    }
+}
+
+// The whole-file creation and replacement operation. An absent file is created
+// directly; an existing file is replaced only against its verified fingerprint.
+// The superseded create-or-refuse and fingerprint-guarded replace semantics are
+// reconciled into this one authoritative operation.
+void FileManipulationWorker::executeWrite()
 {
     std::error_code existenceError;
 
-    if (std::filesystem::exists(path_, existenceError))
+    // A guarded replacement names a fingerprint, so it applies only to an
+    // existing file: an absent file is reported as such rather than created
+    // behind a fingerprint that names no document.
+    const bool guardedReplacement = !stringArgument(arguments_, "expected_hash", std::string()).empty();
+
+    if (!std::filesystem::exists(path_, existenceError))
     {
-        // Creation of an existing file is refused with explicit replacement
-        // semantics: deletion is never a prerequisite for replacing contents.
-        outcome_.succeeded = false;
-        outcome_.error = failure(protocol::ProtocolFailure::InvalidArgument,
-                                 "the file already exists: " + path_ +
-                                 "; replacement is explicit: use source.replace with the fingerprint"
-                                 " from file.read, or apply source.edit. Deletion is not required.",
-                                 false, false);
+        if (guardedReplacement)
+        {
+            outcome_.succeeded = false;
+            outcome_.error = failure(protocol::ProtocolFailure::NotFound,
+                                     "no such file: " + path_ +
+                                     "; use file.write without expected_hash to create it",
+                                     false, false);
+            return;
+        }
+        const std::string content = stringArgument(arguments_, "content", std::string());
+
+        if (content.size() > settings_.maximumWriteBytes)
+        {
+            outcome_.succeeded = false;
+            outcome_.error = failure(protocol::ProtocolFailure::CapacityExhausted,
+                                     "the content exceeds the configured write bound of " +
+                                     std::to_string(settings_.maximumWriteBytes) + " bytes",
+                                     false, false);
+            return;
+        }
+
+        std::string message;
+
+        if (!writeAtomically(path_, content, message))
+        {
+            outcome_.succeeded = false;
+            outcome_.error = failure(protocol::ProtocolFailure::Internal,
+                                     "the file could not be created: " + message, false, true);
+            return;
+        }
+
+        const SourceDocument document = splitSourceDocument(content);
+
+        protocol::Value result = protocol::Value::object();
+        result.setMember("path", protocol::Value::text(path_));
+        result.setMember("bytes", protocol::Value::integer(static_cast<std::int64_t>(content.size())));
+        result.setMember("content_hash", protocol::Value::text(contentFingerprint(content)));
+        result.setMember("total_lines", protocol::Value::integer(static_cast<std::int64_t>(document.lines.size())));
+        result.setMember("created", protocol::Value::boolean(true));
+        result.setMember("atomic", protocol::Value::boolean(true));
+
+        outcome_.succeeded = true;
+        outcome_.resultType = "file_write";
+        outcome_.result = std::move(result);
         return;
     }
 
-    const std::string content = stringArgument(arguments_, "content", std::string());
-
-    if (content.size() > settings_.maximumWriteBytes)
-    {
-        outcome_.succeeded = false;
-        outcome_.error = failure(protocol::ProtocolFailure::CapacityExhausted,
-                                 "the content exceeds the configured write bound of " +
-                                 std::to_string(settings_.maximumWriteBytes) + " bytes",
-                                 false, false);
-        return;
-    }
-
-    std::string message;
-
-    if (!writeAtomically(path_, content, message))
-    {
-        outcome_.succeeded = false;
-        outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                 "the file could not be created: " + message, false, true);
-        return;
-    }
-
-    const SourceDocument document = splitSourceDocument(content);
-
-    protocol::Value result = protocol::Value::object();
-    result.setMember("path", protocol::Value::text(path_));
-    result.setMember("bytes", protocol::Value::integer(static_cast<std::int64_t>(content.size())));
-    result.setMember("content_hash", protocol::Value::text(contentFingerprint(content)));
-    result.setMember("total_lines", protocol::Value::integer(static_cast<std::int64_t>(document.lines.size())));
-    result.setMember("created", protocol::Value::boolean(true));
-
-    outcome_.succeeded = true;
-    outcome_.resultType = "source_create";
-    outcome_.result = std::move(result);
-}
-
-// Mission 20: the shared stale-fingerprint resolution for the mutating
-// operations. When the supplied fingerprint matches, the operation proceeds
-// normally and no history query happens. When it is stale, one SQL EXISTS query
-// against the committed WAS records establishes whether the fingerprint was
-// previously issued by a successful native source operation for the same
-// session, project and canonical file path. A match proceeds against the
-// current file with the warning; no match retains the existing refusal.
-void SourceEditWorker::resolveFingerprint(const std::string& expected, const std::string& text)
-{
-    std::string detail;
-    const FingerprintVerdict verdict = resolveExpectedFingerprint(expected, text, detail);
-
-    if (verdict == FingerprintVerdict::Match)
-    {
-        staleCheckPending_ = false;
-        staleWarning_.clear();
-        return;
-    }
-
-    if (verdict == FingerprintVerdict::Missing || verdict == FingerprintVerdict::Unusable)
-    {
-        outcome_.succeeded = false;
-        outcome_.error = expectedHashRefusal(verdict, detail);
-        return;
-    }
-
-    // Stale: the committed-history EXISTS recovery runs when a store and a
-    // session identity are available; otherwise the existing refusal stands.
-    std::shared_ptr<session::SessionStore> store;
-
-    if (settings_.sessionStoreResolver != nullptr && !sessionId_.empty())
-        store = settings_.sessionStoreResolver(sessionId_);
-
-    if (store == nullptr)
-    {
-        outcome_.succeeded = false;
-        outcome_.error = staleFingerprintRefusal(expected, text);
-        return;
-    }
-
-    pendingText_ = text;
-    staleStore_ = std::move(store);
-    staleOwner_ = "source-stale-" + correlationId_;
-
-    staleSubmission_ = staleStore_->fingerprintPreviouslyIssued(
-        sessionId_, expected, path_, staleOwner_);
-
-    if (!staleSubmission_.submitted())
-    {
-        outcome_.succeeded = false;
-        outcome_.error = staleFingerprintRefusal(expected, text);
-        return;
-    }
-
-    staleCheckPending_ = true;
-}
-
-// The append performed against the current text, with the warning carried when
-// the fingerprint was stale but recovered through the committed records.
-void SourceEditWorker::performAppend(const std::string& text, const std::string& warning)
-{
-    const std::string content = stringArgument(arguments_, "content", std::string());
-
-    if (content.size() > settings_.maximumWriteBytes)
-    {
-        outcome_.succeeded = false;
-        outcome_.error = failure(protocol::ProtocolFailure::CapacityExhausted,
-                                 "the content exceeds the configured write bound of " +
-                                 std::to_string(settings_.maximumWriteBytes) + " bytes",
-                                 false, false);
-        return;
-    }
-
-    // The appended content stays distinct from the existing lines: an existing
-    // document without a terminal newline is terminated first, and appended
-    // content is itself terminated so the next append starts on its own line.
-    std::string appended = content;
-
-    if (!text.empty())
-    {
-        const SourceDocument existing = splitSourceDocument(text);
-
-        if (!existing.terminated)
-            appended = documentEol(text) + appended;
-
-        if (!appended.empty() && appended.back() != '\n' && appended.back() != '\r')
-            appended += documentEol(text);
-    }
-
-    const std::string resultText = text + appended;
-
-    if (resultText.size() > settings_.maximumWriteBytes)
-    {
-        outcome_.succeeded = false;
-        outcome_.error = failure(protocol::ProtocolFailure::CapacityExhausted,
-                                 "the appended content exceeds the configured write bound of " +
-                                 std::to_string(settings_.maximumWriteBytes) + " bytes",
-                                 false, false);
-        return;
-    }
-
-    std::string message;
-
-    if (!writeAtomically(path_, resultText, message))
-    {
-        outcome_.succeeded = false;
-        outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                 "the append could not be committed: " + message, false, true);
-        return;
-    }
-
-    const SourceDocument document = splitSourceDocument(resultText);
-
-    protocol::Value result = protocol::Value::object();
-    result.setMember("path", protocol::Value::text(path_));
-    result.setMember("previous_hash", protocol::Value::text(contentFingerprint(text)));
-    result.setMember("content_hash", protocol::Value::text(contentFingerprint(resultText)));
-    result.setMember("bytes", protocol::Value::integer(static_cast<std::int64_t>(resultText.size())));
-    result.setMember("total_lines", protocol::Value::integer(static_cast<std::int64_t>(document.lines.size())));
-    result.setMember("appended", protocol::Value::boolean(true));
-    result.setMember("atomic", protocol::Value::boolean(true));
-
-    if (!warning.empty())
-        result.setMember("warning", protocol::Value::text(warning));
-
-    outcome_.succeeded = true;
-    outcome_.resultType = "source_append";
-    outcome_.result = std::move(result);
-}
-
-void SourceEditWorker::executeAppend()
-{
+    // An existing file: replacement is guarded by the whole-document fingerprint
+    // established by file.read. expected_hash is mandatory here.
     std::string text;
     protocol::ProtocolError error = readWholeSourceFile(path_, settings_.maximumReadBytes, text);
 
     if (!error.isNone())
     {
-        if (error.failure == protocol::ProtocolFailure::NotFound)
-            error.message = "no such file: " + path_ + "; use source.create to create it";
-
         outcome_.succeeded = false;
         outcome_.error = std::move(error);
         return;
     }
 
-    // expected_hash is optional for append: an absent fingerprint appends
-    // directly; a supplied one follows the same match/stale semantics.
-    const std::string expected = stringArgument(arguments_, "expected_hash", std::string());
-
-    if (expected.empty())
-    {
-        performAppend(text, std::string());
-        return;
-    }
-
-    resolveFingerprint(expected, text);
+    resolveFingerprint(stringArgument(arguments_, "expected_hash", std::string()), text);
 
     if (outcome_.error.isNone() && !staleCheckPending_)
-        performAppend(text, std::string());
+        performWrite(text, std::string());
 }
 
 // The whole-content replacement performed against the current text, with the
 // warning carried when the fingerprint was stale but recovered.
-void SourceEditWorker::performReplace(const std::string& text, const std::string& warning)
+void FileManipulationWorker::performWrite(const std::string& text, const std::string& warning)
 {
     const std::string content = stringArgument(arguments_, "content", std::string());
 
@@ -3969,35 +3034,69 @@ void SourceEditWorker::performReplace(const std::string& text, const std::string
         result.setMember("warning", protocol::Value::text(warning));
 
     outcome_.succeeded = true;
-    outcome_.resultType = "source_replace";
+    outcome_.resultType = "file_write";
     outcome_.result = std::move(result);
 }
 
-void SourceEditWorker::executeReplace()
+// Mission 20: the shared stale-fingerprint resolution for the mutating
+// operations. When the supplied fingerprint matches, the operation proceeds
+// normally and no history query happens. When it is stale, one SQL EXISTS query
+// against the committed WAS records establishes whether the fingerprint was
+// previously issued by a successful native file operation for the same session
+// and canonical path. A match proceeds against the current file with the
+// warning; no match retains the refusal.
+void FileManipulationWorker::resolveFingerprint(const std::string& expected, const std::string& text)
 {
-    std::string text;
-    protocol::ProtocolError error = readWholeSourceFile(path_, settings_.maximumReadBytes, text);
+    std::string detail;
+    const FingerprintVerdict verdict = resolveExpectedFingerprint(expected, text, detail);
 
-    if (!error.isNone())
+    if (verdict == FingerprintVerdict::Match)
     {
-        if (error.failure == protocol::ProtocolFailure::NotFound)
-            error.message = "no such file: " + path_ + "; use source.create to create it";
-
-        outcome_.succeeded = false;
-        outcome_.error = std::move(error);
+        staleCheckPending_ = false;
         return;
     }
 
-    resolveFingerprint(stringArgument(arguments_, "expected_hash", std::string()), text);
+    if (verdict == FingerprintVerdict::Missing || verdict == FingerprintVerdict::Unusable)
+    {
+        outcome_.succeeded = false;
+        outcome_.error = expectedHashRefusal(verdict, detail);
+        return;
+    }
 
-    // A matching fingerprint proceeds normally; no history query happens.
-    if (outcome_.error.isNone() && !staleCheckPending_)
-        performReplace(text, std::string());
+    // Stale: the committed-history EXISTS recovery runs when a store and a
+    // session identity are available; otherwise the refusal stands.
+    std::shared_ptr<session::SessionStore> store;
+
+    if (settings_.sessionStoreResolver != nullptr && !sessionId_.empty())
+        store = settings_.sessionStoreResolver(sessionId_);
+
+    if (store == nullptr)
+    {
+        outcome_.succeeded = false;
+        outcome_.error = staleFingerprintRefusal(expected, text);
+        return;
+    }
+
+    pendingText_ = text;
+    staleStore_ = std::move(store);
+    staleOwner_ = "file-stale-" + correlationId_;
+
+    staleSubmission_ = staleStore_->fingerprintPreviouslyIssued(
+        sessionId_, expected, path_, staleOwner_);
+
+    if (!staleSubmission_.submitted())
+    {
+        outcome_.succeeded = false;
+        outcome_.error = staleFingerprintRefusal(expected, text);
+        return;
+    }
+
+    staleCheckPending_ = true;
 }
 
 // The coordinated edit performed against the current text, with the warning
 // carried when the fingerprint was stale but recovered.
-void SourceEditWorker::performEdit(const std::string& text, const std::string& warning)
+void FileManipulationWorker::performEdit(const std::string& text, const std::string& warning)
 {
     const protocol::Value* editsValue = arguments_.member("edits");
 
@@ -4101,11 +3200,11 @@ void SourceEditWorker::performEdit(const std::string& text, const std::string& w
         result.setMember("warning", protocol::Value::text(warning));
 
     outcome_.succeeded = true;
-    outcome_.resultType = "source_edit";
+    outcome_.resultType = "file_edit";
     outcome_.result = std::move(result);
 }
 
-void SourceEditWorker::executeEdit()
+void FileManipulationWorker::executeEdit()
 {
     std::string text;
     protocol::ProtocolError error = readWholeSourceFile(path_, settings_.maximumReadBytes, text);
@@ -4113,7 +3212,7 @@ void SourceEditWorker::executeEdit()
     if (!error.isNone())
     {
         if (error.failure == protocol::ProtocolFailure::NotFound)
-            error.message = "no such file: " + path_ + "; use source.create to create it";
+            error.message = "no such file: " + path_ + "; use file.write to create it";
 
         outcome_.succeeded = false;
         outcome_.error = std::move(error);
@@ -4122,39 +3221,409 @@ void SourceEditWorker::executeEdit()
 
     resolveFingerprint(stringArgument(arguments_, "expected_hash", std::string()), text);
 
-    // A matching fingerprint proceeds normally; no history query happens.
     if (outcome_.error.isNone() && !staleCheckPending_)
         performEdit(text, std::string());
 }
-void SourceEditWorker::executeOperation()
+
+// The append performed against the current text, with the warning carried when
+// the fingerprint was stale but recovered.
+void FileManipulationWorker::performAppend(const std::string& text, const std::string& warning)
 {
-    switch (operation_)
+    const std::string content = stringArgument(arguments_, "content", std::string());
+
+    if (content.size() > settings_.maximumWriteBytes)
     {
-        case SourceOperation::Create:
-            executeCreate();
-            break;
-
-        case SourceOperation::Append:
-            executeAppend();
-            break;
-
-        case SourceOperation::Replace:
-            executeReplace();
-            break;
-
-        case SourceOperation::Edit:
-            executeEdit();
-            break;
-
-        default:
-            outcome_.succeeded = false;
-            outcome_.error = failure(protocol::ProtocolFailure::UnknownOperation,
-                                    "the source capability does not provide this operation",
-                                    false, false);
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::CapacityExhausted,
+                                 "the content exceeds the configured write bound of " +
+                                 std::to_string(settings_.maximumWriteBytes) + " bytes",
+                                 false, false);
+        return;
     }
+
+    // The appended content stays distinct from the existing lines: an existing
+    // document without a terminal newline is terminated first, and appended
+    // content is itself terminated so the next append starts on its own line.
+    std::string appended = content;
+
+    if (!text.empty())
+    {
+        const SourceDocument existing = splitSourceDocument(text);
+
+        if (!existing.terminated)
+            appended = documentEol(text) + appended;
+
+        if (!appended.empty() && appended.back() != '\n' && appended.back() != '\r')
+            appended += documentEol(text);
+    }
+
+    const std::string resultText = text + appended;
+
+    if (resultText.size() > settings_.maximumWriteBytes)
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::CapacityExhausted,
+                                 "the appended content exceeds the configured write bound of " +
+                                 std::to_string(settings_.maximumWriteBytes) + " bytes",
+                                 false, false);
+        return;
+    }
+
+    std::string message;
+
+    if (!writeAtomically(path_, resultText, message))
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::Internal,
+                                 "the append could not be committed: " + message, false, true);
+        return;
+    }
+
+    const SourceDocument document = splitSourceDocument(resultText);
+
+    protocol::Value result = protocol::Value::object();
+    result.setMember("path", protocol::Value::text(path_));
+    result.setMember("previous_hash", protocol::Value::text(contentFingerprint(text)));
+    result.setMember("content_hash", protocol::Value::text(contentFingerprint(resultText)));
+    result.setMember("bytes", protocol::Value::integer(static_cast<std::int64_t>(resultText.size())));
+    result.setMember("total_lines", protocol::Value::integer(static_cast<std::int64_t>(document.lines.size())));
+    result.setMember("appended", protocol::Value::boolean(true));
+    result.setMember("atomic", protocol::Value::boolean(true));
+
+    if (!warning.empty())
+        result.setMember("warning", protocol::Value::text(warning));
+
+    outcome_.succeeded = true;
+    outcome_.resultType = "file_append";
+    outcome_.result = std::move(result);
 }
 
-void SourceEditWorker::settle(const protocol::InvocationOutcome& settledOutcome)
+void FileManipulationWorker::executeAppend()
+{
+    std::string text;
+    protocol::ProtocolError error = readWholeSourceFile(path_, settings_.maximumReadBytes, text);
+
+    if (!error.isNone())
+    {
+        if (error.failure == protocol::ProtocolFailure::NotFound)
+            error.message = "no such file: " + path_ + "; use file.write to create it";
+
+        outcome_.succeeded = false;
+        outcome_.error = std::move(error);
+        return;
+    }
+
+    // expected_hash is optional for append: an absent fingerprint appends
+    // directly; a supplied one follows the same match/stale semantics.
+    const std::string expected = stringArgument(arguments_, "expected_hash", std::string());
+
+    if (expected.empty())
+    {
+        performAppend(text, std::string());
+        return;
+    }
+
+    resolveFingerprint(expected, text);
+
+    if (outcome_.error.isNone() && !staleCheckPending_)
+        performAppend(text, std::string());
+}
+
+void FileManipulationWorker::executeDelete()
+{
+    std::error_code error;
+
+    const bool existed = std::filesystem::exists(path_, error);
+
+    if (error)
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::Internal,
+                                 "the path could not be examined: " + path_ + " (" + error.message() + ")",
+                                 false, true);
+        return;
+    }
+
+    if (!existed)
+    {
+        // A nonexistent file is a real result, reported as such rather than
+        // accommodated into a success.
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::NotFound,
+                                 "no such file: " + path_, false, false);
+        return;
+    }
+
+    const bool removed = std::filesystem::remove(path_, error);
+
+    if (!removed)
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::Internal,
+                                 "the file could not be deleted: " + path_ + " (" + error.message() + ")",
+                                 true, true);
+        return;
+    }
+
+    protocol::Value result = protocol::Value::object();
+    result.setMember("path", protocol::Value::text(path_));
+    result.setMember("deleted", protocol::Value::boolean(true));
+
+    outcome_.succeeded = true;
+    outcome_.resultType = "file_delete";
+    outcome_.result = std::move(result);
+}
+
+void FileManipulationWorker::executeMove()
+{
+    std::string destination = stringArgument(arguments_, "destination", std::string());
+
+    if (destination.empty())
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::InvalidArgument,
+                                 "move requires a destination path", false, true);
+        return;
+    }
+
+    if (!std::filesystem::path(destination).is_absolute() && !settings_.baseDirectory.empty())
+        destination = (std::filesystem::path(settings_.baseDirectory) / std::filesystem::path(destination))
+                        .lexically_normal().string();
+
+    std::error_code error;
+
+    if (!std::filesystem::exists(path_, error))
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::NotFound,
+                                 "no such file: " + path_, false, false);
+        return;
+    }
+
+    // The moved file's content is unchanged, so its whole-document fingerprint is
+    // read once to report an accurate resulting fingerprint.
+    std::string text;
+    protocol::ProtocolError readError = readWholeSourceFile(path_, settings_.maximumReadBytes, text);
+
+    if (!readError.isNone())
+    {
+        outcome_.succeeded = false;
+        outcome_.error = std::move(readError);
+        return;
+    }
+
+    std::filesystem::rename(path_, destination, error);
+    const bool moved = !error;
+
+    if (!moved)
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::Internal,
+                                 "the file could not be moved: " + path_ + " to " + destination +
+                                 " (" + error.message() + ")", true, true);
+        return;
+    }
+
+    protocol::Value result = protocol::Value::object();
+    result.setMember("path", protocol::Value::text(path_));
+    result.setMember("destination", protocol::Value::text(destination));
+    result.setMember("bytes", protocol::Value::integer(static_cast<std::int64_t>(text.size())));
+    result.setMember("content_hash", protocol::Value::text(contentFingerprint(text)));
+    result.setMember("moved", protocol::Value::boolean(true));
+
+    outcome_.succeeded = true;
+    outcome_.resultType = "file_move";
+    outcome_.result = std::move(result);
+}
+
+void FileManipulationWorker::executeCopy()
+{
+    std::string destination = stringArgument(arguments_, "destination", std::string());
+
+    if (destination.empty())
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::InvalidArgument,
+                                 "copy requires a destination path", false, true);
+        return;
+    }
+
+    if (!std::filesystem::path(destination).is_absolute() && !settings_.baseDirectory.empty())
+        destination = (std::filesystem::path(settings_.baseDirectory) / std::filesystem::path(destination))
+                        .lexically_normal().string();
+
+    std::error_code error;
+
+    if (!std::filesystem::exists(path_, error))
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::NotFound,
+                                 "no such file: " + path_, false, false);
+        return;
+    }
+
+    std::string text;
+    protocol::ProtocolError readError = readWholeSourceFile(path_, settings_.maximumReadBytes, text);
+
+    if (!readError.isNone())
+    {
+        outcome_.succeeded = false;
+        outcome_.error = std::move(readError);
+        return;
+    }
+
+    std::string message;
+
+    if (!writeAtomically(destination, text, message))
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::Internal,
+                                 "the copy could not be committed: " + message, false, true);
+        return;
+    }
+
+    protocol::Value result = protocol::Value::object();
+    result.setMember("path", protocol::Value::text(path_));
+    result.setMember("destination", protocol::Value::text(destination));
+    result.setMember("bytes", protocol::Value::integer(static_cast<std::int64_t>(text.size())));
+    result.setMember("content_hash", protocol::Value::text(contentFingerprint(text)));
+    result.setMember("copied", protocol::Value::boolean(true));
+    result.setMember("atomic", protocol::Value::boolean(true));
+
+    outcome_.succeeded = true;
+    outcome_.resultType = "file_copy";
+    outcome_.result = std::move(result);
+}
+
+void FileManipulationWorker::executeList()
+{
+    std::error_code error;
+
+    if (!std::filesystem::is_directory(path_, error))
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(error ? protocol::ProtocolFailure::Internal
+                                      : protocol::ProtocolFailure::NotFound,
+                                 error ? "the directory could not be examined: " + path_ + " (" + error.message() + ")"
+                                      : "not a directory: " + path_,
+                                 false, error ? true : false);
+        return;
+    }
+
+    const std::size_t bound = boundedRequest(integerArgument(arguments_, "limit",
+                                                            static_cast<std::int64_t>(settings_.maximumListEntries)),
+                                            settings_.maximumListEntries);
+    const std::string pattern = stringArgument(arguments_, "pattern", std::string());
+
+    protocol::Value entries = protocol::Value::array(std::vector<protocol::Value>());
+    std::size_t listed = 0;
+    std::size_t skipped = 0;
+
+    for (const std::filesystem::directory_entry& entry :
+         std::filesystem::directory_iterator(path_, error))
+    {
+        if (error)
+            break;
+
+        const std::string name = entry.path().filename().string();
+
+        if (!pattern.empty() && name.find(pattern) == std::string::npos)
+        {
+            ++skipped;
+            continue;
+        }
+
+        if (listed >= bound)
+        {
+            ++skipped;
+            continue;
+        }
+
+        protocol::Value item = protocol::Value::object();
+        item.setMember("name", protocol::Value::text(name));
+        item.setMember("isDirectory", protocol::Value::boolean(entry.is_directory()));
+        item.setMember("isRegular", protocol::Value::boolean(entry.is_regular_file()));
+
+        std::error_code sizeError;
+        const std::uintmax_t size = entry.is_regular_file() ? entry.file_size(sizeError) : 0;
+        const std::int64_t asInteger = static_cast<std::int64_t>(size);
+
+        if (!sizeError && protocol::integerIsExactlyRepresentable(asInteger))
+            item.setMember("sizeBytes", protocol::Value::integer(asInteger));
+
+        entries.push(std::move(item));
+        ++listed;
+    }
+
+    protocol::Value result = protocol::Value::object();
+    result.setMember("path", protocol::Value::text(path_));
+    result.setMember("entries", std::move(entries));
+    result.setMember("count", protocol::Value::integer(static_cast<std::int64_t>(listed)));
+    result.setMember("skipped", protocol::Value::integer(static_cast<std::int64_t>(skipped)));
+    result.setMember("bounded", protocol::Value::boolean(skipped > 0));
+
+    outcome_.succeeded = true;
+    outcome_.resultType = "file_list";
+    outcome_.result = std::move(result);
+}
+
+void FileManipulationWorker::executeStat()
+{
+    std::error_code error;
+
+    const std::filesystem::file_status status = std::filesystem::status(path_, error);
+
+    if (error || status.type() == std::filesystem::file_type::not_found)
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::NotFound,
+                                 "no such file: " + path_, false, false);
+        return;
+    }
+
+    protocol::Value result = protocol::Value::object();
+
+    result.setMember("path", protocol::Value::text(path_));
+    result.setMember("exists", protocol::Value::boolean(true));
+    result.setMember("isDirectory",
+                     protocol::Value::boolean(status.type() == std::filesystem::file_type::directory));
+    result.setMember("isRegular",
+                     protocol::Value::boolean(status.type() == std::filesystem::file_type::regular));
+
+    std::error_code symlinkError;
+    result.setMember("isSymbolicLink", protocol::Value::boolean(std::filesystem::is_symlink(path_, symlinkError)));
+
+    std::uintmax_t size = 0;
+
+    std::error_code sizeError;
+
+    // A regular file's exact size is always reported; a failing stat query
+    // leaves the member absent rather than reporting an invented zero.
+    if (status.type() == std::filesystem::file_type::regular)
+        size = std::filesystem::file_size(path_, sizeError);
+    const std::int64_t asInteger = static_cast<std::int64_t>(size);
+
+    if (protocol::integerIsExactlyRepresentable(asInteger))
+        result.setMember("sizeBytes", protocol::Value::integer(asInteger));
+
+    std::error_code timeError;
+    const auto written = std::filesystem::last_write_time(path_, timeError);
+
+    if (!timeError)
+    {
+        const std::int64_t milliseconds = std::chrono::duration_cast<std::chrono::milliseconds>(
+            written.time_since_epoch()).count();
+
+        if (protocol::integerIsExactlyRepresentable(milliseconds))
+            result.setMember("modifiedAtMs", protocol::Value::integer(milliseconds));
+    }
+
+    outcome_.succeeded = true;
+    outcome_.resultType = "file_stat";
+    outcome_.result = std::move(result);
+}
+
+void FileManipulationWorker::settle(const protocol::InvocationOutcome& settledOutcome)
 {
     if (settled_)
         return;
@@ -4169,35 +3638,35 @@ void SourceEditWorker::settle(const protocol::InvocationOutcome& settledOutcome)
         owner_->recordExecutionSettled();
 }
 
-void SourceEditWorker::execute()
+void FileManipulationWorker::execute()
 {
     switch (state)
     {
-        case sourceEdit::VALIDATE:
+        case fileManipulation::VALIDATE:
         {
             validate();
 
             if (!outcome_.error.isNone())
-                state = sourceEdit::SETTLE;
+                state = fileManipulation::SETTLE;
             else
             {
                 enteredAt_ = std::chrono::steady_clock::now();
-                state = sourceEdit::EXECUTE;
+                state = fileManipulation::EXECUTE;
             }
         }
 
         break;
 
-        case sourceEdit::EXECUTE:
+        case fileManipulation::EXECUTE:
         {
             if (cancellationRequested_.load())
             {
                 outcome_.succeeded = false;
                 outcome_.error = failure(protocol::ProtocolFailure::Cancelled,
-                                        "the source-editing execution was cancelled",
-                                        false, false);
+                                         "the file-manipulation execution was cancelled",
+                                         false, false);
 
-                state = sourceEdit::SETTLE;
+                state = fileManipulation::SETTLE;
 
                 break;
             }
@@ -4206,11 +3675,11 @@ void SourceEditWorker::execute()
             {
                 outcome_.succeeded = false;
                 outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                        "the source-editing execution exceeded its own timeout of " +
-                                        std::to_string(settings_.operationTimeout.count()) + " ms",
-                                        false, true);
+                                         "the file-manipulation execution exceeded its own timeout of " +
+                                         std::to_string(settings_.operationTimeout.count()) + " ms",
+                                         false, true);
 
-                state = sourceEdit::SETTLE;
+                state = fileManipulation::SETTLE;
 
                 break;
             }
@@ -4221,24 +3690,24 @@ void SourceEditWorker::execute()
             // outstanding moves to its own state; the execution returns
             // promptly while the query runs on the database boundary.
             if (outcome_.error.isNone() && staleCheckPending_)
-                state = sourceEdit::STALE_CHECK;
+                state = fileManipulation::STALE_CHECK;
             else
-                state = sourceEdit::SETTLE;
+                state = fileManipulation::SETTLE;
         }
 
         break;
 
-        case sourceEdit::STALE_CHECK:
+        case fileManipulation::STALE_CHECK:
         {
             if (cancellationRequested_.load())
             {
                 outcome_.succeeded = false;
                 outcome_.error = failure(protocol::ProtocolFailure::Cancelled,
-                                        "the source-editing execution was cancelled"
-                                        " while its stale fingerprint was verified",
-                                        false, false);
+                                         "the file-manipulation execution was cancelled"
+                                         " while its stale fingerprint was verified",
+                                         false, false);
 
-                state = sourceEdit::SETTLE;
+                state = fileManipulation::SETTLE;
 
                 break;
             }
@@ -4247,12 +3716,12 @@ void SourceEditWorker::execute()
             {
                 outcome_.succeeded = false;
                 outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                        "the source-editing execution exceeded its own timeout of " +
-                                        std::to_string(settings_.operationTimeout.count()) + " ms"
-                                        " while its stale fingerprint was verified",
-                                        false, true);
+                                         "the file-manipulation execution exceeded its own timeout of " +
+                                         std::to_string(settings_.operationTimeout.count()) + " ms"
+                                         " while its stale fingerprint was verified",
+                                         false, true);
 
-                state = sourceEdit::SETTLE;
+                state = fileManipulation::SETTLE;
 
                 break;
             }
@@ -4264,8 +3733,8 @@ void SourceEditWorker::execute()
             if (!staleStore_->scope()->takeCompletedFor(staleOwner_, record))
                 return;
 
-            // The query could not be performed: the existing refusal stands
-            // and is reported by its real reason.
+            // The query could not be performed: the refusal stands and is
+            // reported by its real reason.
             if (record.status != database::OperationStatus::Succeeded ||
                 staleSubmission_.outcome == nullptr || !staleSubmission_.outcome->succeeded)
             {
@@ -4273,7 +3742,7 @@ void SourceEditWorker::execute()
                 outcome_.error = staleFingerprintRefusal(
                     stringArgument(arguments_, "expected_hash", std::string()), pendingText_);
 
-                state = sourceEdit::SETTLE;
+                state = fileManipulation::SETTLE;
 
                 break;
             }
@@ -4285,47 +3754,47 @@ void SourceEditWorker::execute()
 
             if (!issued)
             {
-                // No committed record establishes prior issuance: the existing
+                // No committed record establishes prior issuance: the
                 // fingerprint refusal is retained.
                 outcome_.succeeded = false;
                 outcome_.error = staleFingerprintRefusal(
                     stringArgument(arguments_, "expected_hash", std::string()), pendingText_);
 
-                state = sourceEdit::SETTLE;
+                state = fileManipulation::SETTLE;
 
                 break;
             }
 
             // A match exists: the operation proceeds against the current file
-            // contents, subject to normal edit validation, with the warning.
+            // contents, subject to normal validation, with the warning.
             switch (operation_)
             {
-                case SourceOperation::Append:
+                case FileOperation::Write:
+                    performWrite(pendingText_, staleFingerprintWarning);
+                    break;
+
+                case FileOperation::Append:
                     performAppend(pendingText_, staleFingerprintWarning);
                     break;
 
-                case SourceOperation::Replace:
-                    performReplace(pendingText_, staleFingerprintWarning);
-                    break;
-
-                case SourceOperation::Edit:
+                case FileOperation::Edit:
                     performEdit(pendingText_, staleFingerprintWarning);
                     break;
 
                 default:
                     outcome_.succeeded = false;
                     outcome_.error = failure(protocol::ProtocolFailure::UnknownOperation,
-                                            "the source capability does not provide this operation",
-                                            false, false);
+                                             "the file capability does not provide this operation",
+                                             false, false);
                     break;
             }
 
-            state = sourceEdit::SETTLE;
+            state = fileManipulation::SETTLE;
         }
 
         break;
 
-        case sourceEdit::SETTLE:
+        case fileManipulation::SETTLE:
         {
             settle(outcome_);
 
@@ -4342,11 +3811,11 @@ void SourceEditWorker::execute()
             {
                 outcome_.succeeded = false;
                 outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                        "the source-editing execution was shut down before it settled",
-                                        false, false);
+                                         "the file-manipulation execution was shut down before it settled",
+                                         false, false);
             }
 
-            state = sourceEdit::SETTLE;
+            state = fileManipulation::SETTLE;
         }
 
         break;
@@ -4357,11 +3826,11 @@ void SourceEditWorker::execute()
             {
                 outcome_.succeeded = false;
                 outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                        "the source-editing execution entered error handling",
-                                        false, false);
+                                         "the file-manipulation execution entered error handling",
+                                         false, false);
             }
 
-            state = sourceEdit::SETTLE;
+            state = fileManipulation::SETTLE;
         }
 
         break;
@@ -4376,85 +3845,57 @@ void SourceEditWorker::execute()
 }
 
 // ---------------------------------------------------------------------------
-// The native source-editing capability
+// The consolidated native file-manipulation capability (Mission 8)
+//
+// One registration describes every file-manipulation operation, served through
+// the same universal capability contract as the file-reading and file-search
+// capabilities. Reading is deliberately absent: the one authoritative file-
+// reading implementation is the file capability's read operation, so no second
+// file reader exists here.
 // ---------------------------------------------------------------------------
 
-NativeSourceEditCapability::NativeSourceEditCapability(StateMachineList& machines,
-                                                        SourceEditSettings settings)
+NativeFileManipulationCapability::NativeFileManipulationCapability(StateMachineList& machines,
+                                                                   FileManipulationSettings settings)
     : machines_(machines), settings_(std::move(settings))
 {
 }
 
-const protocol::CapabilityDeclaration& NativeSourceEditCapability::declaration() const
+const protocol::CapabilityDeclaration& NativeFileManipulationCapability::declaration() const
 {
     static const protocol::CapabilityDeclaration declared = [] {
         protocol::CapabilityDeclaration declaration;
 
-        declaration.namespaceName = sourceNamespace;
+        declaration.namespaceName = fileNamespace;
         declaration.description =
-            "Native source editing performed by the C++ engine against the filesystem of the"
-            " machine hosting the engine. Source files are read with line numbers and whole-"
-            " document fingerprints through the file capability; files are created, appended,"
-            " replaced and edited with fingerprint-verified, atomically committed changes. Content accepts an ordinary"
-            " multiline string whose newlines, indentation and blank lines are preserved exactly"
-            " (the legacy array of complete lines stays accepted). expected_hash is the"
-            " whole-document fingerprint from file.read; a stale fingerprint is recovered"
-            " through the session's committed history when it was previously issued by a"
-            " successful source operation for the same file, with an explicit warning, and is"
-            " otherwise refused. Every successful operation returns the resulting fingerprint.";
+            "Native file manipulation performed by the C++ engine against the filesystem of the"
+            " machine hosting the engine. Whole-file creation and fingerprint-guarded replacement,"
+            " coordinated line edits, appends, deletion, movement, copying, directory listing and"
+            " path inspection are real operating-system operations, committed atomically. Reading"
+            " is provided by the file capability's read operation, so no second file reader exists"
+            " here. expected_hash is the whole-document fingerprint from file.read; a stale"
+            " fingerprint is recovered through the committed WAS records when it was previously"
+            " issued for the same file, with an explicit warning, and is otherwise refused. Every"
+            " successful operation returns the resulting fingerprint.";
         declaration.origin = nativeHostingOrigin;
 
         declaration.operations.push_back(operation(
-            "create",
-            "Create a new file with exact content. An existing file is refused: replace its"
-            " contents with source.replace or edit it with source.edit; deletion is not required."
-            " Example: {\"path\":\"src/app.py\",\"content\":\"def main():\\n    print(\\\"hi\\\")\\n\"}."
-            " The result reports the whole-document content_hash of the created file.",
-            "source_create",
+            "write",
+            "Write a file's complete content atomically. An absent file is created; an existing"
+            " file is replaced only against its verified whole-document fingerprint. Example:"
+            " {\"path\":\"src/app.py\",\"content\":\"def main():\\n    print(\\\"hi\\\")\\n\"}."
+            " To replace an existing file supply expected_hash from file.read. The result reports"
+            " the whole-document content_hash of the written file.",
+            "file_write",
             {
-                parameter("path", "string", "The file to create. Absolute, or relative to the"
+                parameter("path", "string", "The file to write. Absolute, or relative to the"
                           " session's project workspace.", true),
-                parameter("content", "string", "The complete content to write as an ordinary"
-                          " multiline string. Unicode, indentation, blank lines and trailing"
-                          " newline semantics are preserved exactly.", true)
-            },
-            false));
-
-        declaration.operations.push_back(operation(
-            "append",
-            "Append content to the end of an existing file, atomically. expected_hash is"
-            " optional: omit it to append directly, or supply the whole-document fingerprint"
-            " from file.read to verify the file is unchanged. Example:"
-            " {\"path\":\"src/app.py\",\"content\":\"# notes\\n\"}. The result reports"
-            " previous_hash and the resulting content_hash.",
-            "source_append",
-            {
-                parameter("path", "string", "The file to append to. Absolute, or relative to the"
-                          " session's project workspace.", true),
+                parameter("content", "string", "The complete content as an ordinary multiline"
+                          " string. Unicode, indentation, blank lines and trailing newline"
+                          " semantics are preserved exactly.", true),
                 parameter("expected_hash", "string", "The whole-document fingerprint from"
-                          " file.read. Optional: append proceeds when it matches or when the"
-                          " committed history establishes it was previously issued for this file.",
-                          false),
-                parameter("content", "string", "The content appended as an ordinary multiline"
-                          " string, preserved exactly; the appended content is terminated so the"
-                          " next append starts on its own line.", true)
-            },
-            false));
-
-        declaration.operations.push_back(operation(
-            "replace",
-            "Replace a file's complete contents atomically. expected_hash is the whole-document"
-            " fingerprint from file.read. Example: {\"path\":\"src/app.py\","
-            "\"expected_hash\":\"sha256:...\",\"content\":\"new contents\\n\"}. A stale"
-            " fingerprint is recovered through the committed history with a warning when it was"
-            " previously issued for this file, and otherwise refused. The result reports"
-            " previous_hash and the resulting content_hash.",
-            "source_replace",
-            {
-                parameter("path", "string", "The file to replace.", true),
-                parameter("expected_hash", "string", "The whole-document fingerprint from file.read.", true),
-                parameter("content", "string", "The complete replacement content as an ordinary"
-                          " multiline string, preserved exactly.", true)
+                          " file.read. Required to replace an existing file; a stale fingerprint"
+                          " is recovered through the committed history when previously issued.",
+                          false)
             },
             false));
 
@@ -4473,7 +3914,7 @@ const protocol::CapabilityDeclaration& NativeSourceEditCapability::declaration()
             " validated before the file is modified; overlapping, ambiguous or stale requests are"
             " refused without partial modification. The result reports every applied change and"
             " the resulting content_hash.",
-            "source_edit",
+            "file_edit",
             {
                 parameter("path", "string", "The file to edit.", true),
                 parameter("expected_hash", "string", "The whole-document fingerprint from file.read.", true),
@@ -4483,43 +3924,118 @@ const protocol::CapabilityDeclaration& NativeSourceEditCapability::declaration()
             },
             false));
 
+        declaration.operations.push_back(operation(
+            "append",
+            "Append content to the end of an existing file, atomically. expected_hash is"
+            " optional: omit it to append directly, or supply the whole-document fingerprint"
+            " from file.read to verify the file is unchanged. Example:"
+            " {\"path\":\"src/app.py\",\"content\":\"# notes\\n\"}. The result reports"
+            " previous_hash and the resulting content_hash.",
+            "file_append",
+            {
+                parameter("path", "string", "The file to append to. Absolute, or relative to the"
+                          " session's project workspace.", true),
+                parameter("expected_hash", "string", "The whole-document fingerprint from"
+                          " file.read. Optional: append proceeds when it matches or when the"
+                          " committed history establishes it was previously issued for this file.",
+                          false),
+                parameter("content", "string", "The content appended as an ordinary multiline"
+                          " string, preserved exactly; the appended content is terminated so the"
+                          " next append starts on its own line.", true)
+            },
+            false));
+
+        declaration.operations.push_back(operation(
+            "delete",
+            "Delete a file. A nonexistent file is reported as such rather than accommodated.",
+            "file_delete",
+            {
+                parameter("path", "string", "The file to delete.", true)
+            },
+            false));
+
+        declaration.operations.push_back(operation(
+            "move",
+            "Move or rename a file. The destination is resolved relative to the session's project"
+            " workspace when it is relative. The result reports the source path, the destination"
+            " and the moved file's unchanged content_hash.",
+            "file_move",
+            {
+                parameter("path", "string", "The file to move.", true),
+                parameter("destination", "string", "The destination path. Absolute, or relative"
+                          " to the session's project workspace.", true)
+            },
+            false));
+
+        declaration.operations.push_back(operation(
+            "copy",
+            "Copy a file to a destination, committed atomically. The result reports the source"
+            " path, the destination and the copied content's content_hash.",
+            "file_copy",
+            {
+                parameter("path", "string", "The file to copy.", true),
+                parameter("destination", "string", "The destination path. Absolute, or relative"
+                          " to the session's project workspace.", true)
+            },
+            false));
+
+        declaration.operations.push_back(operation(
+            "list",
+            "List the entries of a directory, bounded by the requested and configured limits.",
+            "file_list",
+            {
+                parameter("path", "string", "The directory to list.", true),
+                parameter("pattern", "string", "A substring each entry name must contain.", false, false),
+                parameter("limit", "integer", "The maximum number of entries to report.", false, false)
+            },
+            false));
+
+        declaration.operations.push_back(operation(
+            "stat",
+            "Inspect a path: existence, kind, size and last modification.",
+            "file_stat",
+            {
+                parameter("path", "string", "The path to inspect.", true)
+            },
+            false));
+
         return declaration;
     }();
 
     return declared;
 }
 
-std::size_t NativeSourceEditCapability::invocationCount() const
+std::size_t NativeFileManipulationCapability::invocationCount() const
 {
     return invocationCount_;
 }
 
-std::size_t NativeSourceEditCapability::spawnedExecutionCount() const
+std::size_t NativeFileManipulationCapability::spawnedExecutionCount() const
 {
     return spawnedExecutionCount_;
 }
 
-std::size_t NativeSourceEditCapability::settledExecutionCount() const
+std::size_t NativeFileManipulationCapability::settledExecutionCount() const
 {
     return settledExecutionCount_;
 }
 
-std::size_t NativeSourceEditCapability::refusedExecutionCount() const
+std::size_t NativeFileManipulationCapability::refusedExecutionCount() const
 {
     return refusedExecutionCount_;
 }
 
-std::size_t NativeSourceEditCapability::deferredRefusalCount() const
+std::size_t NativeFileManipulationCapability::deferredRefusalCount() const
 {
     return deferredRefusalCount_;
 }
 
-std::size_t NativeSourceEditCapability::maximumConcurrentExecutions() const
+std::size_t NativeFileManipulationCapability::maximumConcurrentExecutions() const
 {
     return settings_.maximumConcurrentWorkers;
 }
 
-void NativeSourceEditCapability::recordExecutionSettled()
+void NativeFileManipulationCapability::recordExecutionSettled()
 {
     if (inFlight_ > 0)
         --inFlight_;
@@ -4527,8 +4043,8 @@ void NativeSourceEditCapability::recordExecutionSettled()
     ++settledExecutionCount_;
 }
 
-protocol::InvocationOutcome NativeSourceEditCapability::invoke(const protocol::InvocationRequest& request,
-                                                                protocol::ProtocolError& error)
+protocol::InvocationOutcome NativeFileManipulationCapability::invoke(const protocol::InvocationRequest& request,
+                                                                     protocol::ProtocolError& error)
 {
     error = protocol::ProtocolError();
 
@@ -4545,18 +4061,18 @@ protocol::InvocationOutcome NativeSourceEditCapability::invoke(const protocol::I
 
     // The operation is dispatched on its own name within the namespace, so one
     // registration serves every operation and no separate protocol path exists.
-    const std::string suffix = request.operation.size() > std::string(sourceNamespace).size() + 1
-                                ? request.operation.substr(std::string(sourceNamespace).size() + 1)
+    const std::string suffix = request.operation.size() > std::string(fileNamespace).size() + 1
+                                ? request.operation.substr(std::string(fileNamespace).size() + 1)
                                 : std::string();
 
-    const SourceOperation operation = sourceOperationFromName(suffix);
+    const FileOperation operation = fileOperationFromName(suffix);
 
-    if (operation == SourceOperation::Unknown)
+    if (operation == FileOperation::Unknown)
     {
         ++refusedExecutionCount_;
 
         return refusal(error, protocol::ProtocolFailure::UnknownOperation,
-                        "the source capability does not provide " + request.operation,
+                        "the file capability does not provide " + request.operation,
                         false, false);
     }
 
@@ -4567,7 +4083,7 @@ protocol::InvocationOutcome NativeSourceEditCapability::invoke(const protocol::I
         ++refusedExecutionCount_;
 
         return refusal(error, protocol::ProtocolFailure::CapacityExhausted,
-                        "the concurrent source-editing execution bound of " +
+                        "the concurrent file-manipulation execution bound of " +
                         std::to_string(settings_.maximumConcurrentWorkers) + " is exhausted",
                         false, true);
     }
@@ -4590,10 +4106,10 @@ protocol::InvocationOutcome NativeSourceEditCapability::invoke(const protocol::I
 
     // The identity is claimed before any execution is admitted, so an execution
     // can never exist whose outcome has no correlated destination.
-    auto workerReference = std::make_shared<std::weak_ptr<SourceEditWorker>>();
+    auto workerReference = std::make_shared<std::weak_ptr<FileManipulationWorker>>();
 
     if (!request.emitter->defer(request.correlationId, [workerReference] {
-            const std::shared_ptr<SourceEditWorker> execution = workerReference->lock();
+            const std::shared_ptr<FileManipulationWorker> execution = workerReference->lock();
 
             if (execution != nullptr)
                 execution->requestCancellation();
@@ -4609,7 +4125,7 @@ protocol::InvocationOutcome NativeSourceEditCapability::invoke(const protocol::I
     // project workspace when the association resolves. An absolute path is used
     // exactly as supplied; the engine's process working directory is never
     // consulted.
-    SourceEditSettings workerSettings = settings_;
+    FileManipulationSettings workerSettings = settings_;
 
     if (settings_.workspaceResolver != nullptr && !request.sessionId.empty())
     {
@@ -4622,7 +4138,7 @@ protocol::InvocationOutcome NativeSourceEditCapability::invoke(const protocol::I
 
     // One independent execution per invocation. It owns its own progression,
     // timing, result and cleanup, and it settles this identity when it finishes.
-    const std::shared_ptr<SourceEditWorker> worker = machines_.create<SourceEditWorker>(
+    const std::shared_ptr<FileManipulationWorker> worker = machines_.create<FileManipulationWorker>(
         machines_, workerSettings, this, operation,
         stringArgument(request.arguments, "path", std::string()),
         request.arguments, request.correlationId, request.emitter, request.sessionId);
@@ -4655,7 +4171,7 @@ protocol::InvocationOutcome NativeSourceEditCapability::invoke(const protocol::I
 // The structured result keeps path and content_hash as queryable members of the
 // committed WAS result content, so SQLite can query the canonical path and
 // fingerprint directly and the existing stale-fingerprint recovery used by
-// source editing stays compatible.
+// file editing stays compatible.
 // ---------------------------------------------------------------------------
 
 bool FileReadSettings::validate(std::string& message) const
@@ -4870,7 +4386,7 @@ void FileReadWorker::executeOperation()
         outcome_.error = failure(code == ENOENT ? protocol::ProtocolFailure::NotFound
                                                 : protocol::ProtocolFailure::Internal,
                                  code == ENOENT ? "no such file: " + path_ +
-                                                 "; use filesystem.stat or filesystem.list to confirm the path"
+                                                 "; use file.stat or file.list to confirm the path"
                                                 : "the file could not be opened: " + path_ +
                                                   " (" + posixError(code) + ")",
                                  false, code == ENOENT ? false : true);
@@ -5680,15 +5196,6 @@ void GitChangeWatcher::execute()
 
 
 // ---------------------------------------------------------------------------
-// The native file-search capability (Mission 4)
-//
-// Routine source discovery through grep, find, sed and shell pipelines is
-// replaced by this native capability. It performs real filesystem work only:
-// no search database or indexing subsystem exists, and no external shell
-// command is ever invoked. One independent execution state machine per
-// invocation, progressed in bounded increments across ordinary scheduling
-// opportunities, following the architecture established by FileReadWorker.
-// ---------------------------------------------------------------------------
 // ---------------------------------------------------------------------------
 // The native file-search capability (Mission 4)
 //
@@ -5803,6 +5310,145 @@ bool isGitignoreIgnored(const std::string& relativePath, const std::vector<Gitig
     return false;
 }
 
+// Read the whole text of one .gitignore file. The established traversal read
+// consumed only its first line; every compiled line is a rule.
+std::string readWholeTextFile(const std::filesystem::path& path)
+{
+    std::ifstream file(path);
+    std::string content;
+    std::string line;
+
+    while (std::getline(file, line))
+    {
+        content.append(line);
+        content.push_back('\n');
+    }
+
+    return content;
+}
+
+// Whether the sampled beginning of a file marks it binary: a NUL byte within
+// the sample. This is the established text-search heuristic; binary files are
+// excluded from text searches unless the operator explicitly opts in.
+constexpr std::size_t binarySampleBytes = 8192;
+
+bool sampleIsBinary(const std::string& content)
+{
+    const std::size_t sample = content.size() < binarySampleBytes ? content.size() : binarySampleBytes;
+
+    for (std::size_t index = 0; index < sample; ++index)
+        if (content[index] == '\0')
+            return true;
+
+    return false;
+}
+
+// The exact serialized byte cost one presented match adds to the result: its
+// rendered plain-text line, JSON-escaped with the newline pair becoming a
+// two-character escape, and its structured metadata entry. JSON serialization
+// overhead is accounted exactly, not estimated.
+std::size_t matchSerializedCost(const std::string& path, long long line,
+                                const std::string& content)
+{
+    const std::string rendered = path + ":" + std::to_string(line) + ": " + content + "\n";
+
+    protocol::Value match = protocol::Value::object();
+    match.setMember("path", protocol::Value::text(path));
+    match.setMember("line", protocol::Value::integer(line));
+
+    return escapeJsonString(rendered).size() + match.serialize().size() + 1;
+}
+
+// Whether an absolute path is ignored by any compiled .gitignore scope. Each
+// scope's rules are evaluated against the path relative to the scope's own
+// base directory, so an ancestor rule applies to the whole subtree below it
+// and a descended directory's own rules apply to its contents and descendants.
+bool isIgnoredByScopes(const std::filesystem::path& absolutePath,
+                       const std::vector<GitignoreScope>& scopes, bool isDirectory)
+{
+    for (const GitignoreScope& scope : scopes)
+    {
+        const std::string relativeText = absolutePath.lexically_relative(scope.base).string();
+
+        if (relativeText.empty() || relativeText.compare(0, 2, "..") == 0)
+            continue;
+
+        if (isGitignoreIgnored(relativeText, scope.rules, isDirectory))
+            return true;
+    }
+
+    return false;
+}
+
+// Compile the .gitignore scopes that apply to a search root: the root's own
+// .gitignore, plus the .gitignore of every directory from the root's parent
+// up to and including the nearest ancestor holding VCS metadata. Without such
+// an ancestor the directory is not inside a repository and only the search
+// root's own .gitignore applies. An ancestor rule is exactly why an ignored
+// build directory below a searched subdirectory is not traversed.
+std::vector<GitignoreScope> collectAncestorIgnoreScopes(const std::filesystem::path& root)
+{
+    std::vector<GitignoreScope> scopes;
+    std::error_code existenceError;
+
+    const std::filesystem::path ownIgnore = root / ".gitignore";
+
+    if (std::filesystem::exists(ownIgnore, existenceError) &&
+        std::filesystem::is_regular_file(ownIgnore, existenceError))
+        scopes.push_back(GitignoreScope{ root, compileGitignoreRules(readWholeTextFile(ownIgnore)) });
+
+    // The repository boundary: the nearest ancestor directory holding .git.
+    std::filesystem::path boundary;
+    std::filesystem::path current = root;
+
+    while (!current.empty())
+    {
+        if (std::filesystem::exists(current / ".git", existenceError))
+        {
+            boundary = current;
+            break;
+        }
+
+        const std::filesystem::path parent = current.parent_path();
+
+        if (parent == current)
+            break;
+
+        current = parent;
+    }
+
+    if (boundary.empty() || boundary == root)
+        return scopes;
+
+    // Every directory between the search root and the repository boundary
+    // contributes its own .gitignore.
+    current = root.parent_path();
+
+    while (true)
+    {
+        if (current.empty())
+            break;
+
+        const std::filesystem::path ignore = current / ".gitignore";
+
+        if (std::filesystem::exists(ignore, existenceError) &&
+            std::filesystem::is_regular_file(ignore, existenceError))
+            scopes.push_back(GitignoreScope{ current, compileGitignoreRules(readWholeTextFile(ignore)) });
+
+        if (current == boundary)
+            break;
+
+        const std::filesystem::path parent = current.parent_path();
+
+        if (parent == current)
+            break;
+
+        current = parent;
+    }
+
+    return scopes;
+}
+
 // Whether a filename matches the glob filter. The glob supports '*', '?' and
 // character classes through std::regex wildcards, matched against the whole
 // filename. An empty filter matches every filename.
@@ -5889,6 +5535,18 @@ bool FileSearchSettings::validate(std::string& message) const
     if (operationTimeout.count() <= 0)
     {
         message = "the execution timeout must be positive";
+        return false;
+    }
+
+    if (maximumLineBytes == 0)
+    {
+        message = "the presented line bound must be positive";
+        return false;
+    }
+
+    if (maximumResultBytes == 0)
+    {
+        message = "the serialized result bound must be positive";
         return false;
     }
 
@@ -6019,6 +5677,13 @@ void FileSearchWorker::validate()
     // result. It allows continuation without repeating the whole search.
     afterLine_ = integerArgument(arguments_, "after_line", 0);
 
+    // Explicit operator control over legitimate searches: binary files are
+    // excluded from text searches by default and ignored files are excluded
+    // by default; both can be opted into explicitly.
+    includeBinary_ = booleanArgument(arguments_, "include_binary", false);
+    includeIgnored_ = booleanArgument(arguments_, "include_ignored", false);
+    afterFile_ = stringArgument(arguments_, "after_file", std::string());
+
     if (contextLines_ < 0 || (limit_ < 0) || (afterLine_ < 0))
     {
         outcome_.succeeded = false;
@@ -6072,6 +5737,25 @@ void FileSearchWorker::validate()
 
     if (!resolveError)
         target_ = canonical.string();
+
+    // The serialized byte cost of the fixed result members, so the aggregate
+    // bound accounts for the whole serialized result and not only its matches.
+    // The placeholders stand in for the final values; the slack covers the
+    // growth of their integers and the continuation cursor path.
+    protocol::Value envelope = protocol::Value::object();
+    envelope.setMember("path", protocol::Value::text(target_));
+    envelope.setMember("pattern", protocol::Value::text(pattern_));
+    envelope.setMember("regex", protocol::Value::boolean(regex_));
+    envelope.setMember("case_sensitive", protocol::Value::boolean(caseSensitive_));
+    envelope.setMember("match_count", protocol::Value::integer(0));
+    envelope.setMember("matches", protocol::Value::array(std::vector<protocol::Value>()));
+    envelope.setMember("text", protocol::Value::text(std::string()));
+    envelope.setMember("complete", protocol::Value::boolean(true));
+    envelope.setMember("truncated", protocol::Value::boolean(false));
+    envelope.setMember("after_file", protocol::Value::text(target_));
+    envelope.setMember("after_line", protocol::Value::integer(0));
+
+    envelopeBaseBytes_ = envelope.serialize().size() + 256;
 }
 
 void FileSearchWorker::enumerate()
@@ -6083,7 +5767,7 @@ void FileSearchWorker::enumerate()
         outcome_.succeeded = false;
         outcome_.error = failure(protocol::ProtocolFailure::NotFound,
                                  "no such file or directory: " + target_ +
-                                 "; use filesystem.stat or filesystem.list to confirm the path",
+                                 "; use file.stat or file.list to confirm the path",
                                  false, false);
         return;
     }
@@ -6091,7 +5775,8 @@ void FileSearchWorker::enumerate()
     if (std::filesystem::is_regular_file(target_, existenceError))
     {
         candidates_.push_back(std::filesystem::path(target_));
-        afterLines_.assign(1, afterLine_);
+        resumeIndex_ = 0;
+        resumeAfterLine_ = afterLine_;
         return;
     }
 
@@ -6106,43 +5791,40 @@ void FileSearchWorker::enumerate()
 
     directory_ = true;
 
-    // .gitignore rules are respected by default when traversing a project. The
-    // rules of every .gitignore found below the root are collected as the walk
-    // descends; the root's own .gitignore is read first.
-    std::filesystem::path root = std::filesystem::path(target_);
-    std::filesystem::path rootIgnore = root / ".gitignore";
-
-    if (std::filesystem::exists(rootIgnore, existenceError) &&
-        std::filesystem::is_regular_file(rootIgnore, existenceError))
-    {
-        std::ifstream ignoreFile(rootIgnore);
-        std::string text;
-        std::getline(ignoreFile, text);
-        ignoreRules_ = compileGitignoreRules(text);
-    }
+    // The compiled .gitignore scopes that apply to the search: the search
+    // root's own rules and the rules of every ancestor directory up to the
+    // repository boundary. An ignored directory is not traversed at all, so
+    // an ignored build or generated-output directory below the search root
+    // contributes nothing to the result. Explicit operator control opts in.
+    std::vector<GitignoreScope> scopes = collectAncestorIgnoreScopes(std::filesystem::path(target_));
 
     // The recursive walk is itself bounded: an excessive candidate set is a
     // real capacity condition, reported rather than accommodated.
-    std::vector<std::filesystem::path> pending{ root };
+    struct PendingDirectory
+    {
+        std::filesystem::path directory;
+        std::vector<GitignoreScope> scopes;
+    };
+
+    std::vector<PendingDirectory> pending;
+    pending.push_back(PendingDirectory{ std::filesystem::path(target_), scopes });
     std::size_t visited = 0;
 
     while (!pending.empty() && visited < fileSearchDefaultMaximumDirectoryEntries)
     {
-        const std::filesystem::path directory = pending.back();
+        const PendingDirectory directory = pending.back();
         pending.pop_back();
 
         std::error_code iterationError;
         std::vector<std::filesystem::directory_entry> entries;
 
         for (const std::filesystem::directory_entry& entry :
-             std::filesystem::directory_iterator(directory, iterationError))
+             std::filesystem::directory_iterator(directory.directory, iterationError))
             entries.push_back(entry);
 
         if (iterationError)
             continue;
 
-        // Descend into subdirectories first so their .gitignore can apply to
-        // their own contents; the directory's own ignore file feeds the walk.
         for (const std::filesystem::directory_entry& entry : entries)
         {
             const std::string name = entry.path().filename().string();
@@ -6154,61 +5836,93 @@ void FileSearchWorker::enumerate()
 
             if (entry.is_directory(entryError))
             {
-                if (isGitignoreIgnored(
-                        entry.path().lexically_relative(root).string(), ignoreRules_, true))
+                // An ignored directory is not recursively traversed: its
+                // contents are build or generated output, never project
+                // source. Each descended directory carries its own compiled
+                // rules, bound to that directory, so sibling subtrees never
+                // inherit unrelated rules.
+                if (!includeIgnored_ &&
+                    isIgnoredByScopes(entry.path(), directory.scopes, true))
                     continue;
+
+                std::vector<GitignoreScope> childScopes = directory.scopes;
 
                 std::filesystem::path childIgnore = entry.path() / ".gitignore";
 
                 if (std::filesystem::exists(childIgnore, entryError) &&
                     std::filesystem::is_regular_file(childIgnore, entryError))
                 {
-                    std::ifstream ignoreFile(childIgnore);
-                    std::string text;
-                    std::getline(ignoreFile, text);
-
-                    // Each directory contributes its own rules, applied to its
-                    // contents and its descendants.
-                    std::vector<GitignoreRule> merged = ignoreRules_;
-
-                    for (const GitignoreRule& rule : compileGitignoreRules(text))
-                        merged.push_back(rule);
-
-                    ignoreRules_ = std::move(merged);
+                    childScopes.push_back(GitignoreScope{
+                        entry.path(),
+                        compileGitignoreRules(readWholeTextFile(childIgnore)) });
                 }
 
-                pending.push_back(entry.path());
+                pending.push_back(PendingDirectory{ entry.path(), std::move(childScopes) });
                 continue;
             }
 
             if (!entry.is_regular_file(entryError))
                 continue;
 
-            const std::string relative = entry.path().lexically_relative(root).string();
-
-            if (isGitignoreIgnored(relative, ignoreRules_, false))
+            if (!includeIgnored_ &&
+                isIgnoredByScopes(entry.path(), directory.scopes, false))
                 continue;
 
             if (!matchesGlob(entry.path().filename().string(), glob_))
                 continue;
 
             candidates_.push_back(entry.path());
-            afterLines_.push_back(afterLine_);
             ++visited;
         }
-
-        // Deterministic order: the candidate set is sorted so results and
-        // continuation are stable across repeated invocations.
     }
 
+    // Deterministic order: the candidate set is sorted so results and
+    // continuation are stable across repeated invocations.
     std::sort(candidates_.begin(), candidates_.end());
+
+    // The continuation resume position: the cursor file is located among the
+    // sorted candidates. Every candidate before it was already searched in
+    // the previous result, the cursor file resumes after its own line, and
+    // the candidates after it have never been searched and resume from their
+    // top. A cursor file that no longer exists searches from the top.
+    resumeIndex_ = 0;
+    resumeAfterLine_ = 0;
+
+    if (!afterFile_.empty())
+    {
+        std::string cursorFile = afterFile_;
+
+        if (!std::filesystem::path(cursorFile).is_absolute() && !settings_.baseDirectory.empty())
+            cursorFile = (std::filesystem::path(settings_.baseDirectory) / std::filesystem::path(cursorFile))
+                          .lexically_normal().string();
+
+        std::error_code resolveError;
+        const std::filesystem::path canonical = std::filesystem::weakly_canonical(
+            std::filesystem::path(cursorFile), resolveError);
+
+        if (!resolveError)
+            cursorFile = canonical.string();
+
+        for (std::size_t index = 0; index < candidates_.size(); ++index)
+        {
+            if (candidates_[index].string() == cursorFile)
+            {
+                resumeIndex_ = index;
+                resumeAfterLine_ = afterLine_;
+                break;
+            }
+        }
+    }
+    // The search resumes at the continuation position: every candidate before
+    // it was already searched in the previous result.
+    candidateIndex_ = resumeIndex_;
 }
 
 void FileSearchWorker::searchFile(const std::string& canonicalPath, long long afterLine)
 {
     // The file's lines are matched against the pattern. Matching is progressed
-    // line by line; each match appends its canonical path, line number and
-    // content to the accumulated structured evidence.
+    // line by line; each match is presented under the byte bounds and advances
+    // the continuation cursor.
     file_ = std::fopen(canonicalPath.c_str(), "rb");
 
     if (file_ == nullptr)
@@ -6219,18 +5933,13 @@ void FileSearchWorker::searchFile(const std::string& canonicalPath, long long af
     }
 
     currentPath_ = canonicalPath;
-    accumulated_.clear();
     transferred_ = 0;
 
     // The bounded read of this file accumulates up to the scan bound. A file
     // beyond it is searched up to the bound and the truncation is reported.
-    currentPath_ = canonicalPath;
-
     std::size_t chunk = settings_.transferChunkBytes;
     std::vector<char> buffer(chunk);
 
-    // Read the whole file in bounded increments; this is one candidate's work,
-    // progressed across opportunities in progress().
     std::string content;
 
     for (;;)
@@ -6243,7 +5952,12 @@ void FileSearchWorker::searchFile(const std::string& canonicalPath, long long af
             break;
 
         if (content.size() >= fileSearchDefaultMaximumScanBytes)
+        {
+            // The scan bound cut this file: the cut is reported, not
+            // accommodated.
+            truncated_ = true;
             break;
+        }
     }
 
     // A read error is checked before the descriptor is released: after
@@ -6253,6 +5967,12 @@ void FileSearchWorker::searchFile(const std::string& canonicalPath, long long af
     closeFile(file_);
 
     if (readFailed && transferred_ == 0)
+        return;
+
+    // Binary files are excluded from text searches by default: a NUL byte in
+    // the sample marks the file binary. Explicit operator control searches
+    // them anyway.
+    if (!includeBinary_ && sampleIsBinary(content))
         return;
 
     const SourceDocument document = splitSourceDocument(content);
@@ -6297,8 +6017,11 @@ void FileSearchWorker::searchFile(const std::string& canonicalPath, long long af
         if (!matched)
             continue;
 
-        matchLines_.push_back({ canonicalPath, lineNumber });
-        matchContents_.push_back(document.lines[index]);
+        if (!presentMatch(canonicalPath, lineNumber, document.lines[index]))
+        {
+            resultBounded_ = true;
+            return;
+        }
 
         // Surrounding context lines are captured as evidence too, so a model
         // reading one match sees its surroundings without a second read.
@@ -6306,8 +6029,92 @@ void FileSearchWorker::searchFile(const std::string& canonicalPath, long long af
             appendContext(canonicalPath, document.lines, lineNumber, lineNumber);
 
         if (limit_ > 0 && static_cast<long long>(matchLines_.size()) >= limit_)
+        {
+            limitReached_ = true;
+            truncated_ = true;
             return;
+        }
     }
+}
+
+bool FileSearchWorker::presentMatch(const std::string& canonicalPath, long long lineNumber,
+                                    const std::string& content)
+{
+    // The continuation cursor advances to this position whether or not the
+    // match is presented: an oversized line can never stall continuation.
+    cursorPath_ = canonicalPath;
+    cursorLine_ = lineNumber;
+
+    if (resultBounded_)
+        return false;
+
+    // The per-line byte bound cuts at a UTF-8 character boundary, never
+    // through a multibyte character, and the cut is reported.
+    std::string presented = content;
+
+    if (presented.size() > settings_.maximumLineBytes)
+    {
+        presented = presented.substr(0, text::truncateAtCharacterBoundary(
+            presented, settings_.maximumLineBytes));
+        truncated_ = true;
+    }
+
+    // The aggregate serialized bound accounts for the whole serialized result:
+    // the fixed result members plus every presented match, with its exact
+    // JSON serialization overhead. It stops the search independently of the
+    // match-count limit and reports truncation truthfully.
+    const std::size_t cost = matchSerializedCost(canonicalPath, lineNumber, presented);
+
+    if (envelopeBaseBytes_ + serializedEstimate_ + cost > settings_.maximumResultBytes)
+    {
+        // The remaining budget may still present this match with its content
+        // cut to fit, so no match is lost at the bound and the cut is
+        // reported.
+        const std::size_t remaining =
+                settings_.maximumResultBytes > envelopeBaseBytes_ + serializedEstimate_
+                ? settings_.maximumResultBytes - envelopeBaseBytes_ - serializedEstimate_
+                : 0;
+
+        const std::size_t minimalCost = matchSerializedCost(canonicalPath, lineNumber, std::string());
+
+        if (remaining >= minimalCost)
+        {
+            std::size_t budget = remaining - minimalCost;
+
+            for (;;)
+            {
+                presented = presented.substr(0, text::truncateAtCharacterBoundary(presented, budget));
+
+                const std::size_t attemptCost = matchSerializedCost(canonicalPath, lineNumber, presented);
+
+                if (envelopeBaseBytes_ + serializedEstimate_ + attemptCost <= settings_.maximumResultBytes)
+                {
+                    truncated_ = true;
+                    serializedEstimate_ += attemptCost;
+                    matchLines_.push_back({ canonicalPath, lineNumber });
+                    matchContents_.push_back(std::move(presented));
+                    resultBounded_ = true;
+                    return false;
+                }
+
+                if (budget == 0 || presented.empty())
+                    break;
+
+                budget /= 2;
+            }
+        }
+
+        resultBounded_ = true;
+        truncated_ = true;
+        return false;
+    }
+
+    serializedEstimate_ += cost;
+
+    matchLines_.push_back({ canonicalPath, lineNumber });
+    matchContents_.push_back(std::move(presented));
+
+    return true;
 }
 
 void FileSearchWorker::appendContext(const std::string& canonicalPath,
@@ -6315,8 +6122,9 @@ void FileSearchWorker::appendContext(const std::string& canonicalPath,
                                      long long firstLine, long long lastLine)
 {
     // Context lines around the match are appended as additional evidence rows
-    // with their own line numbers, so the structured result stays directly
-    // queryable and the readable text stays line-numbered.
+    // with their own line numbers, under the same byte bounds, so the
+    // structured result stays directly queryable and the readable text stays
+    // line-numbered.
     const long long from = firstLine - contextLines_ < 1 ? 1 : firstLine - contextLines_;
     const long long to = lastLine + contextLines_;
 
@@ -6325,13 +6133,21 @@ void FileSearchWorker::appendContext(const std::string& canonicalPath,
         if (line < 1 || line > static_cast<long long>(lines.size()))
             continue;
 
-        // Skip lines already captured as matches to avoid duplication.
+        // Skip lines already captured to avoid duplication.
+        bool alreadyCaptured = false;
+
         for (std::size_t index = 0; index < matchLines_.size(); ++index)
             if (matchLines_[index].first == canonicalPath && matchLines_[index].second == line)
-                return;
+            {
+                alreadyCaptured = true;
+                break;
+            }
 
-        matchLines_.push_back({ canonicalPath, line });
-        matchContents_.push_back(lines[static_cast<std::size_t>(line) - 1]);
+        if (alreadyCaptured)
+            continue;
+
+        if (!presentMatch(canonicalPath, line, lines[static_cast<std::size_t>(line) - 1]))
+            return;
     }
 }
 
@@ -6362,9 +6178,13 @@ void FileSearchWorker::progress()
     // obstructs unrelated state machines.
     while (candidateIndex_ < candidates_.size())
     {
-        const std::string canonicalPath = candidates_[candidateIndex_].string();
-        const long long fileAfterLine = candidateIndex_ < afterLines_.size()
-                ? afterLines_[candidateIndex_] : 0;
+        const std::size_t index = candidateIndex_;
+        const std::string canonicalPath = candidates_[index].string();
+
+        // The cursor file resumes after its own line; every later candidate
+        // has never been searched and resumes from its top, and every earlier
+        // candidate was already searched in the previous result.
+        const long long fileAfterLine = index == resumeIndex_ ? resumeAfterLine_ : 0;
 
         ++candidateIndex_;
 
@@ -6374,23 +6194,26 @@ void FileSearchWorker::progress()
         {
             outcome_.succeeded = false;
             outcome_.error = failure(protocol::ProtocolFailure::Cancelled,
-                                     "the file search was cancelled", transferred_ > 0, false);
+                                    "the file search was cancelled", transferred_ > 0, false);
             return;
         }
 
         if (timedOut())
         {
+            // The execution owns its own timeout. It reports the elapsed fact
+            // rather than inventing an outcome.
             outcome_.succeeded = false;
             outcome_.error = failure(protocol::ProtocolFailure::Internal,
-                                     "the file search exceeded its own timeout of " +
-                                     std::to_string(settings_.operationTimeout.count()) + " ms",
-                                     transferred_ > 0, true);
+                                    "the file search exceeded its own timeout of " +
+                                    std::to_string(settings_.operationTimeout.count()) + " ms",
+                                    transferred_ > 0, true);
             return;
         }
 
-        // The bounded result count stops the search early: the result reports
-        // that it was bounded rather than concealing it.
-        if (limit_ > 0 && static_cast<long long>(matchLines_.size()) >= limit_)
+        // The bounded result count and the aggregate serialized bound stop the
+        // search early: the result reports that it was bounded rather than
+        // concealing it.
+        if (resultBounded_ || limitReached_)
             break;
     }
 
@@ -6400,8 +6223,8 @@ void FileSearchWorker::progress()
 void FileSearchWorker::assemble()
 {
     // Human-readable plain text presentation for the model: every match is a
-    // "<path>:<line>: <content>" line. The content is never presented as a
-    // JSON-escaped string.
+    // "<path>:<line>: <content>" line. The matching content is presented
+    // exactly once, here, and never duplicated into the structured evidence.
     std::string rendered;
     rendered.reserve(matchLines_.size() * 24 + 1);
 
@@ -6415,8 +6238,8 @@ void FileSearchWorker::assemble()
         rendered += "\n";
     }
 
-    // Structured, directly queryable evidence: the matches array carries
-    // canonical path, line number and matching content as queryable members.
+    // Structured, directly queryable WAS metadata: each row carries its
+    // canonical path and line number, never a second copy of the content.
     protocol::Value matches = protocol::Value::array(std::vector<protocol::Value>());
 
     for (std::size_t index = 0; index < matchLines_.size(); ++index)
@@ -6424,18 +6247,13 @@ void FileSearchWorker::assemble()
         protocol::Value match = protocol::Value::object();
         match.setMember("path", protocol::Value::text(matchLines_[index].first));
         match.setMember("line", protocol::Value::integer(matchLines_[index].second));
-        match.setMember("content", protocol::Value::text(matchContents_[index]));
         matches.push(std::move(match));
     }
 
     // Truthful continuation state: the cursor a follow-up search supplies as
-    // after_line to continue without repeating the whole search.
-    long long lastMatchLine = 0;
-
-    for (const auto& matchLine : matchLines_)
-        if (matchLine.second > lastMatchLine)
-            lastMatchLine = matchLine.second;
-
+    // after_file and after_line to continue without repeating the whole
+    // search. It is the last match position considered, so an oversized line
+    // advances it and continuation never stalls.
     protocol::Value result = protocol::Value::object();
     result.setMember("path", protocol::Value::text(target_));
     result.setMember("pattern", protocol::Value::text(pattern_));
@@ -6444,11 +6262,10 @@ void FileSearchWorker::assemble()
     result.setMember("match_count", protocol::Value::integer(static_cast<std::int64_t>(matchLines_.size())));
     result.setMember("matches", std::move(matches));
     result.setMember("text", protocol::Value::text(std::move(rendered)));
-    result.setMember("complete", protocol::Value::boolean(
-        limit_ == 0 || static_cast<long long>(matchLines_.size()) < limit_));
-    result.setMember("truncated", protocol::Value::boolean(
-        limit_ > 0 && static_cast<long long>(matchLines_.size()) >= limit_));
-    result.setMember("after_line", protocol::Value::integer(lastMatchLine));
+    result.setMember("complete", protocol::Value::boolean(!truncated_));
+    result.setMember("truncated", protocol::Value::boolean(truncated_));
+    result.setMember("after_file", protocol::Value::text(cursorPath_));
+    result.setMember("after_line", protocol::Value::integer(cursorLine_));
 
     outcome_.succeeded = true;
     outcome_.resultType = "file_search";
@@ -6596,25 +6413,28 @@ const protocol::CapabilityDeclaration& NativeFileSearchCapability::declaration()
 
         declaration.namespaceName = fileNamespace;
         declaration.description =
-            "Native source discovery through grep, find, sed and shell pipelines. Searches a "
-            "single file or a directory recursively with literal text or regular expressions, "
-            "case sensitivity, filename glob filters and optional surrounding context lines. "
-            "Directory traversal respects .gitignore rules by default. Results carry canonical "
-            "file paths, line numbers and matching content as readable plain text and as "
-            "structured, directly queryable WAS evidence. Relative paths resolve against the "
-            "originating session's project workspace. No search database or indexing subsystem "
-            "exists and no external shell command is ever invoked.";
+            "Bounded native source discovery. Searches one file or a directory "
+            "recursively for literal text or a regular expression, respecting "
+            ".gitignore rules and excluding binary files by default. Results "
+            "present matching content exactly once as concise plain text "
+            "(<path>:<line>: <content>) and retain path-and-line metadata as "
+            "structured WAS evidence, with truthful truncation reporting and a "
+            "continuation cursor. No indexing subsystem exists and no external "
+            "shell command is ever invoked.";
         declaration.origin = nativeHostingOrigin;
 
         declaration.operations.push_back(operation(
             "search",
-            "Search a file or a directory recursively for the pattern. Omit nothing except "
-            "path and pattern: regex selects regular-expression matching, case_sensitive "
-            "selects case-sensitive literal matching (default true), glob filters filenames, "
-            "context_lines captures surrounding lines, limit bounds the result count and "
-            "after_line continues a previous result without repeating the whole search. "
-            "Native file searching is the preferred mechanism for source discovery. "
-            "Example: {\"path\":\"engine/src\",\"pattern\":\"TODO\",\"glob\":\"*.cpp\"}.",
+            "Search a file or a directory recursively for the pattern. regex "
+            "selects regular-expression matching, case_sensitive selects "
+            "case-sensitive literal matching (default true), glob filters "
+            "filenames, context_lines captures surrounding lines, limit bounds "
+            "the result count, after_file and after_line continue a previous "
+            "bounded result without repeating it, include_binary and "
+            "include_ignored opt into binary and ignored files. The presented "
+            "result is bounded in serialized bytes and reports truncation "
+            "truthfully. Example: {\"path\":\"engine/src\",\"pattern\":\"TODO\","
+            "\"glob\":\"*.cpp\"}.",
             "file_search",
             {
                 parameter("path", "string", "The file to search, or the directory to search"
@@ -6631,9 +6451,16 @@ const protocol::CapabilityDeclaration& NativeFileSearchCapability::declaration()
                 parameter("context_lines", "integer", "Surrounding context lines captured with"
                           " each match. 0 captures none (default).", false),
                 parameter("limit", "integer", "Maximum number of matches to return. 0 or"
-                          " omitted returns every match within the scan bound.", false),
+                          " omitted returns every match within the scan and serialized"
+                          " bounds.", false),
+                parameter("after_file", "string", "Continue a previous bounded result: resume"
+                          " at this file, after after_line. Empty searches from the top.", false),
                 parameter("after_line", "integer", "Continue a previous result: only matches"
-                          " after this line number are returned. 0 searches from the top.", false)
+                          " after this line number are returned. 0 searches from the top.", false),
+                parameter("include_binary", "boolean", "Search binary files too (default false:"
+                          " binary files are excluded from text searches).", false),
+                parameter("include_ignored", "boolean", "Search .gitignore-ignored files too"
+                          " (default false: ignored files and directories are excluded).", false)
             },
             false));
 

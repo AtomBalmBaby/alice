@@ -132,13 +132,13 @@ constexpr const char* repetitionCorrectiveInstruction =
 // and retry using a valid declared capability. The occurrence names the rejected
 // tool and its reported reason in the committed instruction payload; this text
 // states the direction. When the rejected name is a superseded model-facing
-// reader name (filesystem_read, filesystem.read, source_read, source.read), the
+// name (the filesystem and source readers and editing operations), the
 // committed instruction text extends this direction with its explicit valid
-// replacement (file_read) and advertises native file reading and searching as
-// the preferred mechanisms for source inspection; the payload additionally
-// carries the replacement as its "validReplacement" member. It is committed as
-// a supervisor-authored mission instruction through the existing instruction
-// delivery mechanism.
+// replacement from the consolidated file namespace and advertises native file
+// reading and searching as the preferred mechanisms for source inspection; the
+// payload additionally carries the replacement as its "validReplacement" member.
+// It is committed as a supervisor-authored mission instruction through the
+// existing instruction delivery mechanism.
 constexpr const char* rejectedToolCorrectiveInstruction =
     "The provider rejected one of your tool invocations as malformed or "
     "undeclared. The rejected tool is named in the rejection evidence committed "

@@ -5,7 +5,7 @@
  * entry and its own real exit code.
  *
  * Every check exercises the production interfaces: the universal capability contract, the
- * native filesystem capability, its independent execution state machines, the registered-
+ * native file capabilities, its independent execution state machines, the registered-
  * instance processor and, for the integration check, real protocol sessions over real TCP
  * sockets on an isolated loopback port. The transport is never simulated with in-memory
  * queues.
@@ -53,6 +53,7 @@ using namespace alice::engine;
 using namespace alice::engine::protocol;
 using namespace alice::engine::transport;
 using namespace alice::engine::capabilities;
+using namespace alice::engine::inference;
 
 namespace
 {
@@ -101,6 +102,15 @@ std::string isolatedRoot()
     char* created = ::mkdtemp(&buffer[0]);
 
     return created == nullptr ? std::string() : std::string(created);
+}
+
+// Write one file directly into an isolated root. The search fixtures need
+// byte-exact content, including NUL bytes that the text capabilities do not
+// carry.
+void writeFile(const std::string& path, const std::string& content)
+{
+    std::ofstream file(path, std::ios::binary);
+    file.write(content.data(), static_cast<std::streamsize>(content.size()));
 }
 
 // ---------------------------------------------------------------------------
@@ -224,7 +234,7 @@ private:
     std::size_t refusals_ = 0;
 };
 
-// An unrelated state machine, used to observe that filesystem work never obstructs it.
+// An unrelated state machine, used to observe that file work never obstructs it.
 class Counter final : public StateMachine
 {
 public:
@@ -272,6 +282,26 @@ Value argumentsWith(const std::vector<std::pair<std::string, Value>>& members)
 
     return arguments;
 }
+
+// The complete content of one file, read plainly for verification.
+std::string readFileText(const std::string& path)
+{
+    std::FILE* file = std::fopen(path.c_str(), "rb");
+
+    if (file == nullptr)
+        return std::string();
+
+    std::string text;
+    char buffer[4096];
+    std::size_t read = 0;
+
+    while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0)
+        text.append(buffer, read);
+
+    std::fclose(file);
+
+    return text;
+}
 // Correlation identities allocated by this verifier, prefixed so they cannot collide.
 std::atomic<std::uint64_t> sequence{ 0 };
 
@@ -298,7 +328,7 @@ InvocationOutcome settledOutcomeFor(const std::string& correlationId, const Coll
 }
 // Invoke one operation and drive the registered collection until it settles.
 bool invokeAndSettle(StateMachineList& machines,
-                     NativeFilesystemCapability& capability,
+                     NativeFileManipulationCapability& capability,
                      CollectingEmitter& emitter,
                      const std::string& operation,
                      Value arguments,
@@ -372,7 +402,7 @@ bool invokeFileRead(StateMachineList& machines,
 // Real write and read against a real temporary file, with exact content preservation.
 void checkWriteAndRead()
 {
-    std::cout << "native-filesystem-write-and-read\n";
+    std::cout << "native-file-write-and-read\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -382,11 +412,11 @@ void checkWriteAndRead()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
     settings.transferChunkBytes = 64;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
 
     CapabilityRegistry registry;
     ProtocolError registrationError;
@@ -403,7 +433,7 @@ void checkWriteAndRead()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "content", Value::text(content) } }),
                             correlationId, outcome, error),
@@ -416,7 +446,7 @@ void checkWriteAndRead()
         const SettledRecord& record = emitter.settled().front();
 
         require(record.outcome.succeeded, "the write succeeded");
-        require(record.outcome.resultType == "filesystem_write", "the write names its result type");
+        require(record.outcome.resultType == "file_write", "the write names its result type");
 
         std::int64_t bytes = 0;
         const Value* bytesValue = record.outcome.result.member("bytes");
@@ -505,10 +535,9 @@ void checkWriteAndRead()
     ProtocolError appendError;
     std::string appendCorrelationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, capability, emitter, "file.append",
                             argumentsWith({ { "path", Value::text(path) },
-                                           { "content", Value::text("appended") },
-                                           { "append", Value::boolean(true) } }),
+                                           { "content", Value::text("appended") } }),
                             appendCorrelationId, appendOutcome, appendError),
             "the append invocation settled");
 
@@ -519,8 +548,12 @@ void checkWriteAndRead()
         const Value* bytesValue = emitter.settled().back().outcome.result.member("bytes");
 
         require(bytesValue != nullptr && bytesValue->isInteger() && bytesValue->asInteger(appendedBytes),
-                "the append reports its own byte count");
-        require(appendedBytes == 8, "the append reports exactly the appended bytes, not the whole file");
+                "the append reports the resulting whole-file byte count");
+        // The unterminated source is terminated and the appended content is
+        // terminated so the next append starts on its own line: two line-ending
+        // bytes beyond the appended bytes.
+        require(appendedBytes == static_cast<std::int64_t>(content.size()) + 10,
+                "the append reports the whole file after appending exactly the appended bytes");
     }
 
     require(capability.settledExecutionCount() == capability.spawnedExecutionCount(),
@@ -533,7 +566,7 @@ void checkWriteAndRead()
 // Deletion against real temporary files, including the nonexistent case.
 void checkDeleteRealAndMissing()
 {
-    std::cout << "native-filesystem-delete-real-and-missing\n";
+    std::cout << "native-file-delete-real-and-missing\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -543,10 +576,10 @@ void checkDeleteRealAndMissing()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
 
     CollectingEmitter emitter;
 
@@ -555,7 +588,7 @@ void checkDeleteRealAndMissing()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("doomed.txt") },
                                            { "content", Value::text("to be deleted") } }),
                             correlationId, outcome, error),
@@ -569,7 +602,7 @@ void checkDeleteRealAndMissing()
     ProtocolError deleteError;
     std::string deleteCorrelationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.delete",
+    require(invokeAndSettle(machines, capability, emitter, "file.delete",
                             argumentsWith({ { "path", Value::text("doomed.txt") } }),
                             deleteCorrelationId, deleteOutcome, deleteError),
             "the deletion settled");
@@ -594,7 +627,7 @@ void checkDeleteRealAndMissing()
     ProtocolError missingError;
     std::string missingCorrelationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.delete",
+    require(invokeAndSettle(machines, capability, emitter, "file.delete",
                             argumentsWith({ { "path", Value::text("never-created.txt") } }),
                             missingCorrelationId, missingOutcome, missingError),
             "the deletion of a nonexistent file settled");
@@ -618,7 +651,7 @@ void checkDeleteRealAndMissing()
 // A deletion failure against a real directory that cannot be removed as a file.
 void checkDeleteFailure()
 {
-    std::cout << "native-filesystem-delete-failure\n";
+    std::cout << "native-file-delete-failure\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -628,10 +661,10 @@ void checkDeleteFailure()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
 
     CollectingEmitter emitter;
 
@@ -653,7 +686,7 @@ void checkDeleteFailure()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.delete",
+    require(invokeAndSettle(machines, capability, emitter, "file.delete",
                             argumentsWith({ { "path", Value::text("occupied") } }),
                             correlationId, outcome, error),
             "the deletion of a directory settled");
@@ -680,7 +713,7 @@ void checkDeleteFailure()
 // Listing and inspecting real files.
 void checkListAndStat()
 {
-    std::cout << "native-filesystem-list-and-stat\n";
+    std::cout << "native-file-list-and-stat\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -690,10 +723,10 @@ void checkListAndStat()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
 
     CollectingEmitter emitter;
 
@@ -701,13 +734,13 @@ void checkListAndStat()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("alpha.txt") },
                                            { "content", Value::text("aaaaaaaaaa") } }),
                             correlationId, outcome, error),
             "the first file was written");
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("beta.txt") },
                                            { "content", Value::text("b") } }),
                             correlationId, outcome, error),
@@ -717,7 +750,7 @@ void checkListAndStat()
     ProtocolError listError;
     std::string listCorrelationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.list",
+    require(invokeAndSettle(machines, capability, emitter, "file.list",
                             argumentsWith({ { "path", Value::text(".") } }),
                             listCorrelationId, listOutcome, listError),
             "the listing settled");
@@ -728,7 +761,7 @@ void checkListAndStat()
     {
         const SettledRecord& record = emitter.settled().back();
 
-        require(record.outcome.resultType == "filesystem_list", "the listing names its result type");
+        require(record.outcome.resultType == "file_list", "the listing names its result type");
 
         std::int64_t count = 0;
         const Value* countValue = record.outcome.result.member("count");
@@ -743,7 +776,7 @@ void checkListAndStat()
     ProtocolError filteredError;
     std::string filteredCorrelationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.list",
+    require(invokeAndSettle(machines, capability, emitter, "file.list",
                             argumentsWith({ { "path", Value::text(".") },
                                            { "pattern", Value::text("beta") } }),
                             filteredCorrelationId, filteredOutcome, filteredError),
@@ -763,7 +796,7 @@ void checkListAndStat()
     ProtocolError statError;
     std::string statCorrelationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.stat",
+    require(invokeAndSettle(machines, capability, emitter, "file.stat",
                             argumentsWith({ { "path", Value::text("alpha.txt") } }),
                             statCorrelationId, statOutcome, statError),
             "the stat settled");
@@ -774,7 +807,7 @@ void checkListAndStat()
     {
         const SettledRecord& record = emitter.settled().back();
 
-        require(record.outcome.resultType == "filesystem_stat", "the stat names its result type");
+        require(record.outcome.resultType == "file_stat", "the stat names its result type");
 
         bool regular = false;
         const Value* regularValue = record.outcome.result.member("isRegular");
@@ -796,7 +829,7 @@ void checkListAndStat()
     ProtocolError directoryError;
     std::string directoryCorrelationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.stat",
+    require(invokeAndSettle(machines, capability, emitter, "file.stat",
                             argumentsWith({ { "path", Value::text(".") } }),
                             directoryCorrelationId, directoryOutcome, directoryError),
             "the directory stat settled");
@@ -816,7 +849,7 @@ void checkListAndStat()
     ProtocolError missingError;
     std::string missingCorrelationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.stat",
+    require(invokeAndSettle(machines, capability, emitter, "file.stat",
                             argumentsWith({ { "path", Value::text("absent.txt") } }),
                             missingCorrelationId, missingOutcome, missingError),
             "the stat of a nonexistent path settled");
@@ -834,7 +867,7 @@ void checkListAndStat()
 // Structured errors: an unknown operation, a missing argument and a read of a missing file.
 void checkStructuredErrors()
 {
-    std::cout << "native-filesystem-structured-errors\n";
+    std::cout << "native-file-structured-errors\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -844,10 +877,10 @@ void checkStructuredErrors()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
 
     CollectingEmitter emitter;
 
@@ -856,7 +889,7 @@ void checkStructuredErrors()
     std::string correlationId;
 
     InvocationRequest unknown;
-    unknown.operation = "filesystem.not.there";
+    unknown.operation = "file.not.there";
     unknown.arguments = argumentsWith({ { "path", Value::text("anything") } });
     unknown.correlationId = "verifier:unknown";
     unknown.emitter = &emitter;
@@ -874,7 +907,7 @@ void checkStructuredErrors()
             "the capability registers");
 
     InvocationRequest smuggled;
-    smuggled.operation = "filesystem.stat";
+    smuggled.operation = "file.stat";
     smuggled.arguments = argumentsWith({ { "path", Value::text("anything") }, { "smuggled", Value::text("x") } });
     smuggled.correlationId = "verifier:smuggled";
     smuggled.emitter = &emitter;
@@ -940,7 +973,7 @@ void checkStructuredErrors()
 // Several executions in flight at once, each progressing independently.
 void checkConcurrentInvocations()
 {
-    std::cout << "native-filesystem-concurrent-invocations\n";
+    std::cout << "native-file-concurrent-invocations\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -950,16 +983,16 @@ void checkConcurrentInvocations()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
     settings.transferChunkBytes = 32;
     settings.maximumConcurrentWorkers = 4;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
     writeSettings.transferChunkBytes = 32;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     FileReadSettings readSettings;
     readSettings.baseDirectory = root;
@@ -974,7 +1007,7 @@ void checkConcurrentInvocations()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("concurrent.txt") },
                                            { "content", Value::text(std::string(400, 'x')) } }),
                             correlationId, outcome, error),
@@ -1055,7 +1088,7 @@ void checkConcurrentInvocations()
 // Filesystem work does not obstruct unrelated state machines.
 void checkIndependentProgression()
 {
-    std::cout << "native-filesystem-independent-progression\n";
+    std::cout << "native-file-independent-progression\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1065,10 +1098,10 @@ void checkIndependentProgression()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     FileReadSettings readSettings;
     readSettings.baseDirectory = root;
@@ -1085,7 +1118,7 @@ void checkIndependentProgression()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("large.txt") },
                                            { "content", Value::text(std::string(20000, 'y')) } }),
                             correlationId, outcome, error, 8000),
@@ -1138,7 +1171,7 @@ void checkIndependentProgression()
 // Deferred settlement, correlation and cancellation.
 void checkDeferredSettlementAndCancellation()
 {
-    std::cout << "native-filesystem-deferred-settlement-and-cancellation\n";
+    std::cout << "native-file-deferred-settlement-and-cancellation\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1148,10 +1181,10 @@ void checkDeferredSettlementAndCancellation()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     FileReadSettings readSettings;
     readSettings.baseDirectory = root;
@@ -1165,7 +1198,7 @@ void checkDeferredSettlementAndCancellation()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("slow.txt") },
                                            { "content", Value::text(std::string(4000, 'z')) } }),
                             correlationId, outcome, error, 4000),
@@ -1247,7 +1280,7 @@ void checkDeferredSettlementAndCancellation()
 // The explicit concurrency boundary.
 void checkBoundedConcurrency()
 {
-    std::cout << "native-filesystem-bounded-concurrency\n";
+    std::cout << "native-file-bounded-concurrency\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1257,10 +1290,10 @@ void checkBoundedConcurrency()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     FileReadSettings readSettings;
     readSettings.baseDirectory = root;
@@ -1275,7 +1308,7 @@ void checkBoundedConcurrency()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("bounded.txt") },
                                            { "content", Value::text(std::string(2000, 'w')) } }),
                             correlationId, outcome, error, 4000),
@@ -1316,7 +1349,7 @@ void checkBoundedConcurrency()
 // the read accumulates up to the bound, and the requested range is returned.
 void checkRangedReadFromLargeFile()
 {
-    std::cout << "native-filesystem-ranged-read-from-large-file\n";
+    std::cout << "native-file-ranged-read-from-large-file\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1326,10 +1359,10 @@ void checkRangedReadFromLargeFile()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     CollectingEmitter emitter;
 
@@ -1344,7 +1377,7 @@ void checkRangedReadFromLargeFile()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "content", Value::text(content) } }),
                             correlationId, outcome, error, 8000),
@@ -1421,17 +1454,17 @@ void checkRangedReadFromLargeFile()
 // Capability registration and discovery, including the discoverable hosting distinction.
 void checkRegistrationAndDiscovery()
 {
-    std::cout << "native-filesystem-registration-and-discovery\n";
+    std::cout << "native-file-registration-and-discovery\n";
 
     StateMachineList machines;
 
-    NativeCapabilitySettings settings;
+    FileManipulationSettings settings;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
 
     const CapabilityDeclaration& declaration = capability.declaration();
 
-    require(declaration.namespaceName == "filesystem", "the capability identity is a hierarchical namespace");
+    require(declaration.namespaceName == "file", "the capability identity is a hierarchical namespace");
     require(declaration.origin == nativeHostingOrigin,
             "the hosting location is discoverable and is not part of the functional contract");
 
@@ -1444,7 +1477,7 @@ void checkRegistrationAndDiscovery()
         ++described;
     }
 
-    require(described == 4, "all four filesystem operations are described");
+    require(described == 8, "all eight file-manipulation operations are described");
 
     bool hasRead = false;
 
@@ -1452,8 +1485,8 @@ void checkRegistrationAndDiscovery()
         if (declared.name == "read")
             hasRead = true;
 
-    require(!hasRead, "the filesystem capability no longer declares a read operation: "
-                      "the one authoritative file reader is the file capability");
+    require(!hasRead, "the file-manipulation capability does not declare a read operation: "
+                      "the one authoritative file reader is the file capability's read operation");
 
     CapabilityRegistry registry;
     ProtocolError error;
@@ -1463,20 +1496,20 @@ void checkRegistrationAndDiscovery()
     require(registry.localCapabilityCount() == 1, "one local capability is registered");
 
     bool writeResolves = false;
-    require(registry.hasOperation("filesystem.write", writeResolves, error), "write resolves");
+    require(registry.hasOperation("file.write", writeResolves, error), "write resolves");
     require(writeResolves, "the write operation resolves to a local implementation");
 
     bool readResolves = false;
-    require(!registry.hasOperation("filesystem.read", readResolves, error),
-            "the superseded filesystem.read no longer resolves");
+    require(!registry.hasOperation("file.read", readResolves, error),
+            "the manipulation capability does not provide read: the file-reading capability owns it");
 
     bool local = false;
-    require(registry.hasOperation("filesystem.delete", local, error), "delete resolves");
+    require(registry.hasOperation("file.delete", local, error), "delete resolves");
     require(local, "the operation resolves to a local implementation");
-    require(!registry.hasOperation("filesystem.not.there", local, error), "an unknown operation does not resolve");
+    require(!registry.hasOperation("file.not.there", local, error), "an unknown operation does not resolve");
 
     const std::vector<CapabilityDeclaration> catalog = registry.catalog();
-    require(catalog.size() == 1 && catalog.front().namespaceName == "filesystem",
+    require(catalog.size() == 1 && catalog.front().namespaceName == "file",
             "discovery reports the capability with its hierarchical identity");
 
     // Mission 7 Stage 1: registration beyond the bound is refused explicitly,
@@ -1504,7 +1537,7 @@ void checkRegistrationAndDiscovery()
 // Diagnostics observe actual capability execution through the existing infrastructure.
 void checkDiagnosticVisibility()
 {
-    std::cout << "native-filesystem-diagnostic-visibility\n";
+    std::cout << "native-file-diagnostic-visibility\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1527,11 +1560,11 @@ void checkDiagnosticVisibility()
     auto diagnostics = machines.create<alice::engine::diagnostics::EngineDiagnostics>(machines, identity, &sink,
                                                            std::chrono::milliseconds(5));
 
-    NativeCapabilitySettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
     settings.transferChunkBytes = 32;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
 
     CollectingEmitter emitter;
 
@@ -1539,7 +1572,7 @@ void checkDiagnosticVisibility()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("observed.txt") },
                                            { "content", Value::text(std::string(2000, 'o')) } }),
                             correlationId, outcome, error, 4000),
@@ -1569,7 +1602,7 @@ void checkDiagnosticVisibility()
             "diagnostic records were published during capability execution");
 
     require(sink.last().find("file-read-execution") != std::string::npos ||
-            sink.last().find("filesystem-execution") != std::string::npos,
+            sink.last().find("file-manipulation-execution") != std::string::npos,
             "the diagnostic record names a native execution implementation");
     require(sink.last().find("\"syntheticWorkload\":false") != std::string::npos,
             "real capability activity is not labelled synthetic");
@@ -1577,8 +1610,8 @@ void checkDiagnosticVisibility()
     // The engine operates correctly with no diagnostic consumer.
     StateMachineList consumerless;
 
-    NativeCapabilitySettings plainSettings;
-    NativeFilesystemCapability plainCapability(consumerless, plainSettings);
+    FileManipulationSettings plainSettings;
+    NativeFileManipulationCapability plainCapability(consumerless, plainSettings);
 
     CollectingEmitter plainEmitter;
 
@@ -1586,7 +1619,7 @@ void checkDiagnosticVisibility()
     ProtocolError plainError;
     std::string plainCorrelationId;
 
-    require(invokeAndSettle(consumerless, plainCapability, plainEmitter, "filesystem.stat",
+    require(invokeAndSettle(consumerless, plainCapability, plainEmitter, "file.stat",
                             argumentsWith({ { "path", Value::text("/") } }),
                             plainCorrelationId, plainOutcome, plainError, 400),
             "a capability executes with no diagnostic consumer at all");
@@ -1811,7 +1844,7 @@ std::shared_ptr<ProtocolSession> firstReadySession(const std::shared_ptr<Connect
 
 void checkSessionIntegration()
 {
-    std::cout << "native-filesystem-session-integration\n";
+    std::cout << "native-file-session-integration\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1841,17 +1874,17 @@ void checkSessionIntegration()
     require(progressUntil(machines, [&readiness] { return readiness.isReady(); }, 400),
             "the listening endpoint reaches readiness");
 
-    NativeCapabilitySettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
     settings.transferChunkBytes = 64;
 
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
 
     ProtocolError registrationError;
 
     require(context->capabilities().registerLocal("native-engine", capability.declaration(),
                                                  &capability, registrationError),
-            "the native filesystem capability registers on the engine side");
+            "the native file capability registers on the engine side");
 
     FileReadSettings readSettings;
     readSettings.baseDirectory = root;
@@ -1897,7 +1930,7 @@ void checkSessionIntegration()
 
     // The exact payload transmitted, so a malformed report names its own cause.
     const std::string writePayload =
-        R"({"kind":"invoke","id":"verifier-peer:1","operation":"filesystem.write",)"
+        R"({"kind":"invoke","id":"verifier-peer:1","operation":"file.write",)"
         R"("content":{"path":"through-the-session.txt","content":"written over TCP"}})";
 
     std::cout << "    transmitted payload: " << writePayload << '\n';
@@ -1953,11 +1986,11 @@ void checkSessionIntegration()
 
     // Several invocations outstanding at once.
     require(writeFrame(descriptor,
-                        R"({"kind":"invoke","id":"verifier-peer:3","operation":"filesystem.stat",)"
+                        R"({"kind":"invoke","id":"verifier-peer:3","operation":"file.stat",)"
                         R"("content":{"path":"through-the-session.txt"}})"),
             "the stat invocation is transmitted");
     require(writeFrame(descriptor,
-                        R"({"kind":"invoke","id":"verifier-peer:4","operation":"filesystem.not.there",)"
+                        R"({"kind":"invoke","id":"verifier-peer:4","operation":"file.not.there",)"
                         R"("content":{}})"),
             "an unknown operation invocation is transmitted");
 
@@ -2105,7 +2138,7 @@ void checkBashRun()
 // truncated flag stays truthful.
 void checkCharacterBoundaryTruncation()
 {
-    std::cout << "native-filesystem-character-boundary-truncation\n";
+    std::cout << "native-file-character-boundary-truncation\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -2115,10 +2148,10 @@ void checkCharacterBoundaryTruncation()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     CapabilityRegistry registry;
     ProtocolError registrationError;
@@ -2137,7 +2170,7 @@ void checkCharacterBoundaryTruncation()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "content", Value::text(content) } }),
                             correlationId, outcome, error),
@@ -2280,10 +2313,10 @@ void checkSearchLiteralAndRegex()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     CapabilityRegistry registry;
     ProtocolError registrationError;
@@ -2297,7 +2330,7 @@ void checkSearchLiteralAndRegex()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "content", Value::text(content) } }),
                             correlationId, outcome, error),
@@ -2350,8 +2383,8 @@ void checkSearchLiteralAndRegex()
     require(text.find(":3: TODO: also fix that\n") != std::string::npos,
             "the second match is presented with its line number and content");
 
-    // Structured, directly queryable evidence: the matches array carries path,
-    // line and content members.
+    // Structured, directly queryable WAS metadata: the matches array carries
+    // path and line members, and never a second copy of the matching content.
     const Value* matchesValue = literalSettled.result.member("matches");
     require(matchesValue != nullptr && matchesValue->isArray() && matchesValue->size() == 2,
             "the structured evidence carries exactly the matching rows");
@@ -2361,19 +2394,29 @@ void checkSearchLiteralAndRegex()
         const Value* first = matchesValue->element(0);
         const Value* second = matchesValue->element(1);
 
-        std::string firstLine;
         std::int64_t firstNumber = 0;
+        std::int64_t secondNumber = 0;
 
         require(first != nullptr && first->member("line") != nullptr &&
                 first->member("line")->isInteger() && first->member("line")->asInteger(firstNumber),
                 "the first match carries its line number");
         require(firstNumber == 1, "the first match's line number is exact");
 
-        std::string firstContent;
-        require(second != nullptr && second->member("content") != nullptr &&
-                second->member("content")->asString(firstContent),
-                "the second match carries its content");
-        require(firstContent == "TODO: also fix that", "the second match's content is exact");
+        require(second != nullptr && second->member("line") != nullptr &&
+                second->member("line")->isInteger() && second->member("line")->asInteger(secondNumber),
+                "the second match carries its line number");
+        require(secondNumber == 3, "the second match's line number is exact");
+
+        std::string firstPath;
+        require(first != nullptr && first->member("path") != nullptr &&
+                first->member("path")->isString() && first->member("path")->asString(firstPath) &&
+                firstPath.find("notes.txt") != std::string::npos,
+                "the structured rows name the searched file");
+
+        require(first != nullptr && first->member("content") == nullptr,
+                "the structured rows carry no duplicate copy of the content");
+        require(second != nullptr && second->member("content") == nullptr,
+                "the structured rows carry no duplicate copy of the content");
     }
 
     // Regular-expression matching: a word-boundary pattern finds the same lines.
@@ -2470,10 +2513,10 @@ void checkSearchRecursiveTraversalAndFiltering()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     CollectingEmitter emitter;
 
@@ -2482,25 +2525,25 @@ void checkSearchRecursiveTraversalAndFiltering()
     std::string correlationId;
 
     // A small project tree: two matching files and one non-matching file.
-    // The filesystem capability does not create parent directories, so the
+    // The file capability does not create parent directories, so the
     // directories are created directly in the isolated root.
     std::error_code directoryError;
     std::filesystem::create_directories(std::filesystem::path(root) / "src", directoryError);
     require(!directoryError, "the src directory was created");
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("src/alpha.cpp") },
                                            { "content", Value::text("int alpha() { return 1; }\n") } }),
                             correlationId, outcome, error),
             "src/alpha.cpp was written");
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("src/beta.cpp") },
                                            { "content", Value::text("int beta() { return 2; }\n") } }),
                             correlationId, outcome, error),
             "src/beta.cpp was written");
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("src/gamma.txt") },
                                            { "content", Value::text("notes about alpha\n") } }),
                             correlationId, outcome, error),
@@ -2650,10 +2693,10 @@ void checkSearchGitignoreAndUtf8()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     CollectingEmitter emitter;
 
@@ -2661,7 +2704,7 @@ void checkSearchGitignoreAndUtf8()
     ProtocolError error;
     std::string correlationId;
 
-    // A .gitignore excluding the build directory. The filesystem capability
+    // A .gitignore excluding the build directory. The file capability
     // does not create parent directories, so the directories are created
     // directly in the isolated root.
     std::error_code directoryError;
@@ -2670,19 +2713,19 @@ void checkSearchGitignoreAndUtf8()
     std::filesystem::create_directories(std::filesystem::path(root) / "build", directoryError);
     require(!directoryError, "the build directory was created");
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(".gitignore") },
                                            { "content", Value::text("build/\n") } }),
                             correlationId, outcome, error),
             "the .gitignore was written");
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("src/keep.cpp") },
                                            { "content", Value::text("héllo wörld\n") } }),
                             correlationId, outcome, error),
             "src/keep.cpp was written");
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("build/generated.cpp") },
                                            { "content", Value::text("héllo wörld\n") } }),
                             correlationId, outcome, error),
@@ -2739,10 +2782,10 @@ void checkSearchBoundsAndContinuation()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     CollectingEmitter emitter;
 
@@ -2753,7 +2796,7 @@ void checkSearchBoundsAndContinuation()
     const std::string content =
         "first\nsecond\nthird\nfourth\nfifth\n";
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("lines.txt") },
                                            { "content", Value::text(content) } }),
                             correlationId, outcome, error),
@@ -2865,10 +2908,10 @@ void checkSearchCancellation()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     CollectingEmitter emitter;
 
@@ -2879,7 +2922,7 @@ void checkSearchCancellation()
     // A large fixture so the search runs across many opportunities.
     const std::string content = std::string(200, 'x') + "\n" + std::string(200, 'y') + "\n";
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("big.txt") },
                                            { "content", Value::text(content) } }),
                             correlationId, outcome, error),
@@ -2938,10 +2981,10 @@ void checkSearchProviderPresentation()
 
     StateMachineList machines;
 
-    NativeCapabilitySettings writeSettings;
+    FileManipulationSettings writeSettings;
     writeSettings.baseDirectory = root;
 
-    NativeFilesystemCapability writeCapability(machines, writeSettings);
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
 
     FileSearchSettings searchSettings;
     searchSettings.baseDirectory = root;
@@ -2958,7 +3001,7 @@ void checkSearchProviderPresentation()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, writeCapability, emitter, "filesystem.write",
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("presented.txt") },
                                            { "content", Value::text("findme here\n") } }),
                             correlationId, outcome, error),
@@ -3001,6 +3044,611 @@ void checkSearchProviderPresentation()
     std::filesystem::remove_all(root);
 }
 
+// A recursive source search containing a compiled binary: the binary is
+// excluded from text searches by default, and explicit operator control
+// searches it anyway.
+void checkSearchBinaryExclusion()
+{
+    std::cout << "native-file-search-binary-exclusion\n";
+
+    const std::string root = isolatedRoot();
+    require(!root.empty(), "an isolated storage root was created");
+
+    if (root.empty())
+        return;
+
+    StateMachineList machines;
+
+    writeFile(root + "/app.cpp", "int hook_native_capabilities_test() {}\n");
+    writeFile(root + "/notes.txt", "native_capabilities_test notes\n");
+    writeFile(root + "/data.bin",
+              std::string("native_capabilities_test") + '\0' + "binary payload\x01\x02\n");
+
+    FileSearchSettings searchSettings;
+    searchSettings.baseDirectory = root;
+    searchSettings.transferChunkBytes = 64;
+
+    NativeFileSearchCapability searchCapability(machines, searchSettings);
+
+    CollectingEmitter emitter;
+
+    InvocationOutcome outcome;
+    ProtocolError error;
+    std::string correlationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text(".") },
+                                            { "pattern", Value::text("native_capabilities_test") } }),
+                            correlationId, outcome, error),
+            "the recursive search settled");
+
+    InvocationOutcome settled = settledOutcomeFor(correlationId, emitter);
+
+    require(settled.succeeded, "the binary-exclusion search succeeded");
+
+    std::int64_t matchCount = 0;
+    const Value* countValue = settled.result.member("match_count");
+    require(countValue != nullptr && countValue->isInteger() && countValue->asInteger(matchCount),
+            "the search reports its count");
+    require(matchCount == 2, "only the text source files are searched; the compiled binary is excluded");
+
+    std::string text;
+    require(settled.result.member("text") != nullptr &&
+            settled.result.member("text")->asString(text),
+            "the search carries readable text");
+    require(text.find("data.bin") == std::string::npos,
+            "the binary file contributes nothing to the presented result");
+    require(text.find("app.cpp:1:") != std::string::npos,
+            "the source match is presented with path and line number");
+
+    // Explicit operator control: include_binary searches the binary anyway.
+    InvocationOutcome includedOutcome;
+    ProtocolError includedError;
+    std::string includedCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text(".") },
+                                            { "pattern", Value::text("native_capabilities_test") },
+                                            { "include_binary", Value::boolean(true) } }),
+                            includedCorrelationId, includedOutcome, includedError),
+            "the binary-including search settled");
+
+    InvocationOutcome includedSettled = settledOutcomeFor(includedCorrelationId, emitter);
+
+    require(includedSettled.succeeded, "the binary-including search succeeded");
+
+    std::int64_t includedCount = 0;
+    const Value* includedCountValue = includedSettled.result.member("match_count");
+    require(includedCountValue != nullptr && includedCountValue->isInteger() &&
+            includedCountValue->asInteger(includedCount),
+            "the binary-including search reports its count");
+    require(includedCount == 3, "explicit operator control searches the binary file");
+
+    require(searchCapability.settledExecutionCount() == searchCapability.spawnedExecutionCount(),
+            "every spawned search execution settled");
+
+    std::filesystem::remove_all(root);
+}
+
+// Ignored build directories are not recursively traversed, ancestor .gitignore
+// rules apply when a subdirectory is searched, and explicit operator control
+// searches ignored files anyway.
+void checkSearchIgnoredBuildDirectories()
+{
+    std::cout << "native-file-search-ignored-build-directories\n";
+
+    const std::string root = isolatedRoot();
+    require(!root.empty(), "an isolated storage root was created");
+
+    if (root.empty())
+        return;
+
+    StateMachineList machines;
+
+    std::error_code directoryError;
+    std::filesystem::create_directories(std::filesystem::path(root) / "build", directoryError);
+    require(!directoryError, "the build directory was created");
+    std::filesystem::create_directories(std::filesystem::path(root) / "src", directoryError);
+    require(!directoryError, "the src directory was created");
+
+    writeFile(root + "/.gitignore", "build/\n*.o\n");
+    writeFile(root + "/build/generated.cpp", "native_capabilities_test generated\n");
+    writeFile(root + "/src/keep.cpp", "native_capabilities_test kept\n");
+
+    FileSearchSettings searchSettings;
+    searchSettings.baseDirectory = root;
+    searchSettings.transferChunkBytes = 64;
+
+    NativeFileSearchCapability searchCapability(machines, searchSettings);
+
+    CollectingEmitter emitter;
+
+    InvocationOutcome outcome;
+    ProtocolError error;
+    std::string correlationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text(".") },
+                                            { "pattern", Value::text("native_capabilities_test") } }),
+                            correlationId, outcome, error),
+            "the ignored-directory search settled");
+
+    InvocationOutcome settled = settledOutcomeFor(correlationId, emitter);
+
+    require(settled.succeeded, "the ignored-directory search succeeded");
+
+    std::int64_t matchCount = 0;
+    const Value* countValue = settled.result.member("match_count");
+    require(countValue != nullptr && countValue->isInteger() && countValue->asInteger(matchCount),
+            "the search reports its count");
+    require(matchCount == 1, "the ignored build directory is not recursively traversed");
+
+    std::string text;
+    require(settled.result.member("text") != nullptr &&
+            settled.result.member("text")->asString(text),
+            "the search carries readable text");
+    require(text.find("build/") == std::string::npos,
+            "the ignored build directory contributes nothing");
+
+    // Explicit operator control: include_ignored searches ignored files too.
+    InvocationOutcome ignoredOutcome;
+    ProtocolError ignoredError;
+    std::string ignoredCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text(".") },
+                                            { "pattern", Value::text("native_capabilities_test") },
+                                            { "include_ignored", Value::boolean(true) } }),
+                            ignoredCorrelationId, ignoredOutcome, ignoredError),
+            "the ignored-including search settled");
+
+    InvocationOutcome ignoredSettled = settledOutcomeFor(ignoredCorrelationId, emitter);
+
+    require(ignoredSettled.succeeded, "the ignored-including search succeeded");
+
+    std::int64_t ignoredCount = 0;
+    const Value* ignoredCountValue = ignoredSettled.result.member("match_count");
+    require(ignoredCountValue != nullptr && ignoredCountValue->isInteger() &&
+            ignoredCountValue->asInteger(ignoredCount),
+            "the ignored-including search reports its count");
+    require(ignoredCount == 2, "explicit operator control searches the ignored build directory");
+
+    // A searched subdirectory obeys the repository's ancestor .gitignore rules.
+    const std::string repo = root + "/repo";
+    std::filesystem::create_directories(std::filesystem::path(repo) / ".git", directoryError);
+    require(!directoryError, "the repository marker directory was created");
+    std::filesystem::create_directories(std::filesystem::path(repo) / "proj" / "generated", directoryError);
+    require(!directoryError, "the proj/generated directory was created");
+    std::filesystem::create_directories(std::filesystem::path(repo) / "proj" / "src", directoryError);
+    require(!directoryError, "the proj/src directory was created");
+
+    writeFile(repo + "/.gitignore", "generated/\n");
+    writeFile(repo + "/proj/generated/out.cpp", "native_capabilities_test generated\n");
+    writeFile(repo + "/proj/src/keep.cpp", "native_capabilities_test kept\n");
+
+    InvocationOutcome ancestorOutcome;
+    ProtocolError ancestorError;
+    std::string ancestorCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text("repo/proj") },
+                                            { "pattern", Value::text("native_capabilities_test") } }),
+                            ancestorCorrelationId, ancestorOutcome, ancestorError),
+            "the ancestor-rule search settled");
+
+    InvocationOutcome ancestorSettled = settledOutcomeFor(ancestorCorrelationId, emitter);
+
+    require(ancestorSettled.succeeded, "the ancestor-rule search succeeded");
+
+    std::int64_t ancestorCount = 0;
+    const Value* ancestorCountValue = ancestorSettled.result.member("match_count");
+    require(ancestorCountValue != nullptr && ancestorCountValue->isInteger() &&
+            ancestorCountValue->asInteger(ancestorCount),
+            "the ancestor-rule search reports its count");
+    require(ancestorCount == 1, "the ancestor .gitignore rule applies when searching a subdirectory");
+
+    std::filesystem::remove_all(root);
+}
+
+// A matching line several hundred kilobytes long is presented truncated at
+// the configured per-line byte bound, the truncation is reported truthfully,
+// and continuation advances past the oversized line without repeating it.
+void checkSearchOversizedLine()
+{
+    std::cout << "native-file-search-oversized-line\n";
+
+    const std::string root = isolatedRoot();
+    require(!root.empty(), "an isolated storage root was created");
+
+    if (root.empty())
+        return;
+
+    StateMachineList machines;
+
+    FileSearchSettings searchSettings;
+    searchSettings.baseDirectory = root;
+    searchSettings.transferChunkBytes = 64;
+    searchSettings.maximumLineBytes = 512;
+
+    NativeFileSearchCapability searchCapability(machines, searchSettings);
+
+    CollectingEmitter emitter;
+
+    // One matching line several hundred kilobytes long, built from complete
+    // multibyte characters so the bound cut lands on a character boundary,
+    // plus one normal matching line after it.
+    std::string oversized = "needle ";
+
+    for (int index = 0; index < 150000; ++index)
+        oversized += "\xc3\xa9";
+
+    writeFile(root + "/long.txt", oversized + "\nneedle tail\n");
+
+    InvocationOutcome outcome;
+    ProtocolError error;
+    std::string correlationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text("long.txt") },
+                                            { "pattern", Value::text("needle") } }),
+                            correlationId, outcome, error),
+            "the oversized-line search settled");
+
+    InvocationOutcome settled = settledOutcomeFor(correlationId, emitter);
+
+    require(settled.succeeded, "the oversized-line search succeeded");
+
+    std::int64_t matchCount = 0;
+    const Value* countValue = settled.result.member("match_count");
+    require(countValue != nullptr && countValue->isInteger() && countValue->asInteger(matchCount),
+            "the oversized-line search reports its count");
+    require(matchCount == 2, "both matching lines are found");
+
+    bool truncated = false;
+    const Value* truncatedValue = settled.result.member("truncated");
+    require(truncatedValue != nullptr && truncatedValue->isBoolean() &&
+            truncatedValue->asBoolean(truncated),
+            "the oversized-line search reports truncation");
+    require(truncated, "the per-line byte bound reports truncation truthfully");
+
+    std::string text;
+    require(settled.result.member("text") != nullptr &&
+            settled.result.member("text")->asString(text),
+            "the oversized-line search carries readable text");
+
+    // The oversized match is presented with its path and line number, and its
+    // content stays within the configured bound ending at a complete UTF-8
+    // character, never through it.
+    const Value* matches = settled.result.member("matches");
+    require(matches != nullptr && matches->isArray() && matches->size() == 2,
+            "the structured evidence carries both matching rows");
+
+    std::string firstPath;
+    require(matches != nullptr && matches->isArray() && matches->size() >= 1 &&
+            matches->element(0) != nullptr && matches->element(0)->member("path") != nullptr &&
+            matches->element(0)->member("path")->isString() &&
+            matches->element(0)->member("path")->asString(firstPath),
+            "the first match carries its path");
+
+    const std::string firstLine = text.substr(0, text.find('\n'));
+    const std::string prefix = firstPath + ":1: ";
+
+    require(firstLine.compare(0, prefix.size(), prefix) == 0,
+            "the oversized match is presented with its path and line number");
+    require(firstLine.size() <= prefix.size() + searchSettings.maximumLineBytes,
+            "the oversized line is presented within the configured per-line bound");
+    require(!firstLine.empty() && firstLine.back() != '\xc3',
+            "the bound cut ends at a complete character, never through it");
+
+    // The continuation cursor advances past the oversized line: continuing
+    // neither repeats it nor stalls on it.
+    std::string cursorFile;
+    std::int64_t cursorLine = 0;
+
+    const Value* cursorFileValue = settled.result.member("after_file");
+    const Value* cursorLineValue = settled.result.member("after_line");
+
+    require(cursorFileValue != nullptr && cursorFileValue->isString() &&
+            cursorFileValue->asString(cursorFile) &&
+            cursorLineValue != nullptr && cursorLineValue->isInteger() &&
+            cursorLineValue->asInteger(cursorLine),
+            "the oversized-line search reports its continuation cursor");
+    require(cursorLine == 2, "the cursor advances past the oversized line");
+
+    InvocationOutcome continuationOutcome;
+    ProtocolError continuationError;
+    std::string continuationCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text("long.txt") },
+                                            { "pattern", Value::text("needle") },
+                                            { "after_file", Value::text(cursorFile) },
+                                            { "after_line", Value::integer(cursorLine) } }),
+                            continuationCorrelationId, continuationOutcome, continuationError),
+            "the oversized-line continuation settled");
+
+    InvocationOutcome continuationSettled = settledOutcomeFor(continuationCorrelationId, emitter);
+
+    require(continuationSettled.succeeded, "the oversized-line continuation succeeded");
+
+    std::string continuationText;
+    require(continuationSettled.result.member("text") != nullptr &&
+            continuationSettled.result.member("text")->asString(continuationText),
+            "the continuation carries readable text");
+    require(continuationText.find(":1: needle ") == std::string::npos,
+            "the continuation does not repeat the oversized line");
+    require(continuationText.empty(), "nothing remains after the cursor");
+
+    std::filesystem::remove_all(root);
+}
+
+// The aggregate serialized result bound stops the search independently of the
+// match-count limit, every page stays within its bound, and continuation
+// across files and line ranges never repeats a previously returned match.
+void checkSearchAggregateBoundAndContinuation()
+{
+    std::cout << "native-file-search-aggregate-bound-and-continuation\n";
+
+    const std::string root = isolatedRoot();
+    require(!root.empty(), "an isolated storage root was created");
+
+    if (root.empty())
+        return;
+
+    StateMachineList machines;
+
+    std::error_code directoryError;
+    std::filesystem::create_directories(std::filesystem::path(root) / "sub", directoryError);
+    require(!directoryError, "the sub directory was created");
+
+    // Seventy matching lines across two files: the aggregate bound stops the
+    // first page well before every match.
+    std::string many;
+
+    for (int index = 1; index <= 60; ++index)
+        many += "hit line " + std::to_string(index) + "\n";
+
+    std::string other;
+
+    for (int index = 1; index <= 10; ++index)
+        other += "hit other " + std::to_string(index) + "\n";
+
+    writeFile(root + "/many.txt", many);
+    writeFile(root + "/sub/other.txt", other);
+
+    FileSearchSettings searchSettings;
+    searchSettings.baseDirectory = root;
+    searchSettings.transferChunkBytes = 64;
+    searchSettings.maximumResultBytes = 2048;
+
+    NativeFileSearchCapability searchCapability(machines, searchSettings);
+
+    CollectingEmitter emitter;
+
+    InvocationOutcome outcome;
+    ProtocolError error;
+    std::string correlationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text(".") },
+                                            { "pattern", Value::text("hit") } }),
+                            correlationId, outcome, error),
+            "the aggregate-bounded search settled");
+
+    InvocationOutcome settled = settledOutcomeFor(correlationId, emitter);
+
+    require(settled.succeeded, "the aggregate-bounded search succeeded");
+
+    std::int64_t matchCount = 0;
+    const Value* countValue = settled.result.member("match_count");
+    require(countValue != nullptr && countValue->isInteger() && countValue->asInteger(matchCount),
+            "the aggregate-bounded search reports its count");
+    require(matchCount > 0 && matchCount < 70,
+            "the aggregate serialized bound stopped the search before every match");
+
+    bool truncated = false;
+    const Value* truncatedValue = settled.result.member("truncated");
+    require(truncatedValue != nullptr && truncatedValue->isBoolean() &&
+            truncatedValue->asBoolean(truncated),
+            "the aggregate-bounded search reports truncation");
+    require(truncated, "the aggregate bound reports truncation truthfully");
+
+    // The actual serialized representation stays within the configured bound.
+    require(settled.result.serialize().size() <= searchSettings.maximumResultBytes,
+            "the serialized result stays within the aggregate bound");
+
+    std::string allText;
+
+    const Value* firstTextValue = settled.result.member("text");
+    require(firstTextValue != nullptr && firstTextValue->isString() &&
+            firstTextValue->asString(allText),
+            "the first page carries readable text");
+
+    bool complete = false;
+
+    const Value* completeValue = settled.result.member("complete");
+    require(completeValue != nullptr && completeValue->isBoolean() &&
+            completeValue->asBoolean(complete),
+            "the first page reports completion");
+    require(!complete, "the bounded first page does not report completion");
+
+    // Drive continuation pages until the search completes. Each page stays
+    // within its bound, and no previously returned match is repeated.
+    std::size_t pageCount = 1;
+    std::int64_t totalCount = matchCount;
+
+    while (!complete && pageCount < 40)
+    {
+        std::string cursorFile;
+        std::int64_t cursorLine = 0;
+
+        const Value* cursorFileValue = settled.result.member("after_file");
+        const Value* cursorLineValue = settled.result.member("after_line");
+
+        require(cursorFileValue != nullptr && cursorFileValue->isString() &&
+                cursorFileValue->asString(cursorFile) &&
+                cursorLineValue != nullptr && cursorLineValue->isInteger() &&
+                cursorLineValue->asInteger(cursorLine),
+                "the page reports its continuation cursor");
+
+        InvocationOutcome pageOutcome;
+        ProtocolError pageError;
+        std::string pageCorrelationId;
+
+        require(invokeFileSearch(machines, searchCapability, emitter,
+                                argumentsWith({ { "path", Value::text(".") },
+                                                { "pattern", Value::text("hit") },
+                                                { "after_file", Value::text(cursorFile) },
+                                                { "after_line", Value::integer(cursorLine) } }),
+                                pageCorrelationId, pageOutcome, pageError),
+                "the continuation page settled");
+
+        settled = settledOutcomeFor(pageCorrelationId, emitter);
+
+        require(settled.succeeded, "the continuation page succeeded");
+        require(settled.result.serialize().size() <= searchSettings.maximumResultBytes,
+                "the continuation page stays within the aggregate bound");
+
+        std::string pageText;
+        const Value* pageTextValue = settled.result.member("text");
+        require(pageTextValue != nullptr && pageTextValue->isString() &&
+                pageTextValue->asString(pageText),
+                "the continuation page carries readable text");
+        allText += pageText;
+
+        std::int64_t pageMatchCount = 0;
+        const Value* pageCountValue = settled.result.member("match_count");
+        require(pageCountValue != nullptr && pageCountValue->isInteger() &&
+                pageCountValue->asInteger(pageMatchCount),
+                "the continuation page reports its count");
+        totalCount += pageMatchCount;
+
+        completeValue = settled.result.member("complete");
+        require(completeValue != nullptr && completeValue->isBoolean() &&
+                completeValue->asBoolean(complete),
+                "the continuation page reports completion");
+
+        ++pageCount;
+    }
+
+    require(complete, "continuation reaches completion within its page bound");
+    require(pageCount > 1, "the bounded search needed more than one continuation page");
+    require(totalCount <= 70, "no match is repeated across the continuation pages");
+    require(totalCount + static_cast<std::int64_t>(pageCount) >= 70,
+            "continuation reaches every match within at most one loss per page");
+    require(allText.find("hit other") != std::string::npos,
+            "continuation searches the later file across the tree");
+
+    std::filesystem::remove_all(root);
+}
+
+// The actual provider-facing result representation: the serialized result is
+// what the tool worker commits and delivers to the model, so matching content
+// appears exactly once and the structured rows carry metadata only.
+void checkSearchProviderRepresentation()
+{
+    std::cout << "native-file-search-provider-representation\n";
+
+    const std::string root = isolatedRoot();
+    require(!root.empty(), "an isolated storage root was created");
+
+    if (root.empty())
+        return;
+
+    StateMachineList machines;
+
+    writeFile(root + "/present.txt", "findme here\nfindme there\n");
+
+    FileSearchSettings searchSettings;
+    searchSettings.baseDirectory = root;
+    searchSettings.transferChunkBytes = 64;
+
+    NativeFileSearchCapability searchCapability(machines, searchSettings);
+
+    CapabilityRegistry registry;
+    ProtocolError registrationError;
+
+    CollectingEmitter emitter;
+
+    require(registry.registerLocal("native-engine", searchCapability.declaration(),
+                                   &searchCapability, registrationError),
+            "the file-search capability registers through the universal contract");
+
+    // Invoke through the registry, exactly as the agentic loop dispatches it.
+    InvocationRequest request;
+    request.operation = "file.search";
+    request.arguments = argumentsWith({ { "path", Value::text("present.txt") },
+                                        { "pattern", Value::text("findme") } });
+    request.correlationId = "representation:1";
+    request.emitter = &emitter;
+
+    InvocationOutcome dispatched;
+    ProtocolError dispatchError;
+
+    const bool dispatchedOk = registry.invoke(request, dispatched, dispatchError);
+    require(dispatchedOk, "the registry dispatched the file-search invocation");
+    require(dispatched.deferred, "the invocation reports deferred settlement");
+
+    require(progressUntil(machines, [&emitter] { return settledFor("representation:1", emitter) > 0; }, 4000),
+            "the registry-dispatched search settled");
+
+    InvocationOutcome presented = settledOutcomeFor("representation:1", emitter);
+
+    require(presented.succeeded, "the provider-facing search succeeded");
+
+    // The actual provider-facing representation: the serialized result is
+    // exactly what the tool worker commits and delivers to the model.
+    const std::string serialized = presented.result.serialize();
+
+    // The matching content is delivered exactly once: never duplicated
+    // between the structured evidence and the rendered text.
+    std::size_t occurrences = 0;
+
+    for (std::size_t at = 0; (at = serialized.find("findme here", at)) != std::string::npos; at += 1)
+        ++occurrences;
+
+    require(occurrences == 1, "the matching content is delivered to the model exactly once");
+
+    // Structured metadata remains queryable: path and line per row, and no
+    // content member anywhere in the structured evidence.
+    const Value* matches = presented.result.member("matches");
+    require(matches != nullptr && matches->isArray() && matches->size() == 2,
+            "the structured evidence carries exactly the matching rows");
+
+    if (matches != nullptr && matches->isArray() && matches->size() >= 2)
+    {
+        const Value* first = matches->element(0);
+
+        std::string firstPath;
+        std::int64_t firstLine = 0;
+
+        require(first != nullptr && first->member("path") != nullptr &&
+                first->member("path")->isString() && first->member("path")->asString(firstPath) &&
+                first->member("line") != nullptr && first->member("line")->isInteger() &&
+                first->member("line")->asInteger(firstLine),
+                "the first structured row carries path and line metadata");
+        require(firstLine == 1, "the first structured row's line number is exact");
+        require(firstPath.find("present.txt") != std::string::npos,
+                "the first structured row names the searched file");
+        require(first->member("content") == nullptr,
+                "the structured rows carry no duplicate copy of the content");
+    }
+
+    // The concise plain-text presentation.
+    std::string text;
+    require(presented.result.member("text") != nullptr &&
+            presented.result.member("text")->asString(text),
+            "the provider-facing result carries readable text");
+    require(text.find(":1: findme here") != std::string::npos &&
+            text.find(":2: findme there") != std::string::npos,
+            "both matches are presented as concise plain text");
+
+    // The serialized result stays within the configured aggregate bound.
+    require(serialized.size() <= 64u * 1024u,
+            "the serialized result stays within the configured bound");
+
+    std::filesystem::remove_all(root);
+}
 
 // Mission 7 Stage 1 (T9): the file namespace collision is resolved. Registering
 // file.read and file.search under one participant yields a catalog containing
@@ -3027,8 +3675,13 @@ void checkFileNamespaceCatalog()
     searchSettings.baseDirectory = root;
     searchSettings.transferChunkBytes = 4096;
 
+    FileManipulationSettings manipulationSettings;
+    manipulationSettings.baseDirectory = root;
+    manipulationSettings.transferChunkBytes = 4096;
+
     NativeFileReadCapability readCapability(machines, readSettings);
     NativeFileSearchCapability searchCapability(machines, searchSettings);
+    NativeFileManipulationCapability manipulationCapability(machines, manipulationSettings);
 
     CapabilityRegistry registry;
     ProtocolError error;
@@ -3041,8 +3694,14 @@ void checkFileNamespaceCatalog()
                                   &searchCapability, error),
             "the file-search capability registers beside the file-reading capability");
 
+    require(registry.registerLocal("native-engine", manipulationCapability.declaration(),
+                                  &manipulationCapability, error),
+            "the file-manipulation capability registers beside the established file operations");
+
+    // Mission 8: every native file operation coexists in the actual catalog.
     std::size_t readDeclarations = 0;
     std::size_t searchDeclarations = 0;
+    std::size_t manipulationDeclarations = 0;
 
     for (const CapabilityDeclaration& declaration : registry.catalog())
         if (declaration.namespaceName == fileNamespace)
@@ -3052,10 +3711,23 @@ void checkFileNamespaceCatalog()
                     ++readDeclarations;
                 else if (declared.name == "search")
                     ++searchDeclarations;
+                else
+                    ++manipulationDeclarations;
             }
 
     require(readDeclarations == 1, "the catalog carries the file.read declaration");
     require(searchDeclarations == 1, "the catalog carries the file.search declaration");
+    require(manipulationDeclarations == 8,
+            "the catalog carries write, edit, append, delete, move, copy, list and stat");
+
+    // Mission 8: the obsolete operation names are absent from the catalog.
+    bool obsoletePresent = false;
+
+    for (const CapabilityDeclaration& declaration : registry.catalog())
+        if (declaration.namespaceName == "filesystem" || declaration.namespaceName == "source")
+            obsoletePresent = true;
+
+    require(!obsoletePresent, "no superseded filesystem or source namespace remains in the catalog");
 
     bool local = false;
 
@@ -3065,8 +3737,72 @@ void checkFileNamespaceCatalog()
     require(registry.hasOperation("file.search", local, error), "file.search resolves");
     require(local, "file.search resolves to a local implementation");
 
-    // A real file, read and searched through the registry exactly as the agentic
-// loop dispatches it: each invocation routes to its own implementation.
+    require(registry.hasOperation("file.write", local, error), "file.write resolves");
+    require(local, "file.write resolves to a local implementation");
+
+    require(registry.hasOperation("file.edit", local, error), "file.edit resolves");
+    require(local, "file.edit resolves to a local implementation");
+
+    require(registry.hasOperation("file.append", local, error), "file.append resolves");
+    require(local, "file.append resolves to a local implementation");
+
+    require(registry.hasOperation("file.delete", local, error), "file.delete resolves");
+    require(local, "file.delete resolves to a local implementation");
+
+    require(registry.hasOperation("file.move", local, error), "file.move resolves");
+    require(local, "file.move resolves to a local implementation");
+
+    require(registry.hasOperation("file.copy", local, error), "file.copy resolves");
+    require(local, "file.copy resolves to a local implementation");
+
+    require(registry.hasOperation("file.list", local, error), "file.list resolves");
+    require(local, "file.list resolves to a local implementation");
+
+    require(registry.hasOperation("file.stat", local, error), "file.stat resolves");
+    require(local, "file.stat resolves to a local implementation");
+
+    require(!registry.hasOperation("filesystem.write", local, error),
+            "the superseded filesystem.write does not resolve");
+    require(!registry.hasOperation("source.edit", local, error),
+            "the superseded source.edit does not resolve");
+    require(!registry.hasOperation("source.create", local, error),
+            "the superseded source.create does not resolve");
+
+    // Mission 8: the model-facing catalog presents every operation and resolves
+    // a model call back to its exact canonical operation.
+    ModelToolAdapter adapter;
+
+    std::vector<Value> tools;
+    std::string message;
+
+    const std::size_t encoded = adapter.encodeCatalog(registry.catalog(), tools, message,
+                                                     universalCommonParameters());
+
+    require(encoded == 10 && message.empty(),
+            "every native file operation encodes into the model-facing catalog");
+
+    for (const std::string& functionName : std::vector<std::string>{
+             "file_read", "file_search", "file_write", "file_edit", "file_append",
+             "file_delete", "file_move", "file_copy", "file_list", "file_stat" })
+    {
+        ResolvedOperation resolved;
+        std::string resolveMessage;
+
+        require(adapter.resolveOperation(functionName, resolved, resolveMessage) &&
+                resolved.operation == "file." + functionName.substr(5),
+                "the model call " + functionName + " resolves to its canonical operation");
+    }
+
+    ResolvedOperation obsoleteResolved;
+    std::string obsoleteMessage;
+
+    require(!adapter.resolveOperation("filesystem_write", obsoleteResolved, obsoleteMessage),
+            "the superseded filesystem_write is absent from the model-facing catalog");
+    require(!adapter.resolveOperation("source_edit", obsoleteResolved, obsoleteMessage),
+            "the superseded source_edit is absent from the model-facing catalog");
+
+    // A real file, read, written and searched through the registry exactly as the
+    // agentic loop dispatches it: each invocation routes to its own implementation.
     const std::string documentPath = root + "/catalog-document.txt";
 
     {
@@ -3123,6 +3859,34 @@ void checkFileNamespaceCatalog()
     InvocationOutcome searchSettled = settledOutcomeFor("catalog:search", emitter);
 
     require(searchSettled.succeeded, "the file.search invocation succeeded");
+
+    // A write through the registry produces a real file with its fingerprint.
+    const std::string writtenPath = root + "/catalog-written.txt";
+    const std::string writtenContent = "written through the catalog\n";
+
+    InvocationRequest writeRequest;
+    writeRequest.operation = "file.write";
+    writeRequest.arguments = argumentsWith({ { "path", Value::text(writtenPath) },
+                                            { "content", Value::text(writtenContent) } });
+    writeRequest.correlationId = "catalog:write";
+    writeRequest.emitter = &emitter;
+
+    InvocationOutcome writeOutcome;
+    ProtocolError writeError;
+
+    require(registry.invoke(writeRequest, writeOutcome, writeError),
+            "the registry dispatched the file.write invocation");
+    require(writeOutcome.deferred, "the write invocation reports deferred settlement");
+
+    require(progressUntil(machines, [&emitter] { return settledFor("catalog:write", emitter) > 0; }, 4000),
+            "the registry-dispatched write settled");
+
+    InvocationOutcome writeSettled = settledOutcomeFor("catalog:write", emitter);
+
+    require(writeSettled.succeeded, "the file.write invocation succeeded");
+    require(writeSettled.resultType == "file_write", "the write names its result type");
+    require(readFileText(writtenPath) == writtenContent,
+            "the written file holds exactly the content");
 
     // A duplicate operation registration is refused explicitly, naming the
     // condition, and never silently replaces the established capability.
@@ -3909,35 +4673,35 @@ int main(int argc, char** argv)
 
     const std::string check = argv[1];
 
-    if (check == "native-filesystem-write-and-read")
+    if (check == "native-file-write-and-read")
         checkWriteAndRead();
-    else if (check == "native-filesystem-delete-real-and-missing")
+    else if (check == "native-file-delete-real-and-missing")
         checkDeleteRealAndMissing();
-    else if (check == "native-filesystem-delete-failure")
+    else if (check == "native-file-delete-failure")
         checkDeleteFailure();
-    else if (check == "native-filesystem-list-and-stat")
+    else if (check == "native-file-list-and-stat")
         checkListAndStat();
-    else if (check == "native-filesystem-structured-errors")
+    else if (check == "native-file-structured-errors")
         checkStructuredErrors();
-    else if (check == "native-filesystem-concurrent-invocations")
+    else if (check == "native-file-concurrent-invocations")
         checkConcurrentInvocations();
-    else if (check == "native-filesystem-independent-progression")
+    else if (check == "native-file-independent-progression")
         checkIndependentProgression();
-    else if (check == "native-filesystem-deferred-settlement-and-cancellation")
+    else if (check == "native-file-deferred-settlement-and-cancellation")
         checkDeferredSettlementAndCancellation();
-    else if (check == "native-filesystem-bounded-concurrency")
+    else if (check == "native-file-bounded-concurrency")
         checkBoundedConcurrency();
-    else if (check == "native-filesystem-ranged-read-from-large-file")
+    else if (check == "native-file-ranged-read-from-large-file")
         checkRangedReadFromLargeFile();
-    else if (check == "native-filesystem-registration-and-discovery")
+    else if (check == "native-file-registration-and-discovery")
         checkRegistrationAndDiscovery();
-    else if (check == "native-filesystem-diagnostic-visibility")
+    else if (check == "native-file-diagnostic-visibility")
         checkDiagnosticVisibility();
-    else if (check == "native-filesystem-session-integration")
+    else if (check == "native-file-session-integration")
         checkSessionIntegration();
     else if (check == "native-bash-run")
         checkBashRun();
-    else if (check == "native-filesystem-character-boundary-truncation")
+    else if (check == "native-file-character-boundary-truncation")
         checkCharacterBoundaryTruncation();
     else if (check == "native-file-search-literal-and-regex")
         checkSearchLiteralAndRegex();
@@ -3951,6 +4715,16 @@ int main(int argc, char** argv)
         checkSearchCancellation();
     else if (check == "native-file-search-provider-presentation")
         checkSearchProviderPresentation();
+    else if (check == "native-file-search-binary-exclusion")
+        checkSearchBinaryExclusion();
+    else if (check == "native-file-search-ignored-build-directories")
+        checkSearchIgnoredBuildDirectories();
+    else if (check == "native-file-search-oversized-line")
+        checkSearchOversizedLine();
+    else if (check == "native-file-search-aggregate-bound-and-continuation")
+        checkSearchAggregateBoundAndContinuation();
+    else if (check == "native-file-search-provider-representation")
+        checkSearchProviderRepresentation();
     else if (check == "capability-file-namespace-catalog")
         checkFileNamespaceCatalog();
     else if (check == "bash-policy-refusals")

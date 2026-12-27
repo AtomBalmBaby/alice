@@ -1,17 +1,17 @@
 /**
- * Focused native verification for the Mission 11.9 native source-editing
- * capability.
+ * Focused native verification for the consolidated native file capability
+ * (Mission 8).
  *
  * One executable, dispatched by check name so each verification area has its own
  * CTest entry and its own real exit code.
  *
  * Every check exercises the production interfaces: the universal capability
- * contract, the native source-editing capability, its independent execution state
- * machines, the registered-instance processor, the established project registry
- * and workspace resolution, and the model-facing adapter catalog. Operations run
- * against real temporary files created inside an isolated storage root by the
- * test itself; nothing outside it is touched and no production data is involved.
- * No VS Code instance is connected or required.
+ * contract, the consolidated native file-manipulation capability, its independent
+ * execution state machines, the registered-instance processor, the established
+ * project registry and workspace resolution, and the model-facing adapter catalog.
+ * Operations run against real temporary files created inside an isolated storage
+ * root by the test itself; nothing outside it is touched and no production data
+ * is involved. No VS Code instance is connected or required.
  */
 
 #include <atomic>
@@ -87,7 +87,7 @@ bool progressUntil(StateMachineList& machines, const std::function<bool()>& cond
 std::string isolatedRoot()
 {
     const std::string pattern =
-        (std::filesystem::temp_directory_path() / "alice-source-edit-XXXXXX").string();
+        (std::filesystem::temp_directory_path() / "alice-file-edit-XXXXXX").string();
 
     std::string buffer = pattern;
     char* created = ::mkdtemp(&buffer[0]);
@@ -142,7 +142,7 @@ bool directoryHasTemporaryFile(const std::string& root)
 
     for (const std::filesystem::directory_entry& entry :
          std::filesystem::directory_iterator(root, ignored))
-        if (entry.path().filename().string().find(".alice-source-edit-") != std::string::npos)
+        if (entry.path().filename().string().find(".alice-file-edit-") != std::string::npos)
             return true;
 
     return false;
@@ -281,7 +281,7 @@ std::atomic<std::uint64_t> sequence{ 0 };
 
 // Invoke one operation and drive the registered collection until it settles.
 bool invokeAndSettle(StateMachineList& machines,
-                     NativeSourceEditCapability& capability,
+                     NativeFileManipulationCapability& capability,
                      CollectingEmitter& emitter,
                      const std::string& operation,
                      Value arguments,
@@ -400,11 +400,11 @@ bool invokeFileRead(StateMachineList& machines,
 // Checks
 // ---------------------------------------------------------------------------
 
-// File creation and whole-content replacement, with exact preservation and
-// explicit replacement semantics for an existing file.
-void checkCreateAndReplace()
+// Whole-file creation and fingerprint-guarded replacement, with exact
+// preservation and explicit replacement semantics for an existing file.
+void checkWriteAndReplace()
 {
-    std::cout << "source-edit-create-and-replace\n";
+    std::cout << "file-edit-write-and-replace\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -414,10 +414,10 @@ void checkCreateAndReplace()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     const std::string initial = "alpha\nbeta\n";
@@ -427,7 +427,7 @@ void checkCreateAndReplace()
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "source.create",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "content", Value::text(initial) } }),
                             correlationId, outcome, error),
@@ -436,7 +436,7 @@ void checkCreateAndReplace()
     InvocationOutcome created = lastSettled(emitter, correlationId);
 
     require(created.succeeded, "the create succeeded");
-    require(created.resultType == "source_create", "the create names its result type");
+    require(created.resultType == "file_write", "the create names its result type");
     require(memberBoolean(created.result, "created"), "the create result states creation");
     require(memberInteger(created.result, "bytes") == static_cast<std::int64_t>(initial.size()),
             "the create result reports the exact byte count");
@@ -449,7 +449,7 @@ void checkCreateAndReplace()
     // Whole-content replacement against the fingerprint the create reported.
     const std::string replacement = "alpha\nbeta revised\ngamma\n";
 
-    require(invokeAndSettle(machines, capability, emitter, "source.replace",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "expected_hash", Value::text(contentFingerprint(initial)) },
                                            { "content", Value::text(replacement) } }),
@@ -459,6 +459,7 @@ void checkCreateAndReplace()
     InvocationOutcome replaced = lastSettled(emitter, correlationId);
 
     require(replaced.succeeded, "the replace succeeded");
+    require(replaced.resultType == "file_write", "the replacement names its result type");
     require(memberText(replaced.result, "previous_hash") == contentFingerprint(initial),
             "the replace result reports the previous fingerprint");
     require(memberText(replaced.result, "content_hash") == contentFingerprint(replacement),
@@ -467,7 +468,7 @@ void checkCreateAndReplace()
     require(readFileText(path) == replacement, "the replaced file holds exactly the new content");
 
     // Replacing a nonexistent file is reported as such, with actionable recovery.
-    require(invokeAndSettle(machines, capability, emitter, "source.replace",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(root + "/missing.txt") },
                                            { "expected_hash", Value::text(contentFingerprint("x")) },
                                            { "content", Value::text("y") } }),
@@ -479,27 +480,24 @@ void checkCreateAndReplace()
     require(!missing.succeeded, "replacing a nonexistent file does not report success");
     require(missing.error.failure == ProtocolFailure::NotFound,
             "the nonexistent condition is reported as NOT_FOUND");
-    require(missing.error.message.find("source.create") != std::string::npos,
-            "the recovery names the create operation instead of requiring deletion");
 
-    // Creating an existing file is refused with explicit replacement semantics;
-    // deletion is never a prerequisite.
-    require(invokeAndSettle(machines, capability, emitter, "source.create",
+    // Replacing an existing file without its fingerprint is refused: replacement
+    // is guarded by the whole-document fingerprint from file.read.
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "content", Value::text("overwrite attempt") } }),
                             correlationId, outcome, error),
-            "the create of an existing file settled");
+            "the unguarded replacement settled");
 
     InvocationOutcome refused = lastSettled(emitter, correlationId);
 
-    require(!refused.succeeded, "creating an existing file does not report success");
+    require(!refused.succeeded, "replacing an existing file without a fingerprint does not report success");
     require(refused.error.failure == ProtocolFailure::InvalidArgument,
-            "the existing file is refused as an invalid argument");
+            "the missing fingerprint is refused as an invalid argument");
     require(!refused.error.executed, "nothing was executed, and that is stated");
-    require(refused.error.message.find("already exists") != std::string::npos &&
-            refused.error.message.find("Deletion is not required") != std::string::npos,
-            "the refusal states explicit replacement semantics without requiring deletion");
-    require(readFileText(path) == replacement, "the refused create left the file untouched");
+    require(refused.error.message.find("expected_hash is mandatory") != std::string::npos,
+            "the refusal names the mandatory fingerprint from file.read");
+    require(readFileText(path) == replacement, "the refused replacement left the file untouched");
 
     require(capability.settledExecutionCount() == capability.spawnedExecutionCount(),
             "every spawned execution settled");
@@ -510,7 +508,7 @@ void checkCreateAndReplace()
 // Reading with line numbers and the whole-document fingerprint.
 void checkReadLinesAndFingerprint()
 {
-    std::cout << "source-edit-read-lines-and-fingerprint\n";
+    std::cout << "file-edit-read-lines-and-fingerprint\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -519,9 +517,6 @@ void checkReadLinesAndFingerprint()
         return;
 
     StateMachineList machines;
-
-    SourceEditSettings settings;
-    settings.baseDirectory = root;
 
     FileReadSettings readSettings;
     readSettings.baseDirectory = root;
@@ -578,7 +573,7 @@ void checkReadLinesAndFingerprint()
 // Bounded line ranges.
 void checkBoundedRange()
 {
-    std::cout << "source-edit-bounded-range\n";
+    std::cout << "file-edit-bounded-range\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -587,9 +582,6 @@ void checkBoundedRange()
         return;
 
     StateMachineList machines;
-
-    SourceEditSettings settings;
-    settings.baseDirectory = root;
 
     FileReadSettings readSettings;
     readSettings.baseDirectory = root;
@@ -671,7 +663,7 @@ void checkBoundedRange()
 // Each supported line edit operation.
 void checkLineOperations()
 {
-    std::cout << "source-edit-line-operations\n";
+    std::cout << "file-edit-line-operations\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -681,10 +673,10 @@ void checkLineOperations()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     const std::string path = root + "/ops.txt";
@@ -700,7 +692,7 @@ void checkLineOperations()
     setRange(replace, 2, 2);
     setContentLines(replace, { "TWO" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { replace }),
                             correlationId, outcome, error),
             "the replace invocation settled");
@@ -716,7 +708,7 @@ void checkLineOperations()
     Value deletion = lineEdit("delete");
     setRange(deletion, 1, 1);
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { deletion }),
                             correlationId, outcome, error),
             "the delete invocation settled");
@@ -730,7 +722,7 @@ void checkLineOperations()
     setLine(insertion, 2);
     setContentLines(insertion, { "zero" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { insertion }),
                             correlationId, outcome, error),
             "the insert_before invocation settled");
@@ -744,7 +736,7 @@ void checkLineOperations()
     setLine(append, 3);
     setContentLines(append, { "four" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { append }),
                             correlationId, outcome, error),
             "the insert_after invocation settled");
@@ -758,7 +750,7 @@ void checkLineOperations()
     setLine(shorthand, 2);
     setContentLines(shorthand, { "zulu" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { shorthand }),
                             correlationId, outcome, error),
             "the line-shorthand replace settled");
@@ -773,7 +765,7 @@ void checkLineOperations()
 // Exact text replacement, line-specific and document-wide.
 void checkReplaceText()
 {
-    std::cout << "source-edit-replace-text\n";
+    std::cout << "file-edit-replace-text\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -783,10 +775,10 @@ void checkReplaceText()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     const std::string path = root + "/text.txt";
@@ -803,7 +795,7 @@ void checkReplaceText()
     specific.setMember("old_text", Value::text("hello"));
     setContentText(specific, "hi");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { specific }),
                             correlationId, outcome, error),
             "the line-specific replace_text settled");
@@ -819,7 +811,7 @@ void checkReplaceText()
     unique.setMember("old_text", Value::text("second"));
     setContentText(unique, "SECOND");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { unique }),
                             correlationId, outcome, error),
             "the unique replace_text settled");
@@ -835,7 +827,7 @@ void checkReplaceText()
     removal.setMember("old_text", Value::text("greeting "));
     setContentText(removal, "");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { removal }),
                             correlationId, outcome, error),
             "the removal replacement settled");
@@ -854,7 +846,7 @@ void checkReplaceText()
     mispositioned.setMember("old_text", Value::text("needle"));
     setContentText(mispositioned, "x");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { mispositioned }),
                             correlationId, outcome, error),
             "the mispositioned replace_text settled");
@@ -873,7 +865,7 @@ void checkReplaceText()
     repeated.setMember("old_text", Value::text("e"));
     setContentText(repeated, "x");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { repeated }),
                             correlationId, outcome, error),
             "the multiply repeated old_text settled");
@@ -894,7 +886,7 @@ void checkReplaceText()
     duplicated.setMember("old_text", Value::text("tap"));
     setContentText(duplicated, "top");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { duplicated }),
                             correlationId, outcome, error),
             "the ambiguous unique replace_text settled");
@@ -913,7 +905,7 @@ void checkReplaceText()
     conflicting.setMember("old_text", Value::text("tap"));
     setContentText(conflicting, "top");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { conflicting }),
                             correlationId, outcome, error),
             "the conflicting targeting settled");
@@ -930,7 +922,7 @@ void checkReplaceText()
     crossing.setMember("old_text", Value::text("ta\np"));
     setContentText(crossing, "top");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { crossing }),
                             correlationId, outcome, error),
             "the newline-bearing old_text settled");
@@ -948,7 +940,7 @@ void checkReplaceText()
 // Multiple coordinated edits against one original snapshot.
 void checkMultipleEditsOneSnapshot()
 {
-    std::cout << "source-edit-multiple-edits-one-snapshot\n";
+    std::cout << "file-edit-multiple-edits-one-snapshot\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -958,10 +950,10 @@ void checkMultipleEditsOneSnapshot()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     const std::string path = root + "/multi.txt";
@@ -997,7 +989,7 @@ void checkMultipleEditsOneSnapshot()
     edits.push_back(insertZeroth);
     edits.push_back(replaceThird);
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(original), edits),
                             correlationId, outcome, error),
             "the coordinated edit invocation settled");
@@ -1044,7 +1036,7 @@ void checkMultipleEditsOneSnapshot()
 // Stale fingerprints and unusable fingerprints.
 void checkStaleFingerprint()
 {
-    std::cout << "source-edit-stale-fingerprint\n";
+    std::cout << "file-edit-stale-fingerprint\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1054,10 +1046,10 @@ void checkStaleFingerprint()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     const std::string path = root + "/stale.txt";
@@ -1077,7 +1069,7 @@ void checkStaleFingerprint()
     setLine(staleEdit, 1);
     setContentLines(staleEdit, { "ALPHA" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(original), { staleEdit }),
                             correlationId, outcome, error),
             "the stale edit settled");
@@ -1093,7 +1085,7 @@ void checkStaleFingerprint()
     require(readFileText(path) == external, "no changes were applied to the changed file");
 
     // The same for a whole-content replacement.
-    require(invokeAndSettle(machines, capability, emitter, "source.replace",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "expected_hash", Value::text(contentFingerprint(original)) },
                                            { "content", Value::text("replaced") } }),
@@ -1104,8 +1096,8 @@ void checkStaleFingerprint()
             "a stale replacement does not report success");
     require(readFileText(path) == external, "the replacement left the changed file untouched");
 
-    // A missing expected_hash is mandatory.
-    require(invokeAndSettle(machines, capability, emitter, "source.replace",
+    // A missing expected_hash is mandatory for an existing file's replacement.
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "content", Value::text("replaced") } }),
                             correlationId, outcome, error),
@@ -1118,7 +1110,7 @@ void checkStaleFingerprint()
             "a missing expected_hash is refused with its recovery");
 
     // An unsupported algorithm is reported, not accommodated.
-    require(invokeAndSettle(machines, capability, emitter, "source.replace",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "expected_hash", Value::text("xxh64:0000000000000000") },
                                            { "content", Value::text("replaced") } }),
@@ -1137,7 +1129,7 @@ void checkStaleFingerprint()
 // Ambiguous, overlapping and no-op edits, and failed-edit atomicity.
 void checkAmbiguousAndOverlapping()
 {
-    std::cout << "source-edit-ambiguous-and-overlapping-edits\n";
+    std::cout << "file-edit-ambiguous-and-overlapping-edits\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1147,10 +1139,10 @@ void checkAmbiguousAndOverlapping()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     const std::string path = root + "/overlap.txt";
@@ -1172,7 +1164,7 @@ void checkAmbiguousAndOverlapping()
     setRange(secondRange, 2, 3);
     setContentLines(secondRange, { "y" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { firstRange, secondRange }),
                             correlationId, outcome, error),
             "the overlapping edits settled");
@@ -1194,7 +1186,7 @@ void checkAmbiguousAndOverlapping()
     setLine(insertAfter, 1);
     setContentLines(insertAfter, { "q" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { insertBefore, insertAfter }),
                             correlationId, outcome, error),
             "the touched-boundary inserts settled");
@@ -1213,7 +1205,7 @@ void checkAmbiguousAndOverlapping()
     ambiguousRange.setMember("end_line", Value::integer(2));
     setContentLines(ambiguousRange, { "x" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { ambiguousRange }),
                             correlationId, outcome, error),
             "the ambiguous range settled");
@@ -1229,7 +1221,7 @@ void checkAmbiguousAndOverlapping()
     setLine(unknownOperation, 1);
     setContentLines(unknownOperation, { "x" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { unknownOperation }),
                             correlationId, outcome, error),
             "the unknown operation settled");
@@ -1245,7 +1237,7 @@ void checkAmbiguousAndOverlapping()
     setLine(unexpectedField, 1);
     setContentLines(unexpectedField, { "x" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { unexpectedField }),
                             correlationId, outcome, error),
             "the unexpected field settled");
@@ -1261,7 +1253,7 @@ void checkAmbiguousAndOverlapping()
     setRange(noop, 1, 1);
     setContentLines(noop, { "one" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { noop }),
                             correlationId, outcome, error),
             "the no-op edit settled");
@@ -1281,7 +1273,7 @@ void checkAmbiguousAndOverlapping()
     Value invalidEdit = lineEdit("delete");
     setRange(invalidEdit, 2, 9);
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, fingerprint, { validEdit, invalidEdit }),
                             correlationId, outcome, error),
             "the partially invalid edit settled");
@@ -1302,7 +1294,7 @@ void checkAmbiguousAndOverlapping()
 // Unicode, whitespace and line-ending preservation.
 void checkUnicodeWhitespaceLineEndings()
 {
-    std::cout << "source-edit-unicode-whitespace-line-endings\n";
+    std::cout << "file-edit-unicode-whitespace-line-endings\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1312,10 +1304,10 @@ void checkUnicodeWhitespaceLineEndings()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     InvocationOutcome outcome;
@@ -1332,7 +1324,7 @@ void checkUnicodeWhitespaceLineEndings()
     setLine(crlfEdit, 2);
     setContentLines(crlfEdit, { "b\u00e9ta revised" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(crlfPath, contentFingerprint(crlfOriginal), { crlfEdit }),
                             correlationId, outcome, error),
             "the CRLF edit settled");
@@ -1377,7 +1369,7 @@ void checkUnicodeWhitespaceLineEndings()
     setLine(appendEdit, 2);
     setContentLines(appendEdit, { "gamma" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(unterminatedPath, contentFingerprint("alpha\nbeta"),
                                           { appendEdit }),
                             correlationId, outcome, error),
@@ -1391,7 +1383,7 @@ void checkUnicodeWhitespaceLineEndings()
     Value deleteEdit = lineEdit("delete");
     setRange(deleteEdit, 3, 3);
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(unterminatedPath, contentFingerprint("alpha\nbeta\ngamma"),
                                           { deleteEdit }),
                             correlationId, outcome, error),
@@ -1412,7 +1404,7 @@ void checkUnicodeWhitespaceLineEndings()
     indentedEdit.setMember("old_text", Value::text("1"));
     setContentText(indentedEdit, "2");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(indentedPath, contentFingerprint(indented), { indentedEdit }),
                             correlationId, outcome, error),
             "the indented replacement settled");
@@ -1425,7 +1417,7 @@ void checkUnicodeWhitespaceLineEndings()
     const std::string unicodePath = root + "/unicode.txt";
     const std::string unicode = "h\u00e9llo \u6f22\u5b57 \U0001F600\n";
 
-    require(invokeAndSettle(machines, capability, emitter, "source.create",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(unicodePath) },
                                            { "content", Value::text(unicode) } }),
                             correlationId, outcome, error),
@@ -1442,7 +1434,7 @@ void checkUnicodeWhitespaceLineEndings()
 // Project isolation across distinct worktrees.
 void checkProjectIsolation()
 {
-    std::cout << "source-edit-project-isolation\n";
+    std::cout << "file-edit-project-isolation\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1487,11 +1479,11 @@ void checkProjectIsolation()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
     settings.workspaceResolver = &resolver;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     InvocationOutcome outcome;
@@ -1499,7 +1491,7 @@ void checkProjectIsolation()
     std::string correlationId;
 
     // A relative path resolves against the originating session's own workspace.
-    require(invokeAndSettle(machines, capability, emitter, "source.create",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("notes.txt") },
                                            { "content", Value::text("a notes\n") } }),
                             correlationId, outcome, error, "session-a"),
@@ -1511,7 +1503,7 @@ void checkProjectIsolation()
     require(!std::filesystem::exists(worktreeB + "/notes.txt"),
             "worktree B is untouched by session A");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.create",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("notes.txt") },
                                            { "content", Value::text("b notes\n") } }),
                             correlationId, outcome, error, "session-b"),
@@ -1528,7 +1520,7 @@ void checkProjectIsolation()
     setLine(projectEdit, 1);
     setContentLines(projectEdit, { "A notes revised" });
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments("notes.txt", contentFingerprint("a notes\n"), { projectEdit }),
                             correlationId, outcome, error, "session-a"),
             "session A edit settled");
@@ -1543,7 +1535,7 @@ void checkProjectIsolation()
 // Authorization boundaries: unassociated sessions and absolute paths.
 void checkAuthorizationBoundaries()
 {
-    std::cout << "source-edit-authorization-boundaries\n";
+    std::cout << "file-edit-authorization-boundaries\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1564,18 +1556,18 @@ void checkAuthorizationBoundaries()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
     settings.workspaceResolver = &resolver;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     InvocationOutcome outcome;
     ProtocolError error;
     std::string correlationId;
 
-    require(invokeAndSettle(machines, capability, emitter, "source.create",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("fallback.txt") },
                                            { "content", Value::text("fallback\n") } }),
                             correlationId, outcome, error, "session-c"),
@@ -1587,7 +1579,7 @@ void checkAuthorizationBoundaries()
 
     // A session without any recorded association at all behaves the same way;
     // the absence is never accommodated with an invented workspace.
-    require(invokeAndSettle(machines, capability, emitter, "source.create",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text("unrecorded.txt") },
                                            { "content", Value::text("unrecorded\n") } }),
                             correlationId, outcome, error, "session-unknown"),
@@ -1601,7 +1593,7 @@ void checkAuthorizationBoundaries()
     // restriction is applied by the native engine.
     const std::string absolute = root + "/absolute.txt";
 
-    require(invokeAndSettle(machines, capability, emitter, "source.create",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(absolute) },
                                            { "content", Value::text("absolute\n") } }),
                             correlationId, outcome, error, "session-c"),
@@ -1617,7 +1609,7 @@ void checkAuthorizationBoundaries()
 // Registration, discovery and the model-facing catalog.
 void checkRegistrationAndCatalog()
 {
-    std::cout << "source-edit-registration-and-catalog\n";
+    std::cout << "file-edit-registration-and-catalog\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1627,17 +1619,17 @@ void checkRegistrationAndCatalog()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
 
     CapabilityRegistry registry;
     ProtocolError registrationError;
 
     require(registry.registerLocal("native-engine", capability.declaration(), &capability,
                                    registrationError),
-            "the source capability registers through the universal contract");
+            "the file capability registers through the universal contract");
 
     const std::vector<CapabilityDeclaration> catalog = registry.catalogFor("session-catalog");
 
@@ -1645,15 +1637,15 @@ void checkRegistrationAndCatalog()
     std::size_t operationCount = 0;
 
     for (const CapabilityDeclaration& declaration : catalog)
-        if (declaration.namespaceName == sourceNamespace)
+        if (declaration.namespaceName == fileNamespace)
         {
             carried = true;
             operationCount = declaration.operations.size();
         }
 
-    require(carried, "the source namespace appears in the session's project-aware catalog");
-    require(operationCount == 4,
-            "the catalog carries create, append, replace and edit; reading is the file capability");
+    require(carried, "the file namespace appears in the session's project-aware catalog");
+    require(operationCount == 8,
+            "the catalog carries write, edit, append, delete, move, copy, list and stat");
 
     ModelToolAdapter adapter;
 
@@ -1664,7 +1656,7 @@ void checkRegistrationAndCatalog()
                                                      universalCommonParameters());
 
     require(encoded == operationCount && message.empty(),
-            "every source operation encodes into the model-facing catalog");
+            "every file operation encodes into the model-facing catalog");
 
     bool hasEditFunction = false;
 
@@ -1672,7 +1664,7 @@ void checkRegistrationAndCatalog()
     {
         const Value* function = tool.member("function");
 
-        if (function != nullptr && memberText(*function, "name") == "source_edit")
+        if (function != nullptr && memberText(*function, "name") == "file_edit")
             hasEditFunction = true;
     }
 
@@ -1681,8 +1673,8 @@ void checkRegistrationAndCatalog()
     ResolvedOperation resolved;
     std::string resolveMessage;
 
-    require(adapter.resolveOperation("source_edit", resolved, resolveMessage) &&
-            resolved.operation == "source.edit",
+    require(adapter.resolveOperation("file_edit", resolved, resolveMessage) &&
+            resolved.operation == "file.edit",
             "a model call resolves back to the exact canonical operation");
 
     // The universal purpose parameter is invocation metadata, not an operation
@@ -1697,7 +1689,7 @@ void checkRegistrationAndCatalog()
                                       { "edits", Value::array(std::vector<Value>{ purposeEdit }) },
                                       { "purpose", Value::text("rename the first line") } });
 
-    const CanonicalToolCall call = adapter.translateCall(0, "call-1", "source_edit",
+    const CanonicalToolCall call = adapter.translateCall(0, "call-1", "file_edit",
                                                          arguments.serialize());
 
     require(call.complete && call.operationResolved,
@@ -1859,7 +1851,7 @@ bool commitSuccessfulSourceResult(const std::shared_ptr<SessionStore>& store,
 // receives the invocation exactly as the registry dispatches it for a
 // translated model tool call.
 bool invokeThroughRegistry(StateMachineList& machines,
-                           NativeSourceEditCapability& capability,
+                           NativeFileManipulationCapability& capability,
                            CollectingEmitter& emitter,
                            const std::string& operation,
                            Value arguments,
@@ -1904,7 +1896,7 @@ bool invokeThroughRegistry(StateMachineList& machines,
 // preserved exactly, and the legacy array shape stays compatible.
 void checkMultilineContent()
 {
-    std::cout << "source-edit-multiline-content\n";
+    std::cout << "file-edit-multiline-content\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -1914,10 +1906,10 @@ void checkMultilineContent()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     InvocationOutcome outcome;
@@ -1936,7 +1928,7 @@ void checkMultilineContent()
     setRange(replaceEdit, 1, 2);
     setContentText(replaceEdit, multiline);
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(initial), { replaceEdit }),
                             correlationId, outcome, error),
             "the multiline replacement settled");
@@ -1960,7 +1952,7 @@ void checkMultilineContent()
     setLine(insertEdit, 3);
     setContentText(insertEdit, inserted);
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(multiline), { insertEdit }),
                             correlationId, outcome, error),
             "the multiline insertion settled");
@@ -1976,7 +1968,7 @@ void checkMultilineContent()
     setLine(beforeEdit, 1);
     setContentText(beforeEdit, "# header\n");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(afterInsert), { beforeEdit }),
                             correlationId, outcome, error),
             "the multiline insert_before settled");
@@ -1991,7 +1983,7 @@ void checkMultilineContent()
 
     const std::string afterHeader = "# header\n" + afterInsert;
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(afterHeader), { deleteEdit }),
                             correlationId, outcome, error),
             "the multiline range deletion settled");
@@ -2010,7 +2002,7 @@ void checkMultilineContent()
     const std::string afterDelete =
         std::string("    print(\"hi\")\n\n") + inserted + "    return 0\n";
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(afterDelete), { arrayEdit }),
                             correlationId, outcome, error),
             "the legacy array replacement settled");
@@ -2021,7 +2013,7 @@ void checkMultilineContent()
             "the legacy array replacement lands exactly");
 
     // Whole-content replacement with an ordinary multiline string.
-    require(invokeAndSettle(machines, capability, emitter, "source.replace",
+    require(invokeAndSettle(machines, capability, emitter, "file.write",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "expected_hash", Value::text(contentFingerprint(readFileText(path))) },
                                            { "content", Value::text("whole\nreplacement\n\nend\n") } }),
@@ -2043,7 +2035,7 @@ void checkMultilineContent()
 // resulting fingerprint in the result.
 void checkAppendOperation()
 {
-    std::cout << "source-edit-append\n";
+    std::cout << "file-edit-append\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -2053,10 +2045,10 @@ void checkAppendOperation()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     InvocationOutcome outcome;
@@ -2069,7 +2061,7 @@ void checkAppendOperation()
     writeFileText(path, initial);
 
     // Append without a fingerprint appends directly.
-    require(invokeAndSettle(machines, capability, emitter, "source.append",
+    require(invokeAndSettle(machines, capability, emitter, "file.append",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "content", Value::text("# a note\n") } }),
                             correlationId, outcome, error),
@@ -2078,7 +2070,7 @@ void checkAppendOperation()
     InvocationOutcome appended = lastSettled(emitter, correlationId);
 
     require(appended.succeeded, "the append succeeded");
-    require(appended.resultType == "source_append", "the append names its result type");
+    require(appended.resultType == "file_append", "the append names its result type");
     require(readFileText(path) == initial + "# a note\n",
             "the appended content lands at the end exactly");
     require(memberText(appended.result, "previous_hash") == contentFingerprint(initial),
@@ -2089,7 +2081,7 @@ void checkAppendOperation()
     // Append with a matching fingerprint verifies the file is unchanged.
     const std::string current = readFileText(path);
 
-    require(invokeAndSettle(machines, capability, emitter, "source.append",
+    require(invokeAndSettle(machines, capability, emitter, "file.append",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "expected_hash", Value::text(contentFingerprint(current)) },
                                            { "content", Value::text("# second note\n") } }),
@@ -2101,7 +2093,7 @@ void checkAppendOperation()
             "the verified append lands exactly");
 
     // A stale fingerprint with no committed history is refused and changes nothing.
-    require(invokeAndSettle(machines, capability, emitter, "source.append",
+    require(invokeAndSettle(machines, capability, emitter, "file.append",
                             argumentsWith({ { "path", Value::text(path) },
                                            { "expected_hash", Value::text(contentFingerprint(initial)) },
                                            { "content", Value::text("# stale\n") } }),
@@ -2117,7 +2109,7 @@ void checkAppendOperation()
             "the stale append changed nothing");
 
     // Appending to a nonexistent file is reported with actionable recovery.
-    require(invokeAndSettle(machines, capability, emitter, "source.append",
+    require(invokeAndSettle(machines, capability, emitter, "file.append",
                             argumentsWith({ { "path", Value::text(root + "/missing.txt") },
                                            { "content", Value::text("x\n") } }),
                             correlationId, outcome, error),
@@ -2128,8 +2120,8 @@ void checkAppendOperation()
     require(!missing.succeeded, "appending to a nonexistent file does not report success");
     require(missing.error.failure == ProtocolFailure::NotFound,
             "the nonexistent condition is reported as NOT_FOUND");
-    require(missing.error.message.find("source.create") != std::string::npos,
-            "the recovery names the create operation instead of requiring deletion");
+    require(missing.error.message.find("file.write") != std::string::npos,
+            "the recovery names the write operation instead of requiring deletion");
 
     require(!directoryHasTemporaryFile(root), "no temporary edit file was left behind");
     require(capability.settledExecutionCount() > 0, "every spawned execution settled");
@@ -2143,7 +2135,7 @@ void checkAppendOperation()
 // other sessions and other paths retain the refusal.
 void checkStaleFingerprintRecovery()
 {
-    std::cout << "source-edit-stale-fingerprint-recovery\n";
+    std::cout << "file-edit-stale-fingerprint-recovery\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -2191,7 +2183,7 @@ void checkStaleFingerprintRecovery()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
     settings.sessionStoreResolver = [store](const std::string& sessionId)
     {
@@ -2199,7 +2191,7 @@ void checkStaleFingerprintRecovery()
         return store;
     };
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     InvocationOutcome outcome;
@@ -2215,14 +2207,14 @@ void checkStaleFingerprintRecovery()
     const std::string invocationId = "inv-1";
     const std::string originalFingerprint = contentFingerprint(original);
 
-    // Commit the successful source result exactly as the production tool worker
+    // Commit the successful file result exactly as the production tool worker
     // commits it: the serialized result carries the path and the fingerprint.
     const std::string resultContent =
         "{\"path\":\"" + path + "\",\"content_hash\":\"" + originalFingerprint +
         "\",\"bytes\":11,\"total_lines\":2}";
 
     require(commitSuccessfulSourceResult(store, sessionId, invocationId, resultContent),
-            "the successful source result was committed");
+            "the successful file result was committed");
     // The file changed outside the invocation. The stale fingerprint was
     // previously issued for this session and path, so the edit recovers.
     writeFileText(path, external);
@@ -2231,7 +2223,7 @@ void checkStaleFingerprintRecovery()
     setLine(staleEdit, 1);
     setContentText(staleEdit, "ALPHA");
 
-    require(invokeThroughRegistry(machines, capability, emitter, "source.edit",
+    require(invokeThroughRegistry(machines, capability, emitter, "file.edit",
                                   editArguments(path, originalFingerprint, { staleEdit }),
                                   correlationId, outcome, error, sessionId),
             "the recovered stale edit settled through the model-facing path");
@@ -2255,7 +2247,7 @@ void checkStaleFingerprintRecovery()
     const std::string otherPath = root + "/other-session.txt";
     writeFileText(otherPath, external);
 
-    require(invokeThroughRegistry(machines, capability, emitter, "source.edit",
+    require(invokeThroughRegistry(machines, capability, emitter, "file.edit",
                                   editArguments(otherPath, originalFingerprint,
                                                { [&] { Value e = lineEdit("replace"); setLine(e, 1); setContentText(e, "X"); return e; }() }),
                                   correlationId, outcome, error, "different-session"),
@@ -2272,7 +2264,7 @@ void checkStaleFingerprintRecovery()
     const std::string unknownPath = root + "/unknown.txt";
     writeFileText(unknownPath, external);
 
-    require(invokeThroughRegistry(machines, capability, emitter, "source.edit",
+    require(invokeThroughRegistry(machines, capability, emitter, "file.edit",
                                   editArguments(unknownPath, contentFingerprint("never issued"),
                                                { [&] { Value e = lineEdit("replace"); setLine(e, 1); setContentText(e, "Y"); return e; }() }),
                                   correlationId, outcome, error, sessionId),
@@ -2285,7 +2277,7 @@ void checkStaleFingerprintRecovery()
 
     // The same fingerprint for a different canonical path in the same session
     // is not prior issuance for this path: the refusal stands.
-    require(invokeThroughRegistry(machines, capability, emitter, "source.edit",
+    require(invokeThroughRegistry(machines, capability, emitter, "file.edit",
                                   editArguments(unknownPath, originalFingerprint,
                                                { [&] { Value e = lineEdit("replace"); setLine(e, 1); setContentText(e, "Z"); return e; }() }),
                                   correlationId, outcome, error, sessionId),
@@ -2304,7 +2296,7 @@ void checkStaleFingerprintRecovery()
 // shape and provides a valid example where appropriate.
 void checkInvalidEditRequests()
 {
-    std::cout << "source-edit-invalid-edit-requests\n";
+    std::cout << "file-edit-invalid-edit-requests\n";
 
     const std::string root = isolatedRoot();
     require(!root.empty(), "an isolated storage root was created");
@@ -2314,10 +2306,10 @@ void checkInvalidEditRequests()
 
     StateMachineList machines;
 
-    SourceEditSettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
 
-    NativeSourceEditCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
     CollectingEmitter emitter;
 
     InvocationOutcome outcome;
@@ -2334,7 +2326,7 @@ void checkInvalidEditRequests()
     setLine(wrongContent, 1);
     wrongContent.setMember("content", Value::integer(7));
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(initial), { wrongContent }),
                             correlationId, outcome, error),
             "the wrong-content edit settled");
@@ -2353,7 +2345,7 @@ void checkInvalidEditRequests()
     setContentText(unexpected, "x");
     unexpected.setMember("colour", Value::text("green"));
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(initial), { unexpected }),
                             correlationId, outcome, error),
             "the unexpected-field edit settled");
@@ -2370,7 +2362,7 @@ void checkInvalidEditRequests()
     setLine(outOfRange, 9);
     setContentText(outOfRange, "x");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(initial), { outOfRange }),
                             correlationId, outcome, error),
             "the out-of-range edit settled");
@@ -2382,7 +2374,7 @@ void checkInvalidEditRequests()
             "the validation names the valid line range");
 
     // An empty edits array is refused with its shape.
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(initial), {}),
                             correlationId, outcome, error),
             "the empty-edits invocation settled");
@@ -2398,7 +2390,7 @@ void checkInvalidEditRequests()
     setLine(unknownOperation, 1);
     setContentText(unknownOperation, "x");
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(initial), { unknownOperation }),
                             correlationId, outcome, error),
             "the unknown-operation edit settled");
@@ -2413,7 +2405,7 @@ void checkInvalidEditRequests()
     Value missingContent = lineEdit("insert_after");
     setLine(missingContent, 2);
 
-    require(invokeAndSettle(machines, capability, emitter, "source.edit",
+    require(invokeAndSettle(machines, capability, emitter, "file.edit",
                             editArguments(path, contentFingerprint(initial), { missingContent }),
                             correlationId, outcome, error),
             "the missing-content edit settled");
@@ -2430,6 +2422,207 @@ void checkInvalidEditRequests()
 
     cleanup(root);
 }
+
+// ---------------------------------------------------------------------------
+// Mission 8 consolidation checks: move, copy, delete, list, stat.
+// ---------------------------------------------------------------------------
+
+// Movement and renaming relocate a file with its content and fingerprint intact.
+void checkMoveAndCopy()
+{
+    std::cout << "file-edit-move-and-copy\n";
+
+    const std::string root = isolatedRoot();
+    require(!root.empty(), "an isolated storage root was created");
+
+    if (root.empty())
+        return;
+
+    StateMachineList machines;
+
+    FileManipulationSettings settings;
+    settings.baseDirectory = root;
+
+    NativeFileManipulationCapability capability(machines, settings);
+    CollectingEmitter emitter;
+
+    InvocationOutcome outcome;
+    ProtocolError error;
+    std::string correlationId;
+
+    const std::string path = root + "/source.txt";
+    const std::string content = "payload\n";
+
+    writeFileText(path, content);
+
+    // Move to a new name within the same directory.
+    require(invokeAndSettle(machines, capability, emitter, "file.move",
+                            argumentsWith({ { "path", Value::text(path) },
+                                           { "destination", Value::text(root + "/moved.txt") } }),
+                            correlationId, outcome, error),
+            "the move invocation settled");
+
+    InvocationOutcome moved = lastSettled(emitter, correlationId);
+
+    require(moved.succeeded, "the move succeeded");
+    require(moved.resultType == "file_move", "the move names its result type");
+    require(!std::filesystem::exists(path), "the original path no longer exists");
+    require(readFileText(root + "/moved.txt") == content, "the moved file holds the original content");
+    require(memberText(moved.result, "content_hash") == contentFingerprint(content),
+            "the move result reports the unchanged content fingerprint");
+
+    // Move a nonexistent file is reported as such.
+    require(invokeAndSettle(machines, capability, emitter, "file.move",
+                            argumentsWith({ { "path", Value::text(root + "/never.txt") },
+                                           { "destination", Value::text(root + "/target.txt") } }),
+                            correlationId, outcome, error),
+            "the move of a nonexistent file settled");
+
+    InvocationOutcome missingMove = lastSettled(emitter, correlationId);
+
+    require(!missingMove.succeeded, "moving a nonexistent file does not report success");
+    require(missingMove.error.failure == ProtocolFailure::NotFound,
+            "the nonexistent condition is reported as NOT_FOUND");
+
+    // Copy duplicates the file atomically, leaving the source intact.
+    require(invokeAndSettle(machines, capability, emitter, "file.copy",
+                            argumentsWith({ { "path", Value::text(root + "/moved.txt") },
+                                           { "destination", Value::text(root + "/copied.txt") } }),
+                            correlationId, outcome, error),
+            "the copy invocation settled");
+
+    InvocationOutcome copied = lastSettled(emitter, correlationId);
+
+    require(copied.succeeded, "the copy succeeded");
+    require(copied.resultType == "file_copy", "the copy names its result type");
+    require(std::filesystem::exists(root + "/moved.txt"), "the source file remains");
+    require(readFileText(root + "/copied.txt") == content, "the copy holds the source content");
+    require(memberText(copied.result, "content_hash") == contentFingerprint(content),
+            "the copy result reports the copied content fingerprint");
+    require(memberBoolean(copied.result, "atomic"), "the copy is committed atomically");
+
+    // A copy of a nonexistent file is reported as such.
+    require(invokeAndSettle(machines, capability, emitter, "file.copy",
+                            argumentsWith({ { "path", Value::text(root + "/never.txt") },
+                                           { "destination", Value::text(root + "/target.txt") } }),
+                            correlationId, outcome, error),
+            "the copy of a nonexistent file settled");
+
+    InvocationOutcome missingCopy = lastSettled(emitter, correlationId);
+
+    require(!missingCopy.succeeded, "copying a nonexistent file does not report success");
+    require(missingCopy.error.failure == ProtocolFailure::NotFound,
+            "the nonexistent condition is reported as NOT_FOUND");
+
+    require(capability.settledExecutionCount() == capability.spawnedExecutionCount(),
+            "every spawned execution settled");
+
+    cleanup(root);
+}
+
+// Delete, list and stat against real temporary files.
+void checkDeleteListAndStat()
+{
+    std::cout << "file-edit-delete-list-and-stat\n";
+
+    const std::string root = isolatedRoot();
+    require(!root.empty(), "an isolated storage root was created");
+
+    if (root.empty())
+        return;
+
+    StateMachineList machines;
+
+    FileManipulationSettings settings;
+    settings.baseDirectory = root;
+
+    NativeFileManipulationCapability capability(machines, settings);
+    CollectingEmitter emitter;
+
+    InvocationOutcome outcome;
+    ProtocolError error;
+    std::string correlationId;
+
+    // Stat an existing file.
+    const std::string path = root + "/stat.txt";
+    writeFileText(path, "inspected\n");
+
+    require(invokeAndSettle(machines, capability, emitter, "file.stat",
+                            argumentsWith({ { "path", Value::text(path) } }),
+                            correlationId, outcome, error),
+            "the stat invocation settled");
+
+    InvocationOutcome stat = lastSettled(emitter, correlationId);
+
+    require(stat.succeeded, "the stat succeeded");
+    require(stat.resultType == "file_stat", "the stat names its result type");
+    require(memberBoolean(stat.result, "exists"), "the stat reports existence");
+    require(memberBoolean(stat.result, "isRegular"), "the stat reports a regular file");
+    require(memberInteger(stat.result, "sizeBytes") == 10, "the stat reports the exact size");
+
+    // Stat a nonexistent path is reported as such.
+    require(invokeAndSettle(machines, capability, emitter, "file.stat",
+                            argumentsWith({ { "path", Value::text(root + "/never.txt") } }),
+                            correlationId, outcome, error),
+            "the stat of a nonexistent path settled");
+
+    InvocationOutcome missingStat = lastSettled(emitter, correlationId);
+
+    require(!missingStat.succeeded && missingStat.error.failure == ProtocolFailure::NotFound,
+            "stat of a nonexistent path is reported as NOT_FOUND");
+
+    // List the directory.
+    writeFileText(root + "/second.txt", "also here\n");
+
+    require(invokeAndSettle(machines, capability, emitter, "file.list",
+                            argumentsWith({ { "path", Value::text(root) } }),
+                            correlationId, outcome, error),
+            "the list invocation settled");
+
+    InvocationOutcome list = lastSettled(emitter, correlationId);
+
+    require(list.succeeded, "the list succeeded");
+    require(list.resultType == "file_list", "the list names its result type");
+    require(memberInteger(list.result, "count") >= 2, "the listing reports at least the two files");
+
+    // Listing a nonexistent directory is reported as such.
+    require(invokeAndSettle(machines, capability, emitter, "file.list",
+                            argumentsWith({ { "path", Value::text(root + "/never-dir") } }),
+                            correlationId, outcome, error),
+            "the list of a nonexistent directory settled");
+
+    InvocationOutcome missingList = lastSettled(emitter, correlationId);
+
+    require(!missingList.succeeded, "listing a nonexistent directory does not report success");
+
+    // Delete a real file, then report the missing case truthfully.
+    require(invokeAndSettle(machines, capability, emitter, "file.delete",
+                            argumentsWith({ { "path", Value::text(path) } }),
+                            correlationId, outcome, error),
+            "the delete invocation settled");
+
+    InvocationOutcome deleted = lastSettled(emitter, correlationId);
+
+    require(deleted.succeeded, "the delete succeeded");
+    require(deleted.resultType == "file_delete", "the delete names its result type");
+    require(!std::filesystem::exists(path), "the deleted file is actually gone");
+
+    require(invokeAndSettle(machines, capability, emitter, "file.delete",
+                            argumentsWith({ { "path", Value::text(path) } }),
+                            correlationId, outcome, error),
+            "the delete of a missing file settled");
+
+    InvocationOutcome missingDelete = lastSettled(emitter, correlationId);
+
+    require(!missingDelete.succeeded, "deleting a missing file does not report success");
+    require(missingDelete.error.failure == ProtocolFailure::NotFound,
+            "the missing condition is reported as NOT_FOUND");
+
+    require(capability.settledExecutionCount() == capability.spawnedExecutionCount(),
+            "every spawned execution settled");
+
+    cleanup(root);
+}
 }
 
 int main(int argc, char** argv)
@@ -2442,38 +2635,42 @@ int main(int argc, char** argv)
 
     const std::string check = argv[1];
 
-    if (check == "source-edit-create-and-replace")
-        checkCreateAndReplace();
-    else if (check == "source-edit-read-lines-and-fingerprint")
+    if (check == "file-edit-write-and-replace")
+        checkWriteAndReplace();
+    else if (check == "file-edit-read-lines-and-fingerprint")
         checkReadLinesAndFingerprint();
-    else if (check == "source-edit-bounded-range")
+    else if (check == "file-edit-bounded-range")
         checkBoundedRange();
-    else if (check == "source-edit-line-operations")
+    else if (check == "file-edit-line-operations")
         checkLineOperations();
-    else if (check == "source-edit-replace-text")
+    else if (check == "file-edit-replace-text")
         checkReplaceText();
-    else if (check == "source-edit-multiple-edits-one-snapshot")
+    else if (check == "file-edit-multiple-edits-one-snapshot")
         checkMultipleEditsOneSnapshot();
-    else if (check == "source-edit-stale-fingerprint")
+    else if (check == "file-edit-stale-fingerprint")
         checkStaleFingerprint();
-    else if (check == "source-edit-ambiguous-and-overlapping-edits")
+    else if (check == "file-edit-ambiguous-and-overlapping-edits")
         checkAmbiguousAndOverlapping();
-    else if (check == "source-edit-unicode-whitespace-line-endings")
+    else if (check == "file-edit-unicode-whitespace-line-endings")
         checkUnicodeWhitespaceLineEndings();
-    else if (check == "source-edit-project-isolation")
+    else if (check == "file-edit-project-isolation")
         checkProjectIsolation();
-    else if (check == "source-edit-authorization-boundaries")
+    else if (check == "file-edit-authorization-boundaries")
         checkAuthorizationBoundaries();
-    else if (check == "source-edit-registration-and-catalog")
+    else if (check == "file-edit-registration-and-catalog")
         checkRegistrationAndCatalog();
-    else if (check == "source-edit-multiline-content")
+    else if (check == "file-edit-multiline-content")
         checkMultilineContent();
-    else if (check == "source-edit-append")
+    else if (check == "file-edit-append")
         checkAppendOperation();
-    else if (check == "source-edit-stale-fingerprint-recovery")
+    else if (check == "file-edit-stale-fingerprint-recovery")
         checkStaleFingerprintRecovery();
-    else if (check == "source-edit-invalid-edit-requests")
+    else if (check == "file-edit-invalid-edit-requests")
         checkInvalidEditRequests();
+    else if (check == "file-edit-move-and-copy")
+        checkMoveAndCopy();
+    else if (check == "file-edit-delete-list-and-stat")
+        checkDeleteListAndStat();
     else
     {
         std::cout << "unknown check: " << check << '\n';

@@ -299,8 +299,16 @@ int runProductionEngine(const ProductionEnginePaths& paths)
         activityNotifier->publish(sessionId, requestId, kind);
     });
 
-    // --- Native filesystem capabilities -------------------------------------
-    capabilities::NativeCapabilitySettings capabilitySettings;
+    // --- Consolidated native file-manipulation capability (Mission 8) --------
+    //
+    // Whole-file creation and fingerprint-guarded replacement, coordinated line
+    // edits, appends, deletion, movement, copying, directory listing and path
+    // inspection, served through the same universal capability contract as the
+    // file-reading, file-search and bash capabilities. Reading is provided by the
+    // file capability's read operation, so no second file reader exists here.
+    // Workspace-relative paths resolve through the originating session's project
+    // association. A registration failure is reported, never accommodated.
+    capabilities::FileManipulationSettings capabilitySettings;
 
     if (!paths.storageRoot.empty())
         capabilitySettings.baseDirectory = paths.storageRoot;
@@ -310,6 +318,15 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     // invocation without a resolved association.
     capabilitySettings.workspaceResolver = &workspaceResolver;
 
+    // The stale-fingerprint recovery query resolves the session's published store
+    // through the existing readiness publication. Absence of a published store
+    // leaves a stale fingerprint refused; no second history mechanism exists.
+    capabilitySettings.sessionStoreResolver = [&sessionStoreReadiness](const std::string& sessionId)
+    {
+        (void)sessionId;
+        return sessionStoreReadiness.tryAcquire(database::engineScopeName);
+    };
+
     std::string settingsMessage;
 
     if (!capabilitySettings.validate(settingsMessage))
@@ -318,15 +335,16 @@ int runProductionEngine(const ProductionEnginePaths& paths)
         return 1;
     }
 
-    auto filesystemCapability = std::make_unique<capabilities::NativeFilesystemCapability>(
+    auto fileCapability = std::make_unique<capabilities::NativeFileManipulationCapability>(
         machines, capabilitySettings);
 
     protocol::ProtocolError registrationError;
 
-    if (!context->capabilities().registerLocal("native-engine", filesystemCapability->declaration(),
-                                              filesystemCapability.get(), registrationError))
+    if (!context->capabilities().registerLocal("native-engine", fileCapability->declaration(),
+                                              fileCapability.get(), registrationError))
     {
-        std::cout << "the filesystem capability could not be registered: " << registrationError.describe() << '\n';
+        std::cout << "the file-manipulation capability could not be registered: "
+                  << registrationError.describe() << '\n';
         return 1;
     }
     // --- Native file-reading capability (Mission 3) -------------------------
@@ -386,7 +404,7 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     // --- Native bash capability ---------------------------------------------
     //
     // The engine's own shell execution, declared and served through the same universal
-    // capability contract as the filesystem capability. A registration failure is
+    // capability contract as the file capability. A registration failure is
     // reported, never accommodated; the engine continues without it and reports its
     // absence rather than inventing a capability it does not hold.
     capabilities::NativeBashSettings bashSettings;
@@ -420,7 +438,7 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     bashSettings.nowTracker = &nowTracker;
 
     // Committed execution evidence retrieval resolves through the existing
-    // readiness publication, exactly as the source capability's
+    // readiness publication, exactly as the file capability's
     // stale-fingerprint recovery does. No second evidence database exists.
     bashSettings.storeResolver = [&sessionStoreReadiness](const std::string& sessionId)
     {
@@ -435,41 +453,6 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     {
         std::cout << "the bash capability could not be registered: " << registrationError.describe()
                   << "\n; the engine continues without the bash capability.\n";
-    }
-    // --- Native source-editing capability (Mission 11.9) --------------------
-    //
-    // Source reading with line numbers and whole-document fingerprints, file
-    // creation, atomic whole-content replacement and coordinated line edits,
-    // served through the same universal capability contract as the filesystem
-    // and bash capabilities. Workspace-relative paths resolve through the
-    // originating session's project association. A registration failure is
-    // reported, never accommodated; the engine continues without it.
-    capabilities::SourceEditSettings sourceSettings;
-
-    if (!paths.storageRoot.empty())
-        sourceSettings.baseDirectory = paths.storageRoot;
-
-    sourceSettings.workspaceResolver = &workspaceResolver;
-
-    // Mission 20: the stale-fingerprint recovery query resolves the session's
-    // published store through the existing readiness publication. Absence of a
-    // published store leaves a stale fingerprint refused exactly as before; no
-    // second history mechanism exists.
-    sourceSettings.sessionStoreResolver = [&sessionStoreReadiness](const std::string& sessionId)
-    {
-        (void)sessionId;
-        return sessionStoreReadiness.tryAcquire(database::engineScopeName);
-    };
-
-    auto sourceCapability = std::make_unique<capabilities::NativeSourceEditCapability>(
-        machines, sourceSettings);
-
-    if (!context->capabilities().registerLocal("native-engine", sourceCapability->declaration(),
-                                              sourceCapability.get(), registrationError))
-    {
-        std::cout << "the source-editing capability could not be registered: "
-                  << registrationError.describe()
-                  << "\n; the engine continues without the source-editing capability.\n";
     }
 
     auto gitChangeWatcher = machines.create<capabilities::GitChangeWatcher>(
@@ -648,10 +631,10 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     ::signal(SIGTERM, requestProductionShutdown);
 
     std::cout << "the project registry, the change notifier, the committed-change",
-    std::cout << "notifier, the listening endpoint, the native filesystem capability,",
-    std::cout << "the native bash capability, the native source-editing capability,",
-    std::cout << "the native projects capability, the native inference capability,",
-    std::cout << "the context manager, the native session capability, and the engine",
+    std::cout << "notifier, the listening endpoint, the consolidated native file capability,",
+    std::cout << "the native bash capability, the native projects capability and the native",
+    std::cout << "inference capability, the context manager, the native session capability, and the",
+    std::cout << "engine diagnostics publisher. Stop with SIGINT or SIGTERM.\n";
     std::cout << "diagnostics publisher. Stop with SIGINT or SIGTERM.\n";
     std::cout << '\n';
 
@@ -771,10 +754,8 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     std::cout << "engine finished.\n";
     std::cout << "listening endpoint bound: " << listener->boundEndpoint().describe() << '\n';
     std::cout << "connections accepted: " << listener->acceptedCount() << '\n';
-    std::cout << "capability invocations: " << filesystemCapability->invocationCount() << '\n';
-    std::cout << "filesystem executions settled: " << filesystemCapability->settledExecutionCount() << '\n';
-    std::cout << "source-editing invocations: " << sourceCapability->invocationCount()
-              << "; settled: " << sourceCapability->settledExecutionCount() << '\n';
+    std::cout << "capability invocations: " << fileCapability->invocationCount() << '\n';
+    std::cout << "file-manipulation executions settled: " << fileCapability->settledExecutionCount() << '\n';
     if (inferenceCapability)
         std::cout << "inference invocations: " << inferenceCapability->invocationCount()
                   << "; settled: " << inferenceCapability->settledExecutionCount() << '\n';

@@ -8,7 +8,7 @@
  * Every check exercises the production interfaces: the effective engine
  * configuration resolution, the existing configuration infrastructure, the
  * existing per-scope database execution boundary, the project registry, the
- * workspace resolver, the native filesystem and bash capabilities and the
+ * workspace resolver, the consolidated native file capability and the bash capability and the
  * session store.
  *
  * Every configuration file, every database, every workspace and every project
@@ -979,19 +979,19 @@ void checkWorkspaceFilesystemBothProjects()
     resolver.rememberSessionProject("session-one", one.id);
     resolver.rememberSessionProject("session-two", two.id);
 
-    NativeCapabilitySettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
     settings.workspaceResolver = &resolver;
 
     StateMachineList machines;
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
 
     CapabilityRegistry capabilityRegistry;
     ProtocolError registrationError;
 
     require(capabilityRegistry.registerLocal("native-engine", capability.declaration(),
                                              &capability, registrationError),
-            "the filesystem capability registers");
+            "the file capability registers");
 
     CollectingEmitter emitter;
 
@@ -999,7 +999,7 @@ void checkWorkspaceFilesystemBothProjects()
     const std::string firstCorrelation = nextCorrelationId();
 
     InvocationRequest firstRequest;
-    firstRequest.operation = "filesystem.write";
+    firstRequest.operation = "file.write";
     firstRequest.arguments = argumentsWith({ { "path", Value::text("rel.txt") },
                                              { "content", Value::text("project-one") } });
     firstRequest.correlationId = firstCorrelation;
@@ -1023,7 +1023,7 @@ void checkWorkspaceFilesystemBothProjects()
     const std::string secondCorrelation = nextCorrelationId();
 
     InvocationRequest secondRequest;
-    secondRequest.operation = "filesystem.write";
+    secondRequest.operation = "file.write";
     secondRequest.arguments = argumentsWith({ { "path", Value::text("rel.txt") },
                                              { "content", Value::text("project-two") } });
     secondRequest.correlationId = secondCorrelation;
@@ -1045,7 +1045,7 @@ void checkWorkspaceFilesystemBothProjects()
     const std::string absoluteCorrelation = nextCorrelationId();
 
     InvocationRequest absoluteRequest;
-    absoluteRequest.operation = "filesystem.write";
+    absoluteRequest.operation = "file.write";
     absoluteRequest.arguments = argumentsWith({ { "path", Value::text(projectTwo + "/abs.txt") },
                                              { "content", Value::text("absolute") } });
     absoluteRequest.correlationId = absoluteCorrelation;
@@ -1312,26 +1312,26 @@ void checkUnassociatedSessionAccess()
     // The existing fallback stands: a relative path from an unassociated session
     // resolves against the configured base directory, never against an invented
     // project workspace.
-    NativeCapabilitySettings settings;
+    FileManipulationSettings settings;
     settings.baseDirectory = root;
     settings.workspaceResolver = &resolver;
 
     StateMachineList machines;
-    NativeFilesystemCapability capability(machines, settings);
+    NativeFileManipulationCapability capability(machines, settings);
 
     CapabilityRegistry capabilityRegistry;
     ProtocolError registrationError;
 
     require(capabilityRegistry.registerLocal("native-engine", capability.declaration(),
                                              &capability, registrationError),
-            "the filesystem capability registers");
+            "the file capability registers");
 
     CollectingEmitter emitter;
 
     const std::string correlation = nextCorrelationId();
 
     InvocationRequest request;
-    request.operation = "filesystem.write";
+    request.operation = "file.write";
     request.arguments = argumentsWith({ { "path", Value::text("fallback.txt") },
                                      { "content", Value::text("fallback") } });
     request.correlationId = correlation;

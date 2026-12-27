@@ -47,20 +47,41 @@ std::uint64_t currentMillis()
             std::chrono::system_clock::now().time_since_epoch()).count());
 }
 
-// The superseded model-facing reader names and their valid replacements. The
-// filesystem reader (filesystem_read / filesystem.read) and the source reader
-// (source_read / source.read) were superseded by the one authoritative native
-// file-reading capability offered as file_read / file.read; no implementation
-// exists under the superseded names, so a provider rejection of one of them is
-// corrected by naming its replacement explicitly. This table is that statement;
-// historical records keep their original names untouched.
+// The superseded model-facing names and their valid replacements. The filesystem
+// reader (filesystem_read / filesystem.read) and the source reader (source_read /
+// source.read) were superseded by the one authoritative native file-reading
+// capability offered as file_read / file.read. The superseded filesystem write,
+// delete, list and stat operations (filesystem_write, filesystem.delete and their
+// kin) and the superseded source editing operations (source_create, source.append,
+// source.replace, source.edit and their kin) were consolidated into the file
+// namespace's file_write, file_delete, file_list, file_stat, file_edit and
+// file_append operations. No implementation exists under the superseded names, so
+// a provider rejection of one of them is corrected by naming its replacement
+// explicitly. This table is that statement; historical records keep their original
+// names untouched.
 std::string validReplacementForTool(std::string_view functionName)
 {
     static const std::unordered_map<std::string, std::string> replacements = {
         { "filesystem_read", "file_read" },
         { "filesystem.read", "file_read" },
         { "source_read", "file_read" },
-        { "source.read", "file_read" }
+        { "source.read", "file_read" },
+        { "filesystem_write", "file_write" },
+        { "filesystem.write", "file_write" },
+        { "filesystem_delete", "file_delete" },
+        { "filesystem.delete", "file_delete" },
+        { "filesystem_list", "file_list" },
+        { "filesystem.list", "file_list" },
+        { "filesystem_stat", "file_stat" },
+        { "filesystem.stat", "file_stat" },
+        { "source_create", "file_write" },
+        { "source.create", "file_write" },
+        { "source_replace", "file_write" },
+        { "source.replace", "file_write" },
+        { "source_append", "file_append" },
+        { "source.append", "file_append" },
+        { "source_edit", "file_edit" },
+        { "source.edit", "file_edit" }
     };
 
     const auto found = replacements.find(std::string(functionName));

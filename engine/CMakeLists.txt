@@ -485,27 +485,32 @@ target_link_libraries(engine_native_capabilities_test PRIVATE alice_engine_core)
 target_include_directories(engine_native_capabilities_test PRIVATE src)
 
 set(NATIVE_CAPABILITY_CHECKS
-    native-filesystem-write-and-read
-    native-filesystem-delete-real-and-missing
-    native-filesystem-delete-failure
-    native-filesystem-list-and-stat
-    native-filesystem-structured-errors
-    native-filesystem-concurrent-invocations
-    native-filesystem-independent-progression
-    native-filesystem-deferred-settlement-and-cancellation
-    native-filesystem-bounded-concurrency
-    native-filesystem-ranged-read-from-large-file
-    native-filesystem-registration-and-discovery
-    native-filesystem-diagnostic-visibility
-    native-filesystem-session-integration
+    native-file-write-and-read
+    native-file-delete-real-and-missing
+    native-file-delete-failure
+    native-file-list-and-stat
+    native-file-structured-errors
+    native-file-concurrent-invocations
+    native-file-independent-progression
+    native-file-deferred-settlement-and-cancellation
+    native-file-bounded-concurrency
+    native-file-ranged-read-from-large-file
+    native-file-registration-and-discovery
+    native-file-diagnostic-visibility
+    native-file-session-integration
     native-bash-run
-    native-filesystem-character-boundary-truncation
+    native-file-character-boundary-truncation
     native-file-search-literal-and-regex
     native-file-search-recursive-traversal-and-filtering
     native-file-search-gitignore-and-utf8
     native-file-search-result-bounds-and-continuation
     native-file-search-cancellation
     native-file-search-provider-presentation
+    native-file-search-binary-exclusion
+    native-file-search-ignored-build-directories
+    native-file-search-oversized-line
+    native-file-search-aggregate-bound-and-continuation
+    native-file-search-provider-representation
     capability-file-namespace-catalog
     bash-policy-refusals
     bash-session-persistent-state
@@ -557,32 +562,34 @@ foreach(check IN LISTS EXECUTION_MONITOR_CHECKS)
     add_test(NAME ${check} COMMAND engine_execution_monitor_test ${check})
 endforeach()
 
-# Focused native source-editing verification (Mission 11.9). Each check gets its
-# own real exit code. Every file lives in an isolated temporary directory created
-# by the test itself; the operator's real workspaces, projects and databases are
-# never opened, modified or assumed. Project isolation runs against two distinct
-# worktree directories inside the isolated root, and no VS Code instance is
-# connected or required.
+# Focused native file-capability verification (Mission 8 consolidation). Each
+# check gets its own real exit code. Every file lives in an isolated temporary
+# directory created by the test itself; the operator's real workspaces, projects
+# and databases are never opened, modified or assumed. Project isolation runs
+# against two distinct worktree directories inside the isolated root, and no VS
+# Code instance is connected or required.
 add_executable(engine_source_edit_test tests/source_edit_test.cpp)
 target_link_libraries(engine_source_edit_test PRIVATE alice_engine_core)
 
 set(SOURCE_EDIT_CHECKS
-    source-edit-create-and-replace
-    source-edit-read-lines-and-fingerprint
-    source-edit-bounded-range
-    source-edit-line-operations
-    source-edit-replace-text
-    source-edit-multiple-edits-one-snapshot
-    source-edit-stale-fingerprint
-    source-edit-ambiguous-and-overlapping-edits
-    source-edit-unicode-whitespace-line-endings
-    source-edit-project-isolation
-    source-edit-authorization-boundaries
-    source-edit-registration-and-catalog
-    source-edit-multiline-content
-    source-edit-append
-    source-edit-stale-fingerprint-recovery
-    source-edit-invalid-edit-requests
+    file-edit-write-and-replace
+    file-edit-read-lines-and-fingerprint
+    file-edit-bounded-range
+    file-edit-line-operations
+    file-edit-replace-text
+    file-edit-multiple-edits-one-snapshot
+    file-edit-stale-fingerprint
+    file-edit-ambiguous-and-overlapping-edits
+    file-edit-unicode-whitespace-line-endings
+    file-edit-project-isolation
+    file-edit-authorization-boundaries
+    file-edit-registration-and-catalog
+    file-edit-multiline-content
+    file-edit-append
+    file-edit-stale-fingerprint-recovery
+    file-edit-invalid-edit-requests
+    file-edit-move-and-copy
+    file-edit-delete-list-and-stat
 )
 
 foreach(check IN LISTS SOURCE_EDIT_CHECKS)
@@ -711,7 +718,7 @@ set(AGENT_LOOP_CHECKS
     agent-loop-bash-output-retrieval
     agent-loop-project-capability-routing
     agent-loop-legacy-session-routing
-    agent-loop-source-edit-cycle
+    agent-loop-file-edit-cycle
     agent-loop-tool-repetition-interception
     agent-loop-tool-repetition-interleaved
     agent-loop-repetition-corrective-disabled

@@ -18,7 +18,7 @@
 //    existing byte transport (Assignment 6).
 //  - The universal communication protocol sessions admitted over that endpoint,
 //    serving registered capabilities and diagnostic subscriptions (Assignment 7).
-//  - The native filesystem capabilities through the universal capability
+//  - The native file capabilities through the universal capability
 //    contract (Assignment 8).
 //  - Live engine diagnostics published through the existing diagnostic
 //    subsystem to subscribed participants over the protocol (Assignment 3/7).
@@ -34,7 +34,7 @@
 // through the existing configuration retrieval, with defined defaults when it
 // names none. An explicitly selected storage root overrides the configured
 // storage root for isolated development and verification, and also serves as
-// the base directory of the native filesystem capabilities.
+// the base directory of the native file capabilities.
 //
 // A port that cannot be bound is reported explicitly and the engine exits with
 // failure; it is never silently reselected.
@@ -65,7 +65,7 @@ struct ProductionEnginePaths
     std::string providerConfiguration;
 
     // An explicit storage root for database scopes and the base directory of
-    // the native filesystem capabilities. Empty uses the configured default
+    // the native file capabilities. Empty uses the configured default
     // from the engine configuration's "database" section.
     std::string storageRoot;
 
