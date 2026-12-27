@@ -621,6 +621,19 @@ int runProductionEngine(const ProductionEnginePaths& paths)
                                               sessionCapability.get(), registrationError))
         std::cout << "the session capability could not be registered: " << registrationError.describe() << '\n';
 
+    // HOTFIX — Fragmented File Read Detection: the engine-wide read-fragmentation
+    // detection policy is resolved once at startup from the authoritative
+    // engine-wide configuration and made available to the repetition guard the
+    // session capability owns. The compiled defaults stand when no engine-wide
+    // configuration was established, preserving existing behaviour.
+    {
+        workers::ReadFragmentationPolicy fragmentationPolicy;
+        fragmentationPolicy.enabled = startup.readFragmentation.enabled;
+        fragmentationPolicy.minimumCalls = startup.readFragmentation.minimumCalls;
+        fragmentationPolicy.maximumLineSpan = startup.readFragmentation.maximumLineSpan;
+        sessionCapability->setReadFragmentationPolicy(fragmentationPolicy);
+    }
+
 
     // --- Listening endpoint and protocol sessions ---------------------------
     auto listener = machines.create<transport::TcpListener>(transportSettings, machines, directory,

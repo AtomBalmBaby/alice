@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <iomanip>
 #include <sstream>
 
@@ -212,6 +213,65 @@ std::string canonicalNode(const json::Node& node, std::string& message)
             return "";
     }
 }
+// The canonical identity of the file path one committed argument object
+// targets: its "path" member, lexically normalized, so incidental path
+// spelling never creates a false difference. Empty when the object names no
+// path or the path is not a string.
+std::string canonicalPathFromNode(const json::Node& node)
+{
+    if (node.type() != json::Type::Object)
+        return std::string();
+
+    const json::Node* path = node.member("path");
+
+    if (path == nullptr || !path->isString())
+        return std::string();
+
+    std::string text;
+    std::string message;
+
+    if (!path->asString(text, message))
+        return std::string();
+
+    return std::filesystem::path(text).lexically_normal().string();
+}
+
+// The inclusive line range one committed argument object requests: the lowest
+// requested start line and the highest requested end line. A read that names no
+// end line reads to the end of the file and is reported as unbounded (the end
+// is negative), so it never contributes a bounded span.
+bool requestedRangeFromNode(const json::Node& node, std::int64_t& startLine, std::int64_t& endLine)
+{
+    if (node.type() != json::Type::Object)
+        return false;
+
+    startLine = 1;
+    endLine = -1;
+
+    const json::Node* start = node.member("start_line");
+
+    if (start != nullptr && start->isNumber())
+    {
+        double number = 0.0;
+        std::string message;
+
+        if (start->asNumber(number, message) && number >= 1.0)
+            startLine = static_cast<std::int64_t>(number);
+    }
+
+    const json::Node* end = node.member("end_line");
+
+    if (end != nullptr && end->isNumber())
+    {
+        double number = 0.0;
+        std::string message;
+
+        if (end->asNumber(number, message) && number >= 1.0)
+            endLine = static_cast<std::int64_t>(number);
+    }
+
+    return true;
+}
 
 }
 
@@ -340,6 +400,213 @@ RepetitionDecision ToolRepetitionGuard::decide(const std::string& operation,
                       "repetition lookback window and the output has not changed";
 
     return decision;
+}
+void ToolRepetitionGuard::setReadFragmentationPolicy(ReadFragmentationPolicy policy)
+{
+    std::lock_guard<std::mutex> lock(fragmentationMutex_);
+    fragmentationPolicy_ = policy;
+}
+
+ReadFragmentationPolicy ToolRepetitionGuard::readFragmentationPolicy() const
+{
+    std::lock_guard<std::mutex> lock(fragmentationMutex_);
+    return fragmentationPolicy_;
+}
+
+std::string ToolRepetitionGuard::canonicalReadPath(const protocol::Value& arguments)
+{
+    if (arguments.kind() != protocol::Value::Kind::Object)
+        return std::string();
+
+    const protocol::Value* path = arguments.member("path");
+
+    if (path == nullptr || path->kind() != protocol::Value::Kind::String)
+        return std::string();
+
+    std::string text;
+    path->asString(text);
+
+    return std::filesystem::path(text).lexically_normal().string();
+}
+
+std::string ToolRepetitionGuard::canonicalReadPathJson(const std::string& committedJson)
+{
+    json::Document document;
+    std::string message;
+
+    if (!json::Document::parse(committedJson, document, message) ||
+        document.root().type() == json::Type::Invalid)
+        return std::string();
+
+    return canonicalPathFromNode(document.root());
+}
+
+ReadFragmentationDecision ToolRepetitionGuard::decideReadFragmentation(
+    const std::string& operation, const protocol::Value& arguments,
+    const std::vector<session::RecentExecution>& recent, const ReadFragmentationPolicy& policy)
+{
+    ReadFragmentationDecision decision;
+
+    // A disabled policy suppresses detection entirely.
+    if (!policy.enabled)
+        return decision;
+
+    // Only the file-reading operation is examined. A proposal against any other
+    // operation never triggers read-fragmentation detection.
+    if (operation != "file.read")
+        return decision;
+
+    const std::string proposedPath = canonicalReadPath(arguments);
+
+    if (proposedPath.empty())
+        return decision;
+
+    // The proposal's own requested range. A read that requests no end line reads
+    // to the end of the file and makes the combined span unbounded, so it never
+    // triggers; absence stays absence and is never invented.
+    json::Document proposalDocument;
+    std::string proposalMessage;
+
+    if (!json::Document::parse(arguments.serialize(), proposalDocument, proposalMessage) ||
+        proposalDocument.root().type() != json::Type::Object)
+        return decision;
+
+    std::int64_t proposalStart = 1;
+    std::int64_t proposalEnd = -1;
+
+    if (!requestedRangeFromNode(proposalDocument.root(), proposalStart, proposalEnd))
+        return decision;
+
+    if (proposalEnd < 1)
+        return decision;
+
+    // The run is the proposal plus the preceding consecutive file.read
+    // executions against the same canonical file, examined newest first within
+    // the retrieved window. A non-file.read execution, a different file, or an
+    // unparseable argument text interrupts the run: consecutive means no
+    // interruption.
+    std::int64_t lowestStart = proposalStart;
+    std::int64_t highestEnd = proposalEnd;
+
+    std::vector<const session::RecentExecution*> run;
+
+    for (std::size_t index = recent.size(); index > 0; --index)
+    {
+        const session::RecentExecution& execution = recent[index - 1];
+
+        if (execution.operation != "file.read")
+            break;
+
+        const std::string executionPath = canonicalReadPathJson(execution.arguments);
+
+        if (executionPath != proposedPath)
+            break;
+
+        json::Document document;
+        std::string message;
+
+        if (!json::Document::parse(execution.arguments, document, message) ||
+            document.root().type() != json::Type::Object)
+            break;
+
+        std::int64_t start = 1;
+        std::int64_t end = -1;
+
+        if (!requestedRangeFromNode(document.root(), start, end) || end < 1)
+            break;
+
+        run.push_back(&execution);
+        lowestStart = std::min(lowestStart, start);
+        highestEnd = std::max(highestEnd, end);
+    }
+
+    // The run is the proposal plus the consecutive preceding executions. It
+    // triggers when it holds at least the configured call count and its combined
+    // inclusive line span — from the lowest requested start line to the highest
+    // requested end line — is at or below the configured maximum. Different
+    // arguments do not exempt a call: only the canonical file and the combined
+    // span decide.
+    const std::int64_t totalCalls = static_cast<std::int64_t>(run.size()) + 1;
+
+    if (totalCalls < policy.minimumCalls)
+        return decision;
+
+    const std::int64_t span = highestEnd - lowestStart + 1;
+
+    if (span > policy.maximumLineSpan)
+        return decision;
+
+    decision.detected = true;
+    decision.callCount = totalCalls;
+    decision.lineSpan = span;
+    decision.path = proposedPath;
+
+    // The preceding matching executions are referenced oldest first. The
+    // proposal itself is not a preceding execution and is not referenced.
+    for (auto it = run.rbegin(); it != run.rend(); ++it)
+    {
+        decision.precedingInvocationIds.push_back((*it)->invocationId);
+        decision.precedingSeqs.push_back((*it)->seq);
+    }
+
+    decision.reason = "consecutive file.read invocations against the same file "
+                      "span only a few lines; read more lines per call";
+
+    return decision;
+}
+
+void ToolRepetitionGuard::publishReadFragmentation(const std::string& sessionId,
+                                                   const std::string& invocationRecordId,
+                                                   const std::string& operation,
+                                                   const ReadFragmentationDecision& decision) const
+{
+    protocol::Value occurrence = protocol::Value::object();
+
+    occurrence.setMember("sessionId", protocol::Value::text(sessionId));
+    occurrence.setMember("invocationId", protocol::Value::text(invocationRecordId));
+    occurrence.setMember("operation", protocol::Value::text(operation));
+
+    std::string capability = operation;
+    const std::size_t separator = operation.find('.');
+
+    if (separator != std::string::npos)
+        capability = operation.substr(0, separator);
+
+    occurrence.setMember("capability", protocol::Value::text(capability));
+    occurrence.setMember("readFragmentation", protocol::Value::boolean(true));
+    occurrence.setMember("path", protocol::Value::text(decision.path));
+    occurrence.setMember("callCount", protocol::Value::integer(decision.callCount));
+    occurrence.setMember("lineSpan", protocol::Value::integer(decision.lineSpan));
+
+    protocol::Value invocationIds = protocol::Value::array(std::vector<protocol::Value>());
+
+    for (const std::string& invocationId : decision.precedingInvocationIds)
+        invocationIds.push(protocol::Value::text(invocationId));
+
+    occurrence.setMember("precedingInvocationIds", std::move(invocationIds));
+
+    protocol::Value seqs = protocol::Value::array(std::vector<protocol::Value>());
+
+    for (std::int64_t seq : decision.precedingSeqs)
+        seqs.push(protocol::Value::integer(seq));
+
+    occurrence.setMember("precedingSeqs", std::move(seqs));
+    occurrence.setMember("reason", protocol::Value::text(decision.reason));
+    occurrence.setMember("occurredAtMs",
+                         protocol::Value::integer(static_cast<std::int64_t>(currentMillis())));
+
+    // Absence stays absence: with no registry or no commander for this session
+    // the occurrence is not published anywhere. The detection itself proceeds
+    // regardless and never gates on the commander's availability.
+    if (commanders_ == nullptr)
+        return;
+
+    std::shared_ptr<commander::MissionCommander> commander = commanders_->tryAcquire(sessionId);
+
+    if (commander == nullptr)
+        return;
+
+    commander->observeReadFragmentation(occurrence);
 }
 
 void ToolRepetitionGuard::publishIntervention(const std::string& sessionId,

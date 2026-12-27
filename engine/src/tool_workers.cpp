@@ -290,6 +290,23 @@ void ToolWorker::execute()
                 break;
             }
 
+            // HOTFIX — Fragmented File Read Detection: the read-fragmentation
+            // detection is advisory. The invocation still executes and commits
+            // its real result; only the detection occurrence is published for
+            // the Mission Commander, which establishes the corrective supervisor
+            // instruction through the existing instruction path. No read is
+            // discarded, refused, expanded or gated, and no minimum read size is
+            // imposed. The detection proceeds regardless of the commander's
+            // availability.
+            const workers::ReadFragmentationDecision fragmentation =
+                repetitionGuard_->decideReadFragmentation(
+                    operation_, arguments_, outcome->executions,
+                    repetitionGuard_->readFragmentationPolicy());
+
+            if (fragmentation.detected)
+                repetitionGuard_->publishReadFragmentation(sessionId_, invocationRecordId_,
+                                                            operation_, fragmentation);
+
             state = worker::EXECUTE;
         }
 

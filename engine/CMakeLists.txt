@@ -755,6 +755,7 @@ set(AGENT_LOOP_CHECKS
     agent-loop-tool-repetition-interleaved
     agent-loop-repetition-corrective-disabled
     agent-loop-repetition-corrective-auto-continue
+    agent-loop-read-fragmentation-corrective
     agent-loop-reasoning-budget-request-parameters
     agent-loop-reasoning-budget-off-ladder-refused
     agent-loop-reasoning-budget-unsupported-provider
@@ -849,7 +850,15 @@ set(TOOL_REPETITION_CHECKS
     repetition-refused-result-is-not-an-execution
     repetition-worker-native
     repetition-worker-remote
-    repetition-query-plan)
+    repetition-query-plan
+    repetition-read-fragmentation-adjacent
+    repetition-read-fragmentation-overlapping
+    repetition-read-fragmentation-separated
+    repetition-read-fragmentation-different-files
+    repetition-read-fragmentation-disabled
+    repetition-read-fragmentation-thresholds
+    repetition-read-fragmentation-ordinary-reads-unaffected
+    repetition-read-fragmentation-session-isolation)
 
 foreach(check IN LISTS TOOL_REPETITION_CHECKS)
     add_test(NAME ${check} COMMAND engine_tool_repetition_test ${check})
@@ -918,6 +927,7 @@ set(PROJECT_CHECKS
     project-config-defaults
     project-config-precedence
     project-config-invalid-rejection
+    project-config-read-fragmentation
     project-storage-isolation
     project-register-two-worktrees
     project-identity-persistence

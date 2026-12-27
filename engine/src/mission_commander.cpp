@@ -1365,6 +1365,136 @@ void MissionCommander::observeRepetitionIntervention(const protocol::Value& occu
     notify("repetition-intervention", occurrence);
 }
 
+// Observation of a fragmented file-read detection occurrence (HOTFIX —
+// Fragmented File Read Detection). The commander records the occurrence in its
+// bounded diagnostic records, publishes it through the existing notification
+// infrastructure, and establishes a corrective supervisor instruction through
+// the existing mission_instruction delivery mechanism. The detection is
+// advisory: it never refuses, discards or expands a read and imposes no
+// minimum read size. The actual detection evidence — the read-request count,
+// the canonical path and the combined line span — is carried into the queued
+// corrective so the committed instruction states it explicitly.
+void MissionCommander::observeReadFragmentation(const protocol::Value& occurrence)
+{
+    std::string reason;
+    std::string invocationId;
+    std::string operation;
+    std::string path;
+    std::int64_t callCount = 0;
+    std::int64_t lineSpan = 0;
+    std::int64_t occurredAtMs = 0;
+
+    if (const protocol::Value* member = occurrence.member("reason"))
+        member->asString(reason);
+
+    if (const protocol::Value* member = occurrence.member("invocationId"))
+        member->asString(invocationId);
+
+    if (const protocol::Value* member = occurrence.member("operation"))
+        member->asString(operation);
+
+    if (const protocol::Value* member = occurrence.member("path"))
+        member->asString(path);
+
+    if (const protocol::Value* member = occurrence.member("callCount"))
+        member->asInteger(callCount);
+
+    if (const protocol::Value* member = occurrence.member("lineSpan"))
+        member->asInteger(lineSpan);
+
+    if (const protocol::Value* member = occurrence.member("occurredAtMs"))
+        member->asInteger(occurredAtMs);
+
+    std::uint64_t atMs = occurredAtMs > 0
+        ? static_cast<std::uint64_t>(occurredAtMs)
+        : static_cast<std::uint64_t>(
+              std::chrono::duration_cast<std::chrono::milliseconds>(
+                  std::chrono::system_clock::now().time_since_epoch()).count());
+
+    // The intervention evidence identity: the canonical path together with the
+    // preceding equivalent invocation identities in their committed order. The
+    // detection is advisory and the reads still execute, so repeated detections
+    // of the same fragmented-read pattern carry the same evidence identity:
+    // duplicate notifications are coalesced and a single detection never
+    // generates multiple corrective instructions. Without preceding references,
+    // the intercepted invocation identity stands as the occurrence identity.
+    std::string identity;
+
+    std::vector<std::string> precedingIds;
+
+    if (const protocol::Value* preceding = occurrence.member("precedingInvocationIds"))
+        for (const protocol::Value& element : preceding->elements())
+        {
+            std::string id;
+            element.asString(id);
+            precedingIds.push_back(id);
+        }
+
+    if (!precedingIds.empty())
+    {
+        identity = path;
+
+        for (const std::string& id : precedingIds)
+            identity += "|" + id;
+    }
+    else
+        identity = invocationId.empty()
+            ? path + "|" + std::to_string(occurredAtMs)
+            : invocationId;
+
+    CommanderRecord record;
+
+    record.atMs = atMs;
+    record.provenance = "tool-dispatcher";
+    record.reason = reason;
+    record.obligationId = invocationId;
+    record.unsuccessfulAttempts = callCount > 0
+        ? static_cast<std::size_t>(callCount) : 0;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (observedInterventionIds_.count(identity) != 0)
+        {
+            // The occurrence identity was already observed: the duplicate
+            // notification is recorded and published, but it never generates
+            // a second corrective instruction.
+            record.decision = "read-fragmentation-coalesced";
+        }
+        else
+        {
+            observedInterventionIds_.insert(identity);
+            record.decision = "read-fragmentation-observed";
+
+            // The corrective supervisor instruction is queued for commitment
+            // through the existing session boundary on the commander's next
+            // opportunity. The obligation identity carries this instance's own
+            // tag, so an identity is never reused across commander recreations.
+            // The actual detection evidence is carried into the queued
+            // corrective so the committed instruction states it explicitly.
+            // Absence stays absence.
+            PendingCorrective corrective;
+            corrective.id = std::string(obligationPrefix) + sessionId_ + "-"
+                        + instanceTag_ + "-" + std::to_string(++obligationSeqCounter_);
+            corrective.kind = PendingCorrective::Kind::ReadFragmentation;
+            corrective.reason = reason;
+            corrective.readPath = path;
+            corrective.readCallCount = callCount;
+            corrective.readLineSpan = lineSpan;
+            pendingCorrectives_.push_back(corrective);
+        }
+
+        addRecord(record);
+    }
+
+    // The occurrence is published through the existing notification
+    // infrastructure. The detection is independent of the Auto-continue setting,
+    // establishes no continuation obligation, no suspension and no separate
+    // inference request: the existing obligation delivery path carries the
+    // corrective instruction alongside the ordinary read results.
+    notify("read-fragmentation", occurrence);
+}
+
 // Commit a queued corrective supervisor instruction through the existing
 // session boundary and observe its commitment. The corrective intervention
 // is independent of the continuation obligation: it never gates on the
@@ -1376,15 +1506,21 @@ void MissionCommander::settleCorrectiveInstructions()
 {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    // The provenance naming this corrective's own intervention (Mission 21):
-    // a provider-rejected tool invocation and a tool repetition loop are
-    // distinct occurrences, so a corrective is never reported under another's
-    // name.
+    // The provenance naming this corrective's own intervention: a
+    // provider-rejected tool invocation, a tool repetition loop and a
+    // fragmented file-read detection are distinct occurrences, so a corrective
+    // is never reported under another's name.
     const auto provenanceFor = [](PendingCorrective::Kind kind)
     {
-        return kind == PendingCorrective::Kind::RejectedToolCall
-            ? "rejected-tool-call"
-            : "repetition-intervention";
+        switch (kind)
+        {
+            case PendingCorrective::Kind::RejectedToolCall:
+                return "rejected-tool-call";
+            case PendingCorrective::Kind::ReadFragmentation:
+                return "read-fragmentation";
+            default:
+                return "repetition-intervention";
+        }
     };
 
     // An in-flight commitment is checked for its completion first.
@@ -1436,15 +1572,17 @@ void MissionCommander::settleCorrectiveInstructions()
         addRecord(recordEntry);
 
         // This hotfix: the established intervention is published into NOW
-        // through the existing observation boundary, so the repetition
-        // intervention is visible in NOW and conversation history as an
-        // explicit supervisory instruction carrying its intended role and
-        // attribution — never a warning embedded in a tool result. Runtime
-        // observation only; absence stays absence and is never invented.
-        if (nowTracker_ != nullptr && correctiveKind_ == PendingCorrective::Kind::Repetition)
+        // through the existing observation boundary, so the repetition and
+        // read-fragmentation interventions are visible in NOW and conversation
+        // history as an explicit supervisory instruction carrying its intended
+        // role and attribution — never a warning embedded in a tool result.
+        // Runtime observation only; absence stays absence and is never invented.
+        if (nowTracker_ != nullptr &&
+            (correctiveKind_ == PendingCorrective::Kind::Repetition ||
+             correctiveKind_ == PendingCorrective::Kind::ReadFragmentation))
             nowTracker_->observeIntervention(sessionId_, correctiveId_,
-                                             "repetition-intervention", supervisorRole,
-                                             correctiveText_, correctivePayload_);
+                                              provenanceFor(correctiveKind_), supervisorRole,
+                                              correctiveText_, correctivePayload_);
 
         notify("corrective-instruction-established", [&] {
             protocol::Value detail = protocol::Value::object();
@@ -1501,6 +1639,12 @@ void MissionCommander::settleCorrectiveInstructions()
     // repetition count explicitly.
     correctiveOperation_ = corrective.operation;
     correctiveRepetitionCount_ = corrective.repetitionCount;
+    // This hotfix: the read-fragmentation corrective's own facts, carried into
+    // the committed instruction so it states the read-request count, the
+    // canonical path and the combined line span explicitly.
+    correctiveReadPath_ = corrective.readPath;
+    correctiveReadCallCount_ = corrective.readCallCount;
+    correctiveReadLineSpan_ = corrective.readLineSpan;
     correctiveOwner_ = "commander-corrective-" + sessionId_ + "-"
                     + std::to_string(++correctiveSubmitCount_);
 
@@ -1512,10 +1656,10 @@ void MissionCommander::settleCorrectiveInstructions()
     // corrective carries the rejected tool's own reported facts in its payload,
     // so the instruction identifies the rejected tool to the model.
     const bool rejectedTool = correctiveKind_ == PendingCorrective::Kind::RejectedToolCall;
+    const bool readFragmentation = correctiveKind_ == PendingCorrective::Kind::ReadFragmentation;
 
     protocol::Value payload = protocol::Value::object();
-    payload.setMember("provenance", protocol::Value::text(
-        rejectedTool ? "rejected-tool-call" : "repetition-intervention"));
+    payload.setMember("provenance", protocol::Value::text(provenanceFor(correctiveKind_)));
     payload.setMember("cause", protocol::Value::text(correctiveReason_));
     payload.setMember("obligationId", protocol::Value::text(correctiveId_));
 
@@ -1538,6 +1682,22 @@ void MissionCommander::settleCorrectiveInstructions()
         if (!replacement.empty())
             payload.setMember("validReplacement", protocol::Value::text(replacement));
     }
+    else if (readFragmentation)
+    {
+        // This hotfix: the read-fragmentation corrective carries the actual
+        // detection evidence — the read-request count, the canonical path and
+        // the combined line span — in the committed payload, so the evidence
+        // and the instruction identify the fragmented reads explicitly.
+        // Absence stays absence and is never invented.
+        if (!correctiveReadPath_.empty())
+            payload.setMember("path", protocol::Value::text(correctiveReadPath_));
+
+        if (correctiveReadCallCount_ > 0)
+            payload.setMember("callCount", protocol::Value::integer(correctiveReadCallCount_));
+
+        if (correctiveReadLineSpan_ > 0)
+            payload.setMember("lineSpan", protocol::Value::integer(correctiveReadLineSpan_));
+    }
     else
     {
         // This hotfix: the repetition corrective carries the repeated operation
@@ -1558,11 +1718,19 @@ void MissionCommander::settleCorrectiveInstructions()
     // hotfix: the repetition corrective names the repeated operation, its
     // repetition count within the lookback window and the required corrective
     // action explicitly, so the intervention is an identifiable supervisory
-    // instruction rather than a warning embedded in a tool result. Absence
-    // stays absence and is never invented.
-    std::string correctiveText = rejectedTool
-        ? std::string(rejectedToolCorrectiveInstruction)
-        : std::string(repetitionCorrectiveInstruction);
+    // instruction rather than a warning embedded in a tool result. The
+    // read-fragmentation corrective states the read-request count, the
+    // canonical path and the combined line span and directs the model to read
+    // more lines per call, retrieving a coherent source region in one
+    // invocation. Absence stays absence and is never invented.
+    std::string correctiveText;
+
+    if (rejectedTool)
+        correctiveText = std::string(rejectedToolCorrectiveInstruction);
+    else if (readFragmentation)
+        correctiveText = std::string(readFragmentationCorrectiveInstruction);
+    else
+        correctiveText = std::string(repetitionCorrectiveInstruction);
 
     if (!replacement.empty())
         correctiveText += " The rejected tool \"" + correctiveFunctionName_
@@ -1570,6 +1738,20 @@ void MissionCommander::settleCorrectiveInstructions()
             + replacement + "\", declared in the current tool list. Native file reading and "
               "searching are the preferred mechanisms for source inspection: file_read reads "
               "files and file_search searches them.";
+    else if (readFragmentation)
+    {
+        if (correctiveReadCallCount_ > 0)
+            correctiveText += std::to_string(correctiveReadCallCount_) + " read requests";
+
+        if (!correctiveReadPath_.empty())
+            correctiveText += " against " + correctiveReadPath_;
+
+        if (correctiveReadLineSpan_ > 0)
+            correctiveText += " spanning only " + std::to_string(correctiveReadLineSpan_) + " lines.";
+
+        correctiveText += " Read more lines per call. Retrieve a coherent source region in one "
+                          "invocation rather than repeatedly reading small ranges.";
+    }
     else if (correctiveKind_ == PendingCorrective::Kind::Repetition)
     {
         if (!correctiveOperation_.empty())

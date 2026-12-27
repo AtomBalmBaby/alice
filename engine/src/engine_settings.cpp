@@ -62,6 +62,13 @@ std::string defaultEngineConfigurationDocument()
         "{\n"
         "  \"file\": {\n"
         "    \"allowStaleFingerprintRecovery\": true\n"
+        "  },\n"
+        "  \"repetition\": {\n"
+        "    \"readFragmentation\": {\n"
+        "      \"enabled\": true,\n"
+        "      \"minimumCalls\": 3,\n"
+        "      \"maximumLineSpan\": 20\n"
+        "    }\n"
         "  }\n"
         "}\n";
 }
@@ -76,6 +83,44 @@ bool FilePolicy::loadFromConfiguration(const configuration::Configuration& confi
     return configuration.optionalBoolean("file.allowStaleFingerprintRecovery",
                                          output.allowStaleFingerprintRecovery,
                                          output.allowStaleFingerprintRecovery, message);
+}
+
+bool ReadFragmentationPolicy::loadFromConfiguration(const configuration::Configuration& configuration,
+                                                    ReadFragmentationPolicy& output, std::string& message)
+{
+    message.clear();
+
+    output.enabled = true;
+    output.minimumCalls = 3;
+    output.maximumLineSpan = 20;
+
+    if (!configuration.optionalBoolean("repetition.readFragmentation.enabled",
+                                       output.enabled, output.enabled, message))
+        return false;
+
+    if (!configuration.optionalInteger("repetition.readFragmentation.minimumCalls",
+                                       output.minimumCalls, output.minimumCalls, message))
+        return false;
+
+    if (!configuration.optionalInteger("repetition.readFragmentation.maximumLineSpan",
+                                       output.maximumLineSpan, output.maximumLineSpan, message))
+        return false;
+
+    // A present value outside its documented bound is reported, never silently
+    // accommodated: a detection that cannot trigger is a configuration error.
+    if (output.minimumCalls < 2)
+    {
+        message = "repetition.readFragmentation.minimumCalls must be at least 2";
+        return false;
+    }
+
+    if (output.maximumLineSpan < 1)
+    {
+        message = "repetition.readFragmentation.maximumLineSpan must be at least 1";
+        return false;
+    }
+
+    return true;
 }
 
 std::string defaultProviderConfigurationPath(const std::string& homeDirectory)
@@ -185,6 +230,18 @@ int resolveStartupConfiguration(const ProductionEnginePaths& paths,
                                                     output.filePolicy, policyMessage))
         {
             reject(output, "file.allowStaleFingerprintRecovery is invalid: " + policyMessage
+                           + "; correct the file");
+            return 1;
+        }
+
+        // Resolve the engine-wide read-fragmentation detection policy. A present
+        // value of the wrong kind is reported, never silently defaulted over.
+        std::string fragmentationMessage;
+
+        if (!output.readFragmentation.loadFromConfiguration(output.engineConfiguration,
+                                                             output.readFragmentation, fragmentationMessage))
+        {
+            reject(output, "repetition.readFragmentation is invalid: " + fragmentationMessage
                            + "; correct the file");
             return 1;
         }

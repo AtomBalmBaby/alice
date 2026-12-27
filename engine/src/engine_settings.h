@@ -88,6 +88,40 @@ struct FilePolicy
                                FilePolicy& output, std::string& message);
 };
 
+// The read-fragmentation detection policy (HOTFIX — Fragmented File Read
+// Detection). It extends the existing repetition-detection infrastructure to
+// identify inefficient fragmented file.read invocations: three consecutive
+// file.read invocations against the same canonical file within one agent
+// session whose combined inclusive line span — from the lowest requested start
+// line to the highest requested end line — is at most the configured maximum.
+// Resolved from the engine-wide configuration's "repetition" section and made
+// available to the tool repetition guard, which owns the detection. The
+// intervention is advisory: it establishes a Mission Commander supervisory
+// instruction and publishes it into NOW; it never refuses, discards or
+// expands a read, and it imposes no minimum read size.
+struct ReadFragmentationPolicy
+{
+    // When true, fragmented-read detection runs at the tool-dispatch admission
+    // boundary. When false, detection is suppressed entirely.
+    bool enabled = true;
+
+    // The number of consecutive file.read invocations against the same
+    // canonical file that establish the detection. Default 3.
+    std::int64_t minimumCalls = 3;
+
+    // The combined inclusive line span, from the lowest requested start line to
+    // the highest requested end line, at or below which the detection triggers.
+    // Default 20.
+    std::int64_t maximumLineSpan = 20;
+
+    // Retrieve this policy from a loaded engine-wide configuration, applying the
+    // compiled defaults when the paths are absent. A present value of the wrong
+    // kind is reported and fails: a typo is an error, not a silent fallback. A
+    // present value outside its documented bound is reported and fails.
+    bool loadFromConfiguration(const configuration::Configuration& configuration,
+                               ReadFragmentationPolicy& output, std::string& message);
+};
+
 // The effective configuration established for one startup. Every field states
 // what is actually in effect; absence stays absence and is never invented.
 struct StartupConfiguration
@@ -104,6 +138,12 @@ struct StartupConfiguration
     // "file" section (Mission 10). The compiled default stands when the setting
     // is absent, preserving existing behaviour.
     FilePolicy filePolicy;
+
+    // The engine-wide read-fragmentation detection policy resolved from the
+    // engine-wide configuration's "repetition" section (HOTFIX). The compiled
+    // defaults (enabled, 3 calls, 20-line span) stand when the settings are
+    // absent, preserving existing behaviour.
+    ReadFragmentationPolicy readFragmentation;
 
     // The effective listening address and port.
     std::string listenAddress = "127.0.0.1";

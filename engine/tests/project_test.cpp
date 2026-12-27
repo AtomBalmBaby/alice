@@ -637,6 +637,98 @@ void checkConfigInvalidRejection()
 }
 
 // ---------------------------------------------------------------------------
+// HOTFIX — Fragmented File Read Detection: engine-wide configuration coverage.
+//
+// The read-fragmentation policy is resolved from the engine-wide configuration's
+// "repetition" section through the existing configuration vocabulary. The
+// compiled defaults (enabled, three calls, twenty-line span) stand when the
+// settings are absent; an operator's configured values are preserved; a value of
+// the wrong kind or outside its documented bound is reported, never silently
+// defaulted over. The operator's file is never overwritten by the default
+// document.
+// ---------------------------------------------------------------------------
+
+void checkReadFragmentationConfiguration()
+{
+    std::cout << "project-config-read-fragmentation\n";
+
+    HomeFixture home("read-fragmentation");
+
+    std::filesystem::create_directories(home.root + "/.alice");
+
+    ProductionEnginePaths paths;
+    StartupConfiguration startup;
+
+    // Absent settings: the compiled defaults stand.
+    require(establishEngineConfiguration(paths, startup) == 0,
+            "startup establishes the engine-wide configuration");
+    require(startup.readFragmentation.enabled,
+            "the default policy enables read-fragmentation detection");
+    require(startup.readFragmentation.minimumCalls == 3,
+            "the default minimum call count is three");
+    require(startup.readFragmentation.maximumLineSpan == 20,
+            "the default maximum line span is twenty");
+
+    // The default document carries the repetition section.
+    require(std::filesystem::exists(startup.engineConfigurationPath),
+            "the engine-wide configuration file was created when absent");
+    require(readFile(startup.engineConfigurationPath).find("readFragmentation") != std::string::npos,
+            "the default document carries the read-fragmentation settings");
+
+    // An operator's configured values are preserved over the compiled defaults.
+    const std::string configuration =
+        "{\n"
+        "  \"repetition\": {\n"
+        "    \"readFragmentation\": {\n"
+        "      \"enabled\": false,\n"
+        "      \"minimumCalls\": 4,\n"
+        "      \"maximumLineSpan\": 12\n"
+        "    }\n"
+        "  }\n"
+        "}\n";
+
+    require(writeFile(home.root + "/.alice/alice.json", configuration),
+            "the operator's engine-wide configuration file was written");
+
+    StartupConfiguration configured;
+
+    require(establishEngineConfiguration(paths, configured) == 0,
+            "the operator's engine-wide configuration resolves");
+    require(!configured.readFragmentation.enabled,
+            "the operator's disabled policy is preserved");
+    require(configured.readFragmentation.minimumCalls == 4,
+            "the operator's minimum call count is preserved");
+    require(configured.readFragmentation.maximumLineSpan == 12,
+            "the operator's maximum line span is preserved");
+    require(readFile(home.root + "/.alice/alice.json") == configuration,
+            "the operator's engine-wide configuration is preserved unchanged");
+
+    // A value of the wrong kind is reported, never coerced.
+    require(writeFile(home.root + "/.alice/alice.json",
+                       "{ \"repetition\": { \"readFragmentation\": { \"enabled\": \"yes\" } } }"),
+            "the wrong-typed enabled value was written");
+
+    StartupConfiguration wrongType;
+
+    require(establishEngineConfiguration(paths, wrongType) == 1,
+            "a wrong-typed read-fragmentation value is rejected");
+    require(!wrongType.diagnostics.empty(),
+            "the rejection carries an actionable diagnostic");
+
+    // A value outside its documented bound is reported, never silently accommodated.
+    require(writeFile(home.root + "/.alice/alice.json",
+                       "{ \"repetition\": { \"readFragmentation\": { \"minimumCalls\": 1 } } }"),
+            "the out-of-bound minimum call count was written");
+
+    StartupConfiguration outOfBound;
+
+    require(establishEngineConfiguration(paths, outOfBound) == 1,
+            "an out-of-bound minimum call count is rejected");
+    require(!outOfBound.diagnostics.empty(),
+            "the out-of-bound rejection carries an actionable diagnostic");
+}
+
+// ---------------------------------------------------------------------------
 // 4. Explicitly isolated engine storage.
 // ---------------------------------------------------------------------------
 
@@ -1396,6 +1488,8 @@ int main(int argc, char** argv)
         checkConfigPrecedence();
     else if (check == "project-config-invalid-rejection")
         checkConfigInvalidRejection();
+    else if (check == "project-config-read-fragmentation")
+        checkReadFragmentationConfiguration();
     else if (check == "project-storage-isolation")
         checkStorageIsolation();
     else if (check == "project-register-two-worktrees")

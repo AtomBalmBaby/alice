@@ -131,6 +131,19 @@ constexpr const char* repetitionCorrectiveInstruction =
     "changed. Stop repeating these operations. Use the information already "
     "obtained and proceed with a different approach to completing your "
     "assignment.";
+// The corrective instruction the Mission Commander states to the model when a
+// fragmented file-read detection is observed (HOTFIX — Fragmented File Read
+// Detection): the model made several consecutive read requests against one
+// file spanning only a few lines, and it must read more lines per call,
+// retrieving a coherent source region in one invocation rather than repeatedly
+// reading small ranges. This is advisory: it never refuses, discards or expands
+// a read and imposes no minimum read size. The actual detection evidence — the
+// read-request count, the canonical path and the combined line span — is stated
+// in the committed instruction text and carried in its payload. It is committed
+// as a supervisor-authored mission instruction through the existing instruction
+// delivery mechanism.
+constexpr const char* readFragmentationCorrectiveInstruction =
+    "READ FRAGMENTATION DETECTED: You have made ";
 
 // The corrective instruction the Mission Commander states to the model when a
 // provider-rejected tool invocation is observed (Mission 21): the provider
@@ -346,6 +359,22 @@ public:
     // establishes no continuation obligation, no suspension and no separate
     // inference request — the existing obligation delivery path carries it.
     void observeRepetitionIntervention(const protocol::Value& occurrence);
+    // Observation of a fragmented file-read detection occurrence (HOTFIX —
+    // Fragmented File Read Detection). The commander records the occurrence in
+    // its bounded diagnostic records, publishes it through the existing
+    // notification infrastructure, and establishes a corrective supervisor
+    // instruction through the existing mission_instruction delivery mechanism:
+    // the instruction states the read-request count, the canonical path and the
+    // combined line span, and directs the model to read more lines per call and
+    // retrieve a coherent source region in one invocation. The detection is
+    // advisory: it never refuses, discards or expands a read and imposes no
+    // minimum read size. Duplicate notifications are coalesced and the same
+    // outstanding corrective instruction is never injected repeatedly. The
+    // intervention is independent of the Auto-continue setting and establishes
+    // no continuation obligation, no suspension and no separate inference
+    // request — the existing obligation delivery path carries it.
+    void observeReadFragmentation(const protocol::Value& occurrence);
+
 
     // Observation of a provider-rejected tool invocation (Mission 21). The
     // provider itself rejected a model-generated tool call and reported that
@@ -531,7 +560,9 @@ private:
             // Mission 15: the repetition-loop corrective instruction.
             Repetition,
             // Mission 21: the provider-rejected tool invocation corrective.
-            RejectedToolCall
+            RejectedToolCall,
+            // HOTFIX: the fragmented file-read corrective instruction.
+            ReadFragmentation
         };
 
         Kind kind = Kind::Repetition;
@@ -549,6 +580,13 @@ private:
         // explicitly. Empty for the rejected-tool-call kind.
         std::string operation;
         std::int64_t repetitionCount = 0;
+        // Read-fragmentation facts (this hotfix), carried into the committed
+        // instruction for the read-fragmentation kind so the supervisory
+        // instruction states the read-request count, the canonical path and the
+        // combined line span explicitly. Empty/zero for the other kinds.
+        std::string readPath;
+        std::int64_t readCallCount = 0;
+        std::int64_t readLineSpan = 0;
     };
     std::vector<PendingCorrective> pendingCorrectives_;
 
@@ -573,6 +611,12 @@ private:
     // and repetition count, stated in the committed instruction.
     std::string correctiveOperation_;
     std::int64_t correctiveRepetitionCount_ = 0;
+    // This hotfix: the in-flight read-fragmentation corrective's read-request
+    // count, canonical path and combined line span, stated in the committed
+    // instruction.
+    std::string correctiveReadPath_;
+    std::int64_t correctiveReadCallCount_ = 0;
+    std::int64_t correctiveReadLineSpan_ = 0;
     // This hotfix: the committed instruction text and its committed payload,
     // persisted so the established intervention can be published into NOW with
     // its intended role and attribution. Empty until committed.

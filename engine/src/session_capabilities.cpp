@@ -1358,6 +1358,16 @@ void NativeSessionCapability::setExecutionDeadlinePolicy(const execution::Deadli
     deadlinePolicy_ = policy;
 }
 
+// HOTFIX — Fragmented File Read Detection: the engine-wide read-fragmentation
+// detection policy is made available to the repetition guard that owns the
+// detection. Resolved once at startup from the authoritative engine-wide
+// configuration; the compiled defaults stand when no policy is set.
+void NativeSessionCapability::setReadFragmentationPolicy(const workers::ReadFragmentationPolicy& policy)
+{
+    if (repetitionGuard_ != nullptr)
+        repetitionGuard_->setReadFragmentationPolicy(policy);
+}
+
 
 const protocol::CapabilityDeclaration& NativeSessionCapability::declaration() const
 {

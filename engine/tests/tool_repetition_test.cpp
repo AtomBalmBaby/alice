@@ -252,6 +252,341 @@ Value readArguments(const std::string& path)
     return arguments;
 }
 
+// ---------------------------------------------------------------------------
+// HOTFIX — Fragmented File Read Detection: focused checks.
+//
+// The detection is the deterministic ToolRepetitionGuard::decideReadFragmentation
+// over the retrieved window plus the proposal, under the configured policy. It
+// is advisory: it never refuses, discards or expands a read and imposes no
+// minimum read size. The checks below cover adjacent and overlapping small
+// reads triggering, widely separated reads and different files not triggering,
+// disabled configuration suppressing, modified thresholds honoured, and
+// ordinary full-file and substantial range reads remaining unaffected. Session
+// isolation is verified through the real session store.
+// ---------------------------------------------------------------------------
+
+// One committed file.read execution against a path with an inclusive line range,
+// exactly as the bounded retrieval returns it: the effective operation and the
+// committed argument text, with a truthful status and content.
+RecentExecution readExecution(const std::string& invocationId, std::int64_t seq,
+                              const std::string& path, std::int64_t startLine, std::int64_t endLine)
+{
+    RecentExecution execution;
+    execution.invocationId = invocationId;
+    execution.seq = seq;
+    execution.operation = "file.read";
+    execution.status = "succeeded";
+    execution.content = "source content";
+    execution.resultId = invocationId + ":result";
+
+    Value arguments = Value::object();
+    arguments.setMember("path", Value::text(path));
+    arguments.setMember("start_line", Value::integer(startLine));
+    arguments.setMember("end_line", Value::integer(endLine));
+    execution.arguments = arguments.serialize();
+
+    return execution;
+}
+
+Value readRangeArguments(const std::string& path, std::int64_t startLine, std::int64_t endLine)
+{
+    Value arguments = Value::object();
+    arguments.setMember("path", Value::text(path));
+    arguments.setMember("start_line", Value::integer(startLine));
+    arguments.setMember("end_line", Value::integer(endLine));
+    return arguments;
+}
+
+ReadFragmentationPolicy defaultFragmentationPolicy()
+{
+    ReadFragmentationPolicy policy;
+    policy.enabled = true;
+    policy.minimumCalls = 3;
+    policy.maximumLineSpan = 20;
+    return policy;
+}
+
+// Three adjacent small reads (1-3, 4-6, then the proposal 7-9) against one file
+// trigger the detection: the run holds three calls and the combined inclusive
+// span is nine lines, at or below the twenty-line maximum.
+void checkReadFragmentationAdjacent()
+{
+    std::cout << "repetition-read-fragmentation-adjacent\n";
+
+    const std::string path = "/tmp/alice-note.txt";
+
+    std::vector<RecentExecution> window = {
+        readExecution("inv-1", 1, path, 1, 3),
+        readExecution("inv-2", 2, path, 4, 6)
+    };
+
+    const ReadFragmentationDecision decision = ToolRepetitionGuard::decideReadFragmentation(
+        "file.read", readRangeArguments(path, 7, 9), window, defaultFragmentationPolicy());
+
+    require(decision.detected, "three adjacent small reads trigger the detection");
+    require(decision.callCount == 3, "the triggering run holds three calls including the proposal");
+    require(decision.lineSpan == 9, "the combined inclusive line span is nine lines");
+    require(decision.path == path, "the detection names the canonical file");
+    require(decision.precedingInvocationIds.size() == 2 &&
+            decision.precedingInvocationIds[0] == "inv-1" &&
+            decision.precedingInvocationIds[1] == "inv-2",
+            "the preceding matching executions are referenced oldest first");
+    require(!decision.reason.empty(), "the detection reason is reported");
+}
+
+// Overlapping small reads (1-5, 3-8, then the proposal 2-6) trigger: the run
+// holds three calls and the combined span from the lowest start to the highest
+// end is eight lines.
+void checkReadFragmentationOverlapping()
+{
+    std::cout << "repetition-read-fragmentation-overlapping\n";
+
+    const std::string path = "/tmp/alice-note.txt";
+
+    std::vector<RecentExecution> window = {
+        readExecution("inv-1", 1, path, 1, 5),
+        readExecution("inv-2", 2, path, 3, 8)
+    };
+
+    const ReadFragmentationDecision decision = ToolRepetitionGuard::decideReadFragmentation(
+        "file.read", readRangeArguments(path, 2, 6), window, defaultFragmentationPolicy());
+
+    require(decision.detected, "overlapping small reads trigger the detection");
+    require(decision.callCount == 3, "the triggering run holds three calls including the proposal");
+    require(decision.lineSpan == 8, "the combined inclusive span is eight lines (1 to 8)");
+}
+
+// Widely separated reads (1-3, 100-102, then the proposal 50-52) do not trigger:
+// the combined span from the lowest start to the highest end is 102 lines,
+// above the twenty-line maximum.
+void checkReadFragmentationSeparated()
+{
+    std::cout << "repetition-read-fragmentation-separated\n";
+
+    const std::string path = "/tmp/alice-note.txt";
+
+    std::vector<RecentExecution> window = {
+        readExecution("inv-1", 1, path, 1, 3),
+        readExecution("inv-2", 2, path, 100, 102)
+    };
+
+    const ReadFragmentationDecision decision = ToolRepetitionGuard::decideReadFragmentation(
+        "file.read", readRangeArguments(path, 50, 52), window, defaultFragmentationPolicy());
+
+    require(!decision.detected, "widely separated reads do not trigger the detection");
+    require(decision.callCount == 0 && decision.lineSpan == 0,
+            "a non-triggering detection reports absence, never an invented span");
+}
+
+// Reads from different files do not trigger: the run is interrupted by a
+// different canonical file, so the consecutive run against one file never forms.
+void checkReadFragmentationDifferentFiles()
+{
+    std::cout << "repetition-read-fragmentation-different-files\n";
+
+    const std::string note = "/tmp/alice-note.txt";
+    const std::string other = "/tmp/alice-other.txt";
+
+    std::vector<RecentExecution> window = {
+        readExecution("inv-1", 1, other, 1, 3),
+        readExecution("inv-2", 2, note, 4, 6)
+    };
+
+    // The proposal reads the note; the preceding execution reads a different
+    // file, so the consecutive run against the note holds only the proposal.
+    const ReadFragmentationDecision decision = ToolRepetitionGuard::decideReadFragmentation(
+        "file.read", readRangeArguments(note, 7, 9), window, defaultFragmentationPolicy());
+
+    require(!decision.detected, "reads from different files do not trigger the detection");
+
+    // A run wholly against one file, interrupted then resumed against that file:
+    // only the consecutive run since the interruption counts.
+    std::vector<RecentExecution> sameFile = {
+        readExecution("inv-1", 1, note, 1, 3),
+        readExecution("inv-2", 2, note, 4, 6)
+    };
+
+    const ReadFragmentationDecision same = ToolRepetitionGuard::decideReadFragmentation(
+        "file.read", readRangeArguments(note, 7, 9), sameFile, defaultFragmentationPolicy());
+
+    require(same.detected, "a consecutive run against one file triggers the detection");
+}
+
+// A disabled configuration suppresses detection entirely: the same three
+// adjacent small reads do not trigger when the policy is disabled.
+void checkReadFragmentationDisabled()
+{
+    std::cout << "repetition-read-fragmentation-disabled\n";
+
+    const std::string path = "/tmp/alice-note.txt";
+
+    std::vector<RecentExecution> window = {
+        readExecution("inv-1", 1, path, 1, 3),
+        readExecution("inv-2", 2, path, 4, 6)
+    };
+
+    ReadFragmentationPolicy policy = defaultFragmentationPolicy();
+    policy.enabled = false;
+
+    const ReadFragmentationDecision decision = ToolRepetitionGuard::decideReadFragmentation(
+        "file.read", readRangeArguments(path, 7, 9), window, policy);
+
+    require(!decision.detected, "a disabled configuration suppresses detection");
+    require(decision.callCount == 0 && decision.lineSpan == 0,
+            "a suppressed detection reports absence, never an invented span");
+}
+
+// Modified thresholds are honoured: with minimumCalls 4 the three-call run does
+// not trigger; with maximumLineSpan 8 the nine-line run does not trigger; with
+// both relaxed to 3 and 12 the run triggers.
+void checkReadFragmentationThresholds()
+{
+    std::cout << "repetition-read-fragmentation-thresholds\n";
+
+    const std::string path = "/tmp/alice-note.txt";
+
+    std::vector<RecentExecution> window = {
+        readExecution("inv-1", 1, path, 1, 3),
+        readExecution("inv-2", 2, path, 4, 6)
+    };
+
+    ReadFragmentationPolicy fourCalls = defaultFragmentationPolicy();
+    fourCalls.minimumCalls = 4;
+
+    require(!ToolRepetitionGuard::decideReadFragmentation(
+                "file.read", readRangeArguments(path, 7, 9), window, fourCalls).detected,
+            "a raised minimumCalls of 4 keeps the three-call run from triggering");
+
+    ReadFragmentationPolicy smallSpan = defaultFragmentationPolicy();
+    smallSpan.maximumLineSpan = 8;
+
+    require(!ToolRepetitionGuard::decideReadFragmentation(
+                "file.read", readRangeArguments(path, 7, 9), window, smallSpan).detected,
+            "a lowered maximumLineSpan of 8 keeps the nine-line run from triggering");
+
+    ReadFragmentationPolicy relaxed = defaultFragmentationPolicy();
+    relaxed.minimumCalls = 3;
+    relaxed.maximumLineSpan = 12;
+
+    require(ToolRepetitionGuard::decideReadFragmentation(
+                "file.read", readRangeArguments(path, 7, 9), window, relaxed).detected,
+            "the configured thresholds are honoured when the run satisfies them");
+}
+
+// Ordinary full-file and substantial range reads remain unaffected: a read that
+// requests no end line reads to the end of the file and makes the span
+// unbounded, so it never triggers; a substantial range above the maximum never
+// triggers. The detection imposes no minimum read size and never expands a range.
+void checkReadFragmentationOrdinaryReadsUnaffected()
+{
+    std::cout << "repetition-read-fragmentation-ordinary-reads-unaffected\n";
+
+    const std::string path = "/tmp/alice-note.txt";
+
+    std::vector<RecentExecution> window = {
+        readExecution("inv-1", 1, path, 1, 3),
+        readExecution("inv-2", 2, path, 4, 6)
+    };
+
+    // A full-file read (no end_line) reads to the end of the file: unbounded,
+    // never triggers regardless of the preceding reads.
+    Value fullFile = Value::object();
+    fullFile.setMember("path", Value::text(path));
+    fullFile.setMember("start_line", Value::integer(7));
+
+    require(!ToolRepetitionGuard::decideReadFragmentation(
+                "file.read", fullFile, window, defaultFragmentationPolicy()).detected,
+            "an ordinary full-file read remains unaffected");
+
+    // A substantial range read (7-60, span 54) above the maximum never triggers.
+    require(!ToolRepetitionGuard::decideReadFragmentation(
+                "file.read", readRangeArguments(path, 7, 60), window,
+                defaultFragmentationPolicy()).detected,
+            "a substantial range read remains unaffected");
+
+    // A preceding full-file read makes the combined span unbounded too: the run
+    // is interrupted by the unbounded read and never triggers.
+    std::vector<RecentExecution> unboundedWindow = {
+        readExecution("inv-1", 1, path, 1, 3),
+        readExecution("inv-2", 2, path, 4, 600)
+    };
+
+    require(!ToolRepetitionGuard::decideReadFragmentation(
+                "file.read", readRangeArguments(path, 7, 9), unboundedWindow,
+                defaultFragmentationPolicy()).detected,
+            "a preceding unbounded read interrupts the bounded run");
+}
+
+// Independent sessions remain isolated: the detection considers only the
+// originating session's retrieved window. A session whose window holds no
+// matching consecutive reads never triggers, even when another session holds
+// fragmented reads.
+void checkReadFragmentationSessionIsolation()
+{
+    std::cout << "repetition-read-fragmentation-session-isolation\n";
+
+    const std::string root = scratchRoot("read-fragmentation-isolation");
+    cleanup(root);
+
+    StoreFixture fixture;
+    require(fixture.assemble(root, "rep-read-fragmentation"), "the isolated store was assembled");
+
+    if (!fixture.assemble(root, "rep-read-fragmentation"))
+        return;
+
+    require(fixture.createSession("rep-frag-a"), "session A was created");
+    require(fixture.createSession("rep-frag-b"), "session B was created");
+
+    const std::string path = root + "/note.txt";
+
+    // Session A commits three adjacent small reads against one file.
+    require(fixture.commitInvocation("rep-frag-a", "a-1", "call-a1", "file_read",
+                                     "file.read", readRangeArguments(path, 1, 3)),
+            "session A's first read was committed");
+    require(fixture.commitResult("rep-frag-a", "a-1", "succeeded", "content", "{}"),
+            "session A's first result was committed");
+    require(fixture.commitInvocation("rep-frag-a", "a-2", "call-a2", "file_read",
+                                     "file.read", readRangeArguments(path, 4, 6)),
+            "session A's second read was committed");
+    require(fixture.commitResult("rep-frag-a", "a-2", "succeeded", "content", "{}"),
+            "session A's second result was committed");
+
+    // Session B commits a single unrelated read against a different file.
+    require(fixture.commitInvocation("rep-frag-b", "b-1", "call-b1", "file_read",
+                                     "file.read", readArguments(root + "/other.txt")),
+            "session B's read was committed");
+    require(fixture.commitResult("rep-frag-b", "b-1", "succeeded", "content", "{}"),
+            "session B's result was committed");
+
+    const std::shared_ptr<RecentExecutionsOutcome> windowA = fixture.repetitionWindow("rep-frag-a");
+    const std::shared_ptr<RecentExecutionsOutcome> windowB = fixture.repetitionWindow("rep-frag-b");
+
+    require(windowA != nullptr && windowA->succeeded, "session A's window retrieval completed");
+    require(windowB != nullptr && windowB->succeeded, "session B's window retrieval completed");
+
+    if (windowA == nullptr || windowB == nullptr)
+    {
+        cleanup(root);
+        return;
+    }
+
+    // Session A's window holds the two adjacent reads; the proposal is the third.
+    const ReadFragmentationDecision decisionA = ToolRepetitionGuard::decideReadFragmentation(
+        "file.read", readRangeArguments(path, 7, 9), windowA->executions,
+        defaultFragmentationPolicy());
+
+    require(decisionA.detected, "session A's fragmented reads trigger within its own window");
+
+    // Session B's window holds only its unrelated read; no fragmented run forms.
+    const ReadFragmentationDecision decisionB = ToolRepetitionGuard::decideReadFragmentation(
+        "file.read", readRangeArguments(path, 7, 9), windowB->executions,
+        defaultFragmentationPolicy());
+
+    require(!decisionB.detected, "independent sessions remain isolated: session B never triggers");
+
+    cleanup(root);
+}
+
 }
 
 // ---------------------------------------------------------------------------
@@ -1318,6 +1653,22 @@ int main(int argc, char** argv)
         checkWorkerRemote();
     else if (check == "repetition-query-plan")
         checkQueryPlan();
+    else if (check == "repetition-read-fragmentation-adjacent")
+        checkReadFragmentationAdjacent();
+    else if (check == "repetition-read-fragmentation-overlapping")
+        checkReadFragmentationOverlapping();
+    else if (check == "repetition-read-fragmentation-separated")
+        checkReadFragmentationSeparated();
+    else if (check == "repetition-read-fragmentation-different-files")
+        checkReadFragmentationDifferentFiles();
+    else if (check == "repetition-read-fragmentation-disabled")
+        checkReadFragmentationDisabled();
+    else if (check == "repetition-read-fragmentation-thresholds")
+        checkReadFragmentationThresholds();
+    else if (check == "repetition-read-fragmentation-ordinary-reads-unaffected")
+        checkReadFragmentationOrdinaryReadsUnaffected();
+    else if (check == "repetition-read-fragmentation-session-isolation")
+        checkReadFragmentationSessionIsolation();
     else
     {
         std::cout << "unknown check: " << check << '\n';

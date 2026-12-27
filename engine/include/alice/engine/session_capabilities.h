@@ -393,6 +393,12 @@ public:
     // an unpublished policy keeps the documented defaults and no consumer derives
     // a bound of its own.
     void setExecutionDeadlinePolicy(const ::alice::engine::execution::DeadlinePolicy& policy);
+    // The engine-wide read-fragmentation detection policy (HOTFIX) applied to
+    // this capability's repetition guard. Resolved once at startup from the
+    // authoritative engine-wide configuration and made available to the guard
+    // that owns the detection. The compiled defaults stand when no policy is set.
+    void setReadFragmentationPolicy(const workers::ReadFragmentationPolicy& policy);
+
 
     // Mission 13.3: restore the session's persisted reasoning budget setting
     // onto its established loop. Asynchronous through the existing persistence

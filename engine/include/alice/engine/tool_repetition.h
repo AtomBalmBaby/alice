@@ -77,6 +77,52 @@ constexpr const char* repetitionRefusalContent =
 // canonical arguments match the proposal. They need not be consecutive.
 constexpr std::int64_t repetitionThreshold = 3;
 
+// The read-fragmentation detection policy held by the guard (HOTFIX —
+// Fragmented File Read Detection). Resolved engine-wide from the
+// engine-wide configuration's "repetition" section and carried here as plain
+// data. The compiled defaults (enabled, three calls, twenty-line span) stand
+// when no operator configuration is established.
+struct ReadFragmentationPolicy
+{
+    bool enabled = true;
+    std::int64_t minimumCalls = 3;
+    std::int64_t maximumLineSpan = 20;
+};
+
+// One deterministic read-fragmentation detection. Advisory only: it never
+// refuses, discards or expands a read and imposes no minimum read size. The
+// detection triggers when the proposal plus the preceding consecutive
+// file.read executions form a run of at least the configured call count
+// against one canonical file whose combined inclusive line span — from the
+// lowest requested start line to the highest requested end line — is at or
+// below the configured maximum.
+struct ReadFragmentationDecision
+{
+    // True when the detection triggered for this proposal.
+    bool detected = false;
+
+    // The number of file.read invocations in the triggering run, including
+    // the proposal itself.
+    std::int64_t callCount = 0;
+
+    // The combined inclusive line span of the run, when bounded. A read that
+    // requests no end line reads to the end of the file and makes the span
+    // unbounded, so it never triggers; the span is then zero and reported as
+    // absence.
+    std::int64_t lineSpan = 0;
+
+    // The canonical file every read in the run targeted.
+    std::string path;
+
+    // References to the preceding matching executions: their invocation record
+    // identities and committed sequence positions, oldest first. The proposal
+    // itself is not a preceding execution and is not referenced here.
+    std::vector<std::string> precedingInvocationIds;
+    std::vector<std::int64_t> precedingSeqs;
+
+    // The detection reason, reported truthfully.
+    std::string reason;
+};
 // One deterministic admission decision.
 struct RepetitionDecision
 {
@@ -132,6 +178,47 @@ public:
     // is never repaired.
     static std::string canonicalArgumentsJson(const std::string& committedJson);
 
+    // The read-fragmentation detection policy the guard applies, as the
+    // operator configuration resolved it. The compiled defaults stand until an
+    // operator policy is set.
+    void setReadFragmentationPolicy(ReadFragmentationPolicy policy);
+
+    ReadFragmentationPolicy readFragmentationPolicy() const;
+
+    // The deterministic read-fragmentation detection: the proposal and the
+    // preceding consecutive file.read executions against one canonical file are
+    // examined within the retrieved window. The run triggers when it holds at
+    // least the configured call count and its combined inclusive line span is
+    // at or below the configured maximum. Different arguments do not exempt a
+    // call: only the canonical file and the combined span decide. A disabled
+    // policy, a different file, a non-file.read interruption, a run below the
+    // call count, a span above the maximum, or a read to the end of the file
+    // never trigger. This is advisory: it never refuses or discards a read.
+    static ReadFragmentationDecision decideReadFragmentation(
+        const std::string& operation, const protocol::Value& arguments,
+        const std::vector<session::RecentExecution>& recent,
+        const ReadFragmentationPolicy& policy);
+
+    // The canonical identity of the file one read invocation targets: its
+    // "path" argument, lexically normalized, so incidental path spelling never
+    // creates a false difference. Empty when the invocation names no path.
+    static std::string canonicalReadPath(const protocol::Value& arguments);
+
+    // The canonical identity of one committed argument text's target path,
+    // parsed through the existing JSON boundary. Unparseable text stays absence
+    // (empty) and is never repaired.
+    static std::string canonicalReadPathJson(const std::string& committedJson);
+
+    // Publish the read-fragmentation occurrence for the Mission Commander of
+    // the originating session through the existing notification
+    // infrastructure. Absence stays absence: with no registry or no commander
+    // the occurrence is not published anywhere. The detection itself proceeds
+    // regardless and never gates on the commander's availability.
+    void publishReadFragmentation(const std::string& sessionId,
+                                  const std::string& invocationRecordId,
+                                  const std::string& operation,
+                                  const ReadFragmentationDecision& decision) const;
+
     // Publish the intervention occurrence for the Mission Commander of the
     // originating session through the existing notification infrastructure.
     // Absence stays absence: with no registry or no commander the intervention
@@ -167,6 +254,8 @@ private:
     commander::MissionCommanderRegistry* commanders_;
     mutable std::mutex lookbackMutex_;
     std::unordered_map<std::string, LookbackSetting> lookbackBySession_;
+    mutable std::mutex fragmentationMutex_;
+    ReadFragmentationPolicy fragmentationPolicy_;
 };
 
 }

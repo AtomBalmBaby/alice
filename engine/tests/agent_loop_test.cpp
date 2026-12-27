@@ -6242,6 +6242,295 @@ void checkRepetitionCorrectiveInstruction(bool autoContinue)
     cleanup(root);
 }
 
+// ---------------------------------------------------------------------------
+// HOTFIX — Fragmented File Read Detection: end-to-end delivery.
+//
+// The model requests three consecutive file.read invocations against one file,
+// each a small inclusive range (1-3, 4-6, 7-9), with different arguments. The
+// combined inclusive span is nine lines, at or below the twenty-line maximum,
+// so the read-fragmentation detection triggers. The detection is advisory: all
+// three reads still execute and commit their real results — none is discarded,
+// refused, expanded or gated, and no minimum read size is imposed. The Mission
+// Commander responds to the detection occurrence by committing a
+// supervisor-authored corrective mission instruction stating the read-request
+// count, the canonical path and the combined line span, which reaches the model
+// through the ordinary eligible-information delivery path. Duplicate
+// notifications never generate multiple corrective instructions.
+// ---------------------------------------------------------------------------
+
+void checkReadFragmentationCorrective()
+{
+    std::cout << "agent-loop-read-fragmentation-corrective\n";
+
+    const std::string root = scratchRoot("read-fragmentation-corrective");
+    cleanup(root);
+
+    FixtureHttpServer server;
+    std::string message;
+
+    require(server.start(message), "the fixture server started");
+
+    if (!server.start(message))
+        return;
+
+    const std::string path = root + "/note.txt";
+
+    {
+        std::ofstream file(path);
+        file << "line one\nline two\nline three\nline four\nline five\n";
+    }
+
+    // Three consecutive small-range reads against one file, each with distinct
+    // arguments. Different arguments do not exempt the calls from detection.
+    Value first = Value::object();
+    first.setMember("path", Value::text(path));
+    first.setMember("start_line", Value::integer(1));
+    first.setMember("end_line", Value::integer(3));
+
+    Value second = Value::object();
+    second.setMember("path", Value::text(path));
+    second.setMember("start_line", Value::integer(4));
+    second.setMember("end_line", Value::integer(6));
+
+    Value third = Value::object();
+    third.setMember("path", Value::text(path));
+    third.setMember("start_line", Value::integer(7));
+    third.setMember("end_line", Value::integer(9));
+
+    server.pushScript(toolCallFixtureScript("call-read-1", "file_read", first.serialize()));
+    server.pushScript(toolCallFixtureScript("call-read-2", "file_read", second.serialize()));
+    server.pushScript(toolCallFixtureScript("call-read-3", "file_read", third.serialize()));
+    server.pushScript(finalTextScript("The fragmented reads were detected."));
+    server.pushScript(finalTextScript("Confirmed."));
+
+    AgentFixture fixture;
+
+    require(fixture.assemble(server, root), "the fixture engine assembled");
+
+    const std::string sessionId = "mission-read-fragmentation";
+
+    require(fixture.createSession(sessionId), "the session was created");
+
+    // The Mission Commander of the session and its registry: the detection
+    // occurrence is published through it. The provider connection is established
+    // with the registry so the connection's own notifications reach it.
+    MissionCommanderRegistry commanders;
+
+    std::mutex notificationMutex;
+    std::vector<Value> notifications;
+
+    auto notifier = [&](const Value& content) {
+        std::lock_guard<std::mutex> lock(notificationMutex);
+        notifications.push_back(content);
+    };
+
+    std::shared_ptr<AgentLoop> loop = fixture.makeLoop(sessionId);
+
+    require(loop != nullptr, "the agent loop was admitted for independent execution");
+
+    MissionCommanderSettings commanderSettings;
+    commanderSettings.observationInterval = std::chrono::milliseconds(20);
+
+    std::shared_ptr<MissionCommander> commander =
+        std::make_shared<MissionCommander>(sessionId, fixture.store, commanderSettings,
+                                           loop, fixture.queueFor(sessionId),
+                                           &fixture.nowTracker, nullptr, std::move(notifier));
+
+    commanders.publish(sessionId, commander);
+
+    fixture.workers.registerThread("mission-commander-" + sessionId, commander);
+
+    fixture.makeConnection(sessionId, &commanders);
+
+    // The repetition guard is established with the loop, publishing the
+    // detection occurrence to the session's commander. The default policy
+    // (enabled, three calls, twenty-line span) applies.
+    alice::engine::workers::ToolRepetitionGuard guard(&commanders);
+
+    loop->setToolRepetitionGuard(&guard);
+
+    require(loop->submitUserMessage("Read the note in three small ranges and then confirm.",
+                                    "fixture-intent", "fixture-model"),
+            "the operator direction was submitted");
+
+    // Drive the agentic cycle to completion: the loop observes the committed
+    // direction, dispatches the three reads, the third triggers the detection,
+    // and the committed supervisory instruction is carried into a delivered
+    // request alongside the settled read results.
+    require(fixture.drive([&]
+    {
+        return loop->initialScanComplete() && server.connectionsHandled() >= 1;
+    }, 10000), "the loop observed the committed direction and submitted the first inference");
+
+    const bool cycleCompleted = fixture.drive([&]
+    {
+        return server.connectionsHandled() >= 4 &&
+               fixture.deliveredCount(sessionId) >= 4 &&
+               static_cast<StateValue>(loop->currentState()) == loop::WAIT;
+    }, 60000);
+
+    require(cycleCompleted, "the agentic cycle completed and the loop returned to waiting");
+
+    // The advisory detection: all three reads still execute and commit their
+    // real results. None is discarded, refused, expanded or gated.
+    require(fixture.fileReadCapability->invocationCount() == 3,
+            "all three fragmented reads executed; none was refused or gated");
+
+    require(fixture.countRecords(sessionId, recordToolInvocation) == 3,
+            "all three invocations were committed, none refused");
+    require(fixture.countRecords(sessionId, recordToolResult) == 3,
+            "all three real read results were committed");
+
+    // The committed results carry the real source content, never a refusal.
+    std::size_t succeededResults = 0;
+    std::size_t refusedResults = 0;
+
+    for (const SessionRecord& record : fixture.recordsOf(sessionId, recordToolResult))
+    {
+        if (record.content.find("This invocation was not executed") != std::string::npos)
+            ++refusedResults;
+        else
+            ++succeededResults;
+    }
+
+    require(succeededResults == 3 && refusedResults == 0,
+            "the read results are the real source content; no read was refused");
+
+    // The supervisory instruction reaches the model through the ordinary
+    // eligible-information delivery path as an explicit system-role instruction,
+    // never a warning embedded in a tool result.
+    bool instructionDelivered = false;
+    bool instructionIdentifiesFacts = false;
+    bool warningEmbedded = false;
+
+    for (const std::string& body : server.requestBodies())
+    {
+        const std::vector<Value> messages = requestMessages(body);
+
+        for (const Value& requestMessage : messages)
+        {
+            std::string role;
+            std::string content;
+
+            if (requestMessage.member("role") != nullptr)
+                requestMessage.member("role")->asString(role);
+            if (requestMessage.member("content") != nullptr)
+                requestMessage.member("content")->asString(content);
+
+            if (role == "system" &&
+                content.find("READ FRAGMENTATION DETECTED") != std::string::npos)
+            {
+                instructionDelivered = true;
+
+                if (content.find("3 read requests") != std::string::npos &&
+                    content.find(path) != std::string::npos &&
+                    content.find("spanning only 9 lines") != std::string::npos)
+                    instructionIdentifiesFacts = true;
+            }
+
+            if (content.find("WARNING: You have performed the same tool call") != std::string::npos)
+                warningEmbedded = true;
+        }
+    }
+
+    require(instructionDelivered,
+            "the read-fragmentation supervisory instruction reached the model as an explicit system-role instruction");
+    require(instructionIdentifiesFacts,
+            "the delivered instruction states the read-request count, the canonical path and the combined line span");
+    require(!warningEmbedded,
+            "no repetition warning was embedded in any delivered message content");
+
+    // Exactly one corrective instruction was committed for the detection, never
+    // duplicated, and it carries the supervisor role, provenance and evidence.
+    const std::vector<SessionRecord> instructions = fixture.recordsOf(sessionId, recordMissionInstruction);
+
+    std::size_t correctiveCount = 0;
+
+    for (const SessionRecord& record : instructions)
+        if (record.payload.find("\"provenance\":\"read-fragmentation\"") != std::string::npos)
+            ++correctiveCount;
+
+    require(correctiveCount == 1,
+            "exactly one read-fragmentation corrective instruction was committed, none duplicated");
+
+    for (const SessionRecord& record : instructions)
+        if (record.payload.find("\"provenance\":\"read-fragmentation\"") != std::string::npos)
+        {
+            require(record.role == supervisorRole,
+                    "the corrective instruction carries the supervisor role, never user authorship");
+            require(record.id.rfind(obligationPrefix, 0) == 0,
+                    "the corrective instruction identity carries the commander prefix");
+            require(record.content.rfind("READ FRAGMENTATION DETECTED", 0) == 0,
+                    "the corrective instruction states the supervisor-authored corrective direction");
+            require(record.content.find("3 read requests") != std::string::npos,
+                    "the committed instruction states the read-request count explicitly");
+            require(record.content.find(path) != std::string::npos,
+                    "the committed instruction names the canonical file");
+            require(record.content.find("spanning only 9 lines") != std::string::npos,
+                    "the committed instruction states the combined line span");
+            require(record.payload.find("\"callCount\":3") != std::string::npos,
+                    "the committed instruction payload carries the read-request count");
+            require(record.payload.find("\"lineSpan\":9") != std::string::npos,
+                    "the committed instruction payload carries the combined line span");
+        }
+
+    // The established detection is visible in NOW through the existing
+    // observation boundary, carrying its intended role and attribution.
+    const std::optional<SessionNow> now = fixture.nowTracker.snapshot(sessionId);
+
+    require(now.has_value() && !now->interventions.empty(),
+            "the established detection is published into NOW");
+
+    if (now.has_value())
+        for (const NowIntervention& held : now->interventions)
+        {
+            require(held.kind == "read-fragmentation",
+                    "the published intervention identifies the read-fragmentation detection");
+            require(held.role == supervisorRole,
+                    "the published intervention carries the supervisor role, never operator authorship");
+            require(held.content.rfind("READ FRAGMENTATION DETECTED", 0) == 0,
+                    "the published intervention carries the supervisor-authored corrective direction");
+            require(held.payload.find("\"provenance\":\"read-fragmentation\"") != std::string::npos,
+                    "the published intervention carries the read-fragmentation provenance");
+        }
+
+    // The occurrence was published through the existing notification
+    // infrastructure and the establishment is accounted exactly once.
+    std::size_t establishmentNotifications = 0;
+
+    {
+        std::lock_guard<std::mutex> lock(notificationMutex);
+        for (const Value& content : notifications)
+        {
+            std::string kind;
+            if (const Value* member = content.member("kind"))
+                member->asString(kind);
+            if (kind == "corrective-instruction-established")
+                ++establishmentNotifications;
+        }
+    }
+
+    require(establishmentNotifications == 1,
+            "exactly one corrective-instruction-established notification was published");
+
+    const CommanderStatus status = commander->status();
+
+    bool establishedRecordFound = false;
+
+    for (const CommanderRecord& record : status.records)
+        if (record.decision == "corrective instruction established" &&
+            record.provenance == "read-fragmentation")
+            establishedRecordFound = true;
+
+    require(establishedRecordFound, "the commander records the corrective establishment");
+
+    require(fixture.submittedCount(sessionId) == fixture.deliveredCount(sessionId),
+            "no inference request was queued or delivered twice");
+
+    shutDown(fixture);
+    cleanup(root);
+}
+
 // Build one scripted response in which the provider reports a rejected tool
 // invocation through its own response metadata and settles with ordinary text.
 // The rejection is built through the engine's own value serializer, so no
@@ -7157,6 +7446,8 @@ int main(int argc, char** argv)
         checkRepetitionCorrectiveInstruction(false);
     else if (check == "agent-loop-repetition-corrective-auto-continue")
         checkRepetitionCorrectiveInstruction(true);
+    else if (check == "agent-loop-read-fragmentation-corrective")
+        checkReadFragmentationCorrective();
     else if (check == "agent-loop-rejected-tool-corrective")
         checkRejectedToolCallRecovery();
     else if (check == "agent-loop-reasoning-budget-request-parameters")
