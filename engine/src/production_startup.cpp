@@ -32,6 +32,7 @@
 #include "alice/engine/inference_capabilities.h"
 #include "alice/engine/mission_commander.h"
 #include "alice/engine/native_capabilities.h"
+#include "alice/engine/capability_composition.h"
 #include "alice/engine/project_registry.h"
 #include "alice/engine/openai_compatible_provider.h"
 #include "alice/engine/protocol_session.h"
@@ -453,6 +454,37 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     {
         std::cout << "the bash capability could not be registered: " << registrationError.describe()
                   << "\n; the engine continues without the bash capability.\n";
+    }
+    // --- Universal capability composition (Mission 9) -----------------------
+    //
+    // The output of one capability is used directly as the input of another
+    // without the model receiving, reproducing or retransmitting the intermediate
+    // content. One registration describes the single composed operation; every
+    // constituent resolves through the universal registry and executes through
+    // its ordinary capability contract. A registration failure is reported, never
+    // accommodated; the engine continues without it.
+    capabilities::CompositionSettings compositionSettings;
+
+    compositionSettings.registry = &context->capabilities();
+
+    // Evidence commitment and reconciliation resolve the session's published
+    // store through the existing readiness publication. No second evidence
+    // database exists.
+    compositionSettings.sessionStoreResolver = [&sessionStoreReadiness](const std::string& sessionId)
+    {
+        (void)sessionId;
+        return sessionStoreReadiness.tryAcquire(database::engineScopeName);
+    };
+
+    auto compositionCapability = std::make_unique<capabilities::NativeCompositionCapability>(
+        machines, compositionSettings);
+
+    if (!context->capabilities().registerLocal("native-engine", compositionCapability->declaration(),
+                                              compositionCapability.get(), registrationError))
+    {
+        std::cout << "the composition capability could not be registered: "
+                  << registrationError.describe()
+                  << "\n; the engine continues without universal capability composition.\n";
     }
 
     auto gitChangeWatcher = machines.create<capabilities::GitChangeWatcher>(

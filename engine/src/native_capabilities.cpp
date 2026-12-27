@@ -4513,6 +4513,23 @@ void FileReadWorker::assembleResult()
     result.setMember("start_line", protocol::Value::integer(startLine));
     result.setMember("end_line", protocol::Value::integer(endLine));
     result.setMember("text", protocol::Value::text(std::move(rendered)));
+    // Mission 9: the authoritative content member — the exact source bytes of the
+    // returned range, preserving whitespace, indentation, line endings and the final
+    // newline state. A composed source transfer binds this member, never the
+    // line-numbered presentation, and authoritative content is never reconstructed
+    // by stripping presentation prefixes from model-facing text.
+    std::string rangeBytes;
+
+    if (startLine >= 1 && endLine >= startLine && startLine <= static_cast<long long>(totalLines))
+    {
+        const long long lastLine = std::min<long long>(endLine, static_cast<long long>(totalLines));
+        const std::size_t first = static_cast<std::size_t>(startLine) - 1;
+        const std::size_t last = static_cast<std::size_t>(lastLine) - 1;
+
+        rangeBytes = text.substr(document.starts[first], document.ends[last] - document.starts[first]);
+    }
+
+    result.setMember("content", protocol::Value::text(std::move(rangeBytes)));
     result.setMember("truncated", protocol::Value::boolean(truncatedByBound));
     result.setMember("complete", protocol::Value::boolean(!truncatedByBound));
 
@@ -4665,7 +4682,7 @@ const protocol::CapabilityDeclaration& NativeFileReadCapability::declaration() c
             "read",
             "Read a file and return its content as line-numbered plain text with its canonical "
             "path, whole-document content fingerprint, total line count and the actual returned "
-            "line range. Omit start_line and end_line to read the whole file; supply them for an "
+             "line range, plus the authoritative exact content of the returned range for direct transfer between capabilities. Omit start_line and end_line to read the whole file; supply them for an "
             "inclusive range. Truncation, invalid ranges, missing files and other read failures "
             "are reported truthfully with actionable guidance. Native file reading is the "
             "preferred mechanism for source inspection. Example: "

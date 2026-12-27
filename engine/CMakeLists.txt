@@ -135,6 +135,7 @@ add_library(alice_engine_core
     src/execution_deadlines.cpp
     src/execution_monitor.cpp
     src/native_capabilities.cpp
+    src/capability_composition.cpp
     src/engine_settings.cpp
     src/project_registry.cpp
     src/sse_parser.cpp
@@ -594,6 +595,33 @@ set(SOURCE_EDIT_CHECKS
 
 foreach(check IN LISTS SOURCE_EDIT_CHECKS)
     add_test(NAME ${check} COMMAND engine_source_edit_test ${check})
+endforeach()
+
+# Focused verification of universal capability composition (Mission 9). Each check
+# gets its own real exit code. The real composition capability, the real tool worker,
+# the real native file and bash capabilities and the real SessionStore run over
+# isolated scratch roots; no production database, workspace or credential is touched.
+add_executable(engine_composition_test tests/composition_test.cpp)
+target_link_libraries(engine_composition_test PRIVATE alice_engine_core)
+
+set(COMPOSITION_CHECKS
+    compose-copy-range-to-new-file
+    compose-insert-range-into-existing-file
+    compose-bash-stdout-to-file
+    compose-unrelated-capabilities
+    compose-reject-invalid-range-type-reference
+    compose-upstream-failure-blocks-downstream
+    compose-cancellation-partial-execution
+    compose-concurrent-sessions
+    compose-intermediate-payloads-not-model-facing
+    compose-exact-content-preservation
+    compose-ordinary-invocations-unchanged
+    compose-restart-reconciliation
+    compose-registration-and-catalog
+)
+
+foreach(check IN LISTS COMPOSITION_CHECKS)
+    add_test(NAME ${check} COMMAND engine_composition_test ${check})
 endforeach()
 
 # Focused inference provider verification. Each check gets its own real exit code.

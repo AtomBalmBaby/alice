@@ -45,6 +45,17 @@ Requirements:
    unchanged by naming. It applies exactly as written.
 
 The conventions of §2 through §10 are unaffected by this section.
+
+## 1.2 Source file size and organization
+
+All maintained source and header files must contain fewer than 2,000 lines,
+with fewer than 1,500 lines preferred.
+
+Organize files around coherent responsibilities, independent state machines
+and capabilities. Split oversized files along natural architectural
+boundaries, not arbitrary line counts.
+
+Generated and third-party source files are exempt.
 ## 2. Mandatory switch statement convention
 
 Every state-specific `switch` statement is written exactly as below.
