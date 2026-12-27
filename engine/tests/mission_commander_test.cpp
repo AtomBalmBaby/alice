@@ -40,7 +40,7 @@
 #include <iostream>
 #include <memory>
 #include <mutex>
-#include <string>
+#include <optional>
 #include <thread>
 #include <unordered_map>
 #include <vector>
@@ -2445,10 +2445,27 @@ void checkRepetitionCorrective()
                 "the corrective instruction carries the supervisor role, never user authorship");
         require(instructions.front().id.rfind(obligationPrefix, 0) == 0,
                 "the corrective instruction identity carries the commander prefix");
-        require(instructions.front().content == repetitionCorrectiveInstruction,
-                "the corrective instruction states the supervisor-authored corrective text");
+        // This hotfix: the committed supervisor instruction names the repeated
+        // operation, its repetition count and the required corrective action
+        // explicitly, so the intervention is an identifiable supervisory
+        // instruction rather than a warning embedded in a tool result.
+        require(instructions.front().content.rfind(repetitionCorrectiveInstruction, 0) == 0,
+                "the corrective instruction states the supervisor-authored corrective direction");
+        require(instructions.front().content.find("The repeated operation is \"file_read\"")
+                    != std::string::npos,
+                "the corrective instruction identifies the repeated operation explicitly");
+        require(instructions.front().content.find("performed 3 times within the repetition lookback window")
+                    != std::string::npos,
+                "the corrective instruction states the repetition count explicitly");
+        require(instructions.front().content.find("Required corrective action:")
+                    != std::string::npos,
+                "the corrective instruction states the required corrective action");
         require(instructions.front().payload.find("\"provenance\":\"repetition-intervention\"") != std::string::npos,
                 "the corrective instruction payload records the repetition-intervention provenance");
+        require(instructions.front().payload.find("\"operation\":\"file_read\"") != std::string::npos,
+                "the corrective instruction payload carries the repeated operation");
+        require(instructions.front().payload.find("\"repetitionCount\":3") != std::string::npos,
+                "the corrective instruction payload carries the repetition count");
     }
 
     // Duplicate notifications of the same intervention: the occurrence is
@@ -2517,6 +2534,32 @@ void checkRepetitionCorrective()
             "no continuation obligation stands outstanding for the intervention");
     require(!status.missionComplete && !status.awaitingOperator,
             "the intervention establishes no disposition state");
+
+    // This hotfix: each established repetition intervention is visible in NOW
+    // through the existing observation boundary, carrying its intended role and
+    // attribution and the operation, repetition count and corrective action it
+    // identifies — never a warning embedded in a tool result. One published
+    // observation per established intervention; the coalesced duplicates
+    // generate none.
+    const std::optional<SessionNow> now = fixture.nowTracker.snapshot(sessionId);
+
+    require(now.has_value() && now->interventions.size() == 3,
+            "one intervention is published into NOW per established instruction");
+
+    if (now.has_value())
+        for (const NowIntervention& held : now->interventions)
+        {
+            require(held.kind == "repetition-intervention",
+                    "the published intervention identifies the repetition intervention");
+            require(held.role == supervisorRole,
+                    "the published intervention carries the supervisor role, never operator authorship");
+            require(held.content.rfind(repetitionCorrectiveInstruction, 0) == 0,
+                    "the published intervention carries the supervisor-authored corrective direction");
+            require(held.content.find("The repeated operation is \"file_read\"") != std::string::npos,
+                    "the published intervention identifies the repeated operation");
+            require(held.payload.find("\"provenance\":\"repetition-intervention\"") != std::string::npos,
+                    "the published intervention carries the repetition-intervention provenance");
+        }
 
     shutDown(fixture);
     cleanup(root);

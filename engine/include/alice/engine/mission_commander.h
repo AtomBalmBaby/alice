@@ -120,6 +120,12 @@ constexpr const char* obligationPrefix = "commander-";
 // a repetitive execution loop whose results have not changed, and it must
 // proceed with a different approach. It is committed as a supervisor-authored
 // mission instruction through the existing instruction delivery mechanism.
+// This hotfix: the committed instruction names the repeated operation, its
+// repetition count within the lookback window and the required corrective
+// action explicitly, so the intervention is an identifiable supervisory
+// instruction rather than a warning embedded in a tool result. The repeated
+// operation and count are stated in the committed instruction text; absence
+// stays absence and is never invented.
 constexpr const char* repetitionCorrectiveInstruction =
     "You are stuck in a repetitive tool execution loop. The results have not "
     "changed. Stop repeating these operations. Use the information already "
@@ -537,6 +543,12 @@ private:
         std::string callId;
         std::string functionName;
         std::string arguments;
+        // Repetition facts (this hotfix), carried into the committed
+        // instruction for the repetition kind so the supervisory instruction
+        // identifies the repeated operation and its repetition count
+        // explicitly. Empty for the rejected-tool-call kind.
+        std::string operation;
+        std::int64_t repetitionCount = 0;
     };
     std::vector<PendingCorrective> pendingCorrectives_;
 
@@ -557,6 +569,15 @@ private:
     std::string correctiveCallId_;
     std::string correctiveFunctionName_;
     std::string correctiveArguments_;
+    // This hotfix: the in-flight repetition corrective's repeated operation
+    // and repetition count, stated in the committed instruction.
+    std::string correctiveOperation_;
+    std::int64_t correctiveRepetitionCount_ = 0;
+    // This hotfix: the committed instruction text and its committed payload,
+    // persisted so the established intervention can be published into NOW with
+    // its intended role and attribution. Empty until committed.
+    std::string correctiveText_;
+    std::string correctivePayload_;
 
     // The observed authoritative settlement of an inference request.
     bool terminalObserved_ = false;

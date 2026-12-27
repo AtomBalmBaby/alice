@@ -3491,6 +3491,50 @@ void NowTracker::retireRequest(const std::string& sessionId, const std::string& 
             return;
         }
 }
+// One published supervisory intervention observation for the session (this
+// hotfix): runtime data only, bounded and newest-last. A repeated publication
+// of the same identity refreshes the held observation rather than duplicating
+// it, and the bound releases the oldest held observation truthfully when
+// reached. The bound is never silently exceeded.
+void NowTracker::observeIntervention(const std::string& sessionId, const std::string& id,
+                                     const std::string& kind, const std::string& role,
+                                     const std::string& content, const std::string& payload)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    SessionNow* session = findSession(sessions_, sessionId);
+    if (session == nullptr)
+        return;
+
+    // A repeated identity refreshes the held observation; it never duplicates.
+    for (NowIntervention& held : session->interventions)
+        if (held.id == id)
+        {
+            held.kind = kind;
+            held.role = role;
+            held.content = content;
+            held.payload = payload;
+            held.originAtMs = nowMs();
+            return;
+        }
+
+    if (session->interventions.size() >= maximumTrackedInterventions)
+        session->interventions.erase(session->interventions.begin());
+
+    NowIntervention entry;
+    entry.id = id;
+    entry.kind = kind;
+    entry.role = role;
+    entry.content = content;
+    entry.payload = payload;
+    entry.originAtMs = nowMs();
+
+    static std::atomic<std::int64_t> interventionSeqCounter{ 0 };
+    entry.originSeq = interventionSeqCounter.fetch_add(1);
+
+    session->interventions.push_back(std::move(entry));
+}
+
 std::optional<SessionNow> NowTracker::snapshot(const std::string& sessionId) const
 {
     std::lock_guard<std::mutex> lock(mutex_);

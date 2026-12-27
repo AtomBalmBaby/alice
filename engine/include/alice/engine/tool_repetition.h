@@ -29,16 +29,22 @@
 //     correlation identity, selected before any operation or argument
 //     filtering. A synthetic repetition-refusal result is never execution
 //     evidence.
-//   - The corrective warning is committed truthfully through the existing WAS
-//     persistence as the refused invocation's correlated result. It is never
-//     an executed tool result, so it never counts toward a later repetition.
+//   - The corrective warning is never injected into a capability result. The
+//     refused invocation's correlated result is committed truthfully through
+//     the existing WAS persistence with its truthful refusal status and its
+//     intervention marker; the corrective direction is the Mission Commander's
+//     supervisor instruction, delivered through the existing instruction path
+//     at the next eligible inference boundary. The refusal result is never an
+//     executed tool result, so it never counts toward a later repetition.
 //   - Detection logic never lives in AgentLoop: the tool workers consult this
 //     guard at their own admission step and act on its decision.
 //
 // The intervention is independent of the Auto-continue setting and of the
 // Mission Commander's availability: the refusal and its delivery proceed
 // regardless. The occurrence published for the Mission Commander is recorded
-// by the commander; no supervisory decision is established in response.
+// by the commander, which establishes the corrective supervisor instruction
+// through the existing instruction delivery mechanism; no detection threshold,
+// cancellation behaviour or enforcement policy is changed by that delivery.
 //
 
 #include <cstddef>
@@ -55,12 +61,16 @@
 namespace alice::engine::workers
 {
 
-// The corrective warning, stated exactly once and delivered through the
-// ordinary tool-result mechanism.
-constexpr const char* repetitionWarning =
-    "WARNING: You have performed the same tool call three times within the "
-    "repetition lookback window and the output has not changed. "
-    "This redundant invocation was not executed. Try a different approach.";
+// The truthful correlated result content of an intercepted invocation. The
+// repetition warning is never injected into it: the corrective direction is
+// the Mission Commander's supervisor instruction, delivered separately
+// through the existing instruction path. This content records the refusal
+// fact only.
+constexpr const char* repetitionRefusalContent =
+    "This invocation was not executed: it was refused before execution by "
+    "the tool repetition admission boundary. No tool output was produced. "
+    "The corrective direction is delivered separately as a supervisory "
+    "instruction.";
 
 // The number of matching executions within the lookback window that establish
 // the guard: the three most recent executions whose effective operation and

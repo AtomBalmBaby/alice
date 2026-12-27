@@ -2341,6 +2341,30 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
 
         value.setMember("requests", std::move(requests));
 
+        // The published supervisory intervention observations (this hotfix):
+        // the repetition intervention is visible in NOW through the existing
+        // observation boundary. Runtime data only; absence stays absence and
+        // is never invented. Each held observation carries its identity, kind,
+        // role, content, payload and originating time as published.
+        protocol::Value interventions = protocol::Value::array(std::vector<protocol::Value>());
+
+        if (now.has_value())
+            for (const session::NowIntervention& held : now->interventions)
+            {
+                protocol::Value entry = protocol::Value::object();
+
+                entry.setMember("id", protocol::Value::text(held.id));
+                entry.setMember("kind", protocol::Value::text(held.kind));
+                entry.setMember("role", protocol::Value::text(held.role));
+                entry.setMember("content", protocol::Value::text(held.content));
+                entry.setMember("payload", protocol::Value::text(held.payload));
+                setOriginMillis(entry, "originAtMs", held.originAtMs);
+
+                interventions.push(std::move(entry));
+            }
+
+        value.setMember("interventions", std::move(interventions));
+
         outcome.result = std::move(value);
 
         return outcome;

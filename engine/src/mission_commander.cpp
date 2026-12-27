@@ -1341,11 +1341,16 @@ void MissionCommander::observeRepetitionIntervention(const protocol::Value& occu
             // commitment through the existing session boundary on the
             // commander's next opportunity. The obligation identity carries
             // this instance's own tag, so an identity is never reused across
-            // commander recreations.
+            // commander recreations. The repeated operation and its count are
+            // carried into the queued corrective so the committed instruction
+            // identifies them explicitly (this hotfix). Absence stays absence.
             PendingCorrective corrective;
             corrective.id = std::string(obligationPrefix) + sessionId_ + "-"
                         + instanceTag_ + "-" + std::to_string(++obligationSeqCounter_);
+            corrective.kind = PendingCorrective::Kind::Repetition;
             corrective.reason = reason;
+            corrective.operation = operation;
+            corrective.repetitionCount = repetitionCount;
             pendingCorrectives_.push_back(corrective);
         }
 
@@ -1413,6 +1418,8 @@ void MissionCommander::settleCorrectiveInstructions()
 
             correctiveId_.clear();
             correctiveReason_.clear();
+            correctiveText_.clear();
+            correctivePayload_.clear();
 
             return;
         }
@@ -1428,6 +1435,17 @@ void MissionCommander::settleCorrectiveInstructions()
         recordEntry.obligationId = outstandingCorrectiveObligationId_;
         addRecord(recordEntry);
 
+        // This hotfix: the established intervention is published into NOW
+        // through the existing observation boundary, so the repetition
+        // intervention is visible in NOW and conversation history as an
+        // explicit supervisory instruction carrying its intended role and
+        // attribution — never a warning embedded in a tool result. Runtime
+        // observation only; absence stays absence and is never invented.
+        if (nowTracker_ != nullptr && correctiveKind_ == PendingCorrective::Kind::Repetition)
+            nowTracker_->observeIntervention(sessionId_, correctiveId_,
+                                             "repetition-intervention", supervisorRole,
+                                             correctiveText_, correctivePayload_);
+
         notify("corrective-instruction-established", [&] {
             protocol::Value detail = protocol::Value::object();
             detail.setMember("obligationId", protocol::Value::text(outstandingCorrectiveObligationId_));
@@ -1437,6 +1455,8 @@ void MissionCommander::settleCorrectiveInstructions()
 
         correctiveId_.clear();
         correctiveReason_.clear();
+        correctiveText_.clear();
+        correctivePayload_.clear();
 
         return;
     }
@@ -1476,7 +1496,11 @@ void MissionCommander::settleCorrectiveInstructions()
     correctiveCallId_ = corrective.callId;
     correctiveFunctionName_ = corrective.functionName;
     correctiveArguments_ = corrective.arguments;
-
+    // This hotfix: the repetition corrective's own facts, carried into the
+    // committed instruction so it identifies the repeated operation and its
+    // repetition count explicitly.
+    correctiveOperation_ = corrective.operation;
+    correctiveRepetitionCount_ = corrective.repetitionCount;
     correctiveOwner_ = "commander-corrective-" + sessionId_ + "-"
                     + std::to_string(++correctiveSubmitCount_);
 
@@ -1514,11 +1538,28 @@ void MissionCommander::settleCorrectiveInstructions()
         if (!replacement.empty())
             payload.setMember("validReplacement", protocol::Value::text(replacement));
     }
+    else
+    {
+        // This hotfix: the repetition corrective carries the repeated operation
+        // and its repetition count in the committed payload, so the evidence
+        // and the instruction identify the repeated operation explicitly.
+        // Absence stays absence and is never invented.
+        if (!correctiveOperation_.empty())
+            payload.setMember("operation", protocol::Value::text(correctiveOperation_));
+
+        if (correctiveRepetitionCount_ > 0)
+            payload.setMember("repetitionCount", protocol::Value::integer(correctiveRepetitionCount_));
+    }
 
     // The committed instruction text. A superseded rejected name extends the
     // generic recovery direction with its explicit valid replacement and the
     // advertised preferred source-inspection capabilities, so the model
-    // receives the replacement instead of only the rejection fact.
+    // receives the replacement instead of only the rejection fact. This
+    // hotfix: the repetition corrective names the repeated operation, its
+    // repetition count within the lookback window and the required corrective
+    // action explicitly, so the intervention is an identifiable supervisory
+    // instruction rather than a warning embedded in a tool result. Absence
+    // stays absence and is never invented.
     std::string correctiveText = rejectedTool
         ? std::string(rejectedToolCorrectiveInstruction)
         : std::string(repetitionCorrectiveInstruction);
@@ -1529,10 +1570,30 @@ void MissionCommander::settleCorrectiveInstructions()
             + replacement + "\", declared in the current tool list. Native file reading and "
               "searching are the preferred mechanisms for source inspection: file_read reads "
               "files and file_search searches them.";
+    else if (correctiveKind_ == PendingCorrective::Kind::Repetition)
+    {
+        if (!correctiveOperation_.empty())
+            correctiveText += " The repeated operation is \"" + correctiveOperation_ + "\".";
+
+        if (correctiveRepetitionCount_ > 0)
+            correctiveText += " It was performed " + std::to_string(correctiveRepetitionCount_)
+                + " times within the repetition lookback window and the results have not changed.";
+
+        correctiveText += " The redundant invocation was not executed. Required corrective "
+                          "action: stop repeating this operation and proceed with a different "
+                          "approach using the information already obtained.";
+    }
 
     correctiveSubmission_ = store_->appendRecord(sessionId_, correctiveId_,
         session::recordMissionInstruction, supervisorRole, "", "",
         correctiveText, payload.serialize(), correctiveOwner_);
+
+    // This hotfix: the committed instruction text and payload are persisted so
+    // the established intervention can be published into NOW with its intended
+    // role and attribution. They are held only while this commitment is in
+    // flight and are cleared with the corrective identity when settled.
+    correctiveText_ = correctiveText;
+    correctivePayload_ = payload.serialize();
 
     correctiveSubmitted_ = correctiveSubmission_.submitted();
 
@@ -1551,6 +1612,8 @@ void MissionCommander::settleCorrectiveInstructions()
 
         correctiveId_.clear();
         correctiveReason_.clear();
+        correctiveText_.clear();
+        correctivePayload_.clear();
     }
 }
 

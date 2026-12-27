@@ -661,9 +661,9 @@ void checkRefusedResultIsNotAnExecution()
     require(fixture.commitInvocation("rep-refused", "inv-4", "call-4", "file_read",
                                      "file.read", readArguments(path)),
             "the refused invocation was committed");
-    require(fixture.commitResult("rep-refused", "inv-4", "refused", repetitionWarning,
+    require(fixture.commitResult("rep-refused", "inv-4", "refused", repetitionRefusalContent,
                                  "{\"intervention\":\"tool-repetition-refused\"}"),
-            "the corrective response was committed truthfully and correlated");
+            "the refusal response was committed truthfully and correlated");
 
     const std::shared_ptr<RecentExecutionsOutcome> window =
         fixture.repetitionWindow("rep-refused");
@@ -681,7 +681,8 @@ void checkRefusedResultIsNotAnExecution()
     auto history = fixture.store->fetchHistory("rep-refused", 0, recordToolResult, 16, owner);
 
     bool foundRefused = false;
-    bool warningPresent = false;
+    bool refusalContentPresent = false;
+    bool warningInjected = false;
 
     if (history.submitted() && fixture.waitCompleted(owner, history.handle, 10000) && history.outcome != nullptr)
     {
@@ -690,13 +691,20 @@ void checkRefusedResultIsNotAnExecution()
             if (record.id == "inv-4:result" && record.parentId == "inv-4")
                 foundRefused = true;
 
-            if (record.content == repetitionWarning)
-                warningPresent = true;
+            if (record.content == repetitionRefusalContent)
+                refusalContentPresent = true;
+
+            // The correction: no repetition warning is injected into the
+            // refused invocation's correlated result content.
+            if (record.content.find("WARNING: You have performed the same tool call")
+                    != std::string::npos)
+                warningInjected = true;
         }
     }
 
-    require(foundRefused, "the corrective result is committed correlated to its invocation");
-    require(warningPresent, "the corrective warning stands in the committed history");
+    require(foundRefused, "the refusal result is committed correlated to its invocation");
+    require(refusalContentPresent, "the truthful refusal content stands in the committed history");
+    require(!warningInjected, "no repetition warning is injected into the tool-result content");
 
     cleanup(root);
 }
@@ -831,8 +839,8 @@ void checkWorkerNative()
 
     require(finished, "the fourth worker finished");
     require(fourth->resultStatus() == "refused", "the fourth equivalent invocation was refused before execution");
-    require(fourth->resultContent() == repetitionWarning,
-            "the corrective warning was returned through the normal tool-result mechanism");
+    require(fourth->resultContent() == repetitionRefusalContent,
+            "the truthful refusal content was returned; no repetition warning was injected into it");
     require(fileRead->invocationCount() == 3, "the refused invocation was not executed");
 
     // A different subsequent invocation executes normally.
@@ -1077,8 +1085,8 @@ void checkWorkerRemote()
         {
             require(worker->resultStatus() == "refused",
                     "the fourth equivalent remote invocation was intercepted before execution");
-            require(worker->resultContent() == repetitionWarning,
-                    "the corrective warning reached the model through the normal result mechanism");
+            require(worker->resultContent() == repetitionRefusalContent,
+                    "the truthful refusal content was returned; no repetition warning was injected into it");
         }
     }
 

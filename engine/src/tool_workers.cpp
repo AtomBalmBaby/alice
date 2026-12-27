@@ -277,8 +277,14 @@ void ToolWorker::execute()
 
                 std::lock_guard<std::mutex> lock(settlementMutex_);
 
+                // The redundant invocation was never executed. Its correlated
+                // result records the truthful refusal status only: no repetition
+                // warning is injected into its content. The corrective direction
+                // is the Mission Commander's supervisor instruction, delivered
+                // through the existing instruction path at the next eligible
+                // inference boundary — never embedded in a tool result.
                 resultStatus_ = "refused";
-                resultContent_ = repetitionWarning;
+                resultContent_ = repetitionRefusalContent;
 
                 state = worker::PUBLISH_RESULT;
                 break;
@@ -437,9 +443,10 @@ void ToolWorker::publishStep()
                                        protocol::Value::text(presentation_));
 
                 // The truthful refusal marker: the repetition intervention
-                // refused this invocation before execution, and the result is
-                // the corrective warning delivered through the ordinary
-                // tool-result path.
+                // refused this invocation before execution. The corrective
+                // direction is not this result's content: it is the Mission
+                // Commander's supervisor instruction, delivered separately.
+                // This marker records the intervention fact only.
                 if (repetitionIntercepted_)
                     metadata.setMember("intervention",
                                        protocol::Value::text("tool-repetition-refused"));

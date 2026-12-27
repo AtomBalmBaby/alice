@@ -1059,11 +1059,30 @@ struct NowRequest
     std::uint64_t settledAtMs = 0;
 };
 
+// One supervisory intervention observation (this hotfix): a repetition
+// intervention observed for the session, published into NOW through the
+// existing tracker. Runtime data only: never a durable record, and its loss
+// on restart is not a loss of durable information because the corrective
+// instruction is committed to WAS by its producer.
+struct NowIntervention
+{
+    std::string id;
+    std::string kind;
+    std::string role;
+    std::string content;
+    std::string payload;
+    std::uint64_t originAtMs = 0;
+    std::int64_t originSeq = 0;
+};
+
 struct SessionNow
 {
     std::string sessionId;
     std::vector<NowRequest> requests;
     std::vector<NowCommandOutput> commandOutputs;
+    // Bounded collection of published supervisory intervention observations,
+    // newest last.
+    std::vector<NowIntervention> interventions;
 };
 
 //
@@ -1077,7 +1096,7 @@ class NowTracker
 {
 public:
     static constexpr std::size_t maximumTrackedRequests = 8;
-
+    static constexpr std::size_t maximumTrackedInterventions = 8;
     void queueRequest(const std::string& sessionId, const std::string& requestId,
                       const std::string& provider, const std::string& model);
 
@@ -1116,6 +1135,15 @@ public:
                        bool errorExecuted);
 
     void retireRequest(const std::string& sessionId, const std::string& requestId);
+
+    // One published supervisory intervention observation for the session
+    // (this hotfix): the intervention is made visible in NOW. It carries the
+    // identity of the committed supervisory instruction, its role and content,
+    // and the intervention's own facts. Bounded and newest-last; absence
+    // stays absence and is never invented. Runtime observation only.
+    void observeIntervention(const std::string& sessionId, const std::string& id,
+                             const std::string& kind, const std::string& role,
+                             const std::string& content, const std::string& payload);
 
     std::optional<SessionNow> snapshot(const std::string& sessionId) const;
     std::vector<SessionNow> snapshots() const;

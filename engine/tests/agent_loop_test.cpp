@@ -5650,22 +5650,33 @@ void checkToolRepetitionInterception()
     if (results.size() == 4)
     {
         bool refusedFound = false;
-        bool warningFound = false;
+        bool refusalContentFound = false;
+        bool warningInjected = false;
 
         for (const SessionRecord& result : results)
-            if (result.payload.find("\"status\":\"refused\"") != std::string::npos &&
-                result.content.find("WARNING: You have performed the same tool call three times within the repetition lookback window")
-                    != std::string::npos)
+            if (result.payload.find("\"status\":\"refused\"") != std::string::npos)
             {
                 refusedFound = true;
-                warningFound = true;
+
+                // The correction: the refused invocation's correlated result
+                // carries the truthful refusal content, never a repetition
+                // warning injected into it.
+                if (result.content.find("This invocation was not executed") != std::string::npos)
+                    refusalContentFound = true;
+
+                if (result.content.find("WARNING: You have performed the same tool call")
+                        != std::string::npos)
+                    warningInjected = true;
             }
 
         require(refusedFound, "the fourth result was committed as a truthful refusal");
-        require(warningFound, "the corrective warning stands as the fourth result's content");
+        require(refusalContentFound, "the fourth result carries the truthful refusal content");
+        require(!warningInjected, "no repetition warning was injected into the tool-result content");
     }
 
-    // The corrective warning reached the model through normal result delivery.
+    // The refused invocation's result reaches the model through the ordinary
+    // tool-result path with its truthful content; no repetition warning is
+    // embedded in any delivered tool-role message.
     const std::vector<std::string> bodies = server.requestBodies();
 
     require(bodies.size() == 5, "exactly five inference requests were submitted");
@@ -5674,21 +5685,30 @@ void checkToolRepetitionInterception()
     {
         const std::vector<Value> fifth = requestMessages(bodies[4]);
 
+        bool refusalDelivered = false;
         bool warningDelivered = false;
 
         for (const Value& requestMessage : fifth)
         {
+            std::string role;
             std::string content;
 
-            if (requestMessage.member("content") != nullptr &&
-                requestMessage.member("content")->asString(content) &&
-                content.find("WARNING: You have performed the same tool call three times within the repetition lookback window")
-                    != std::string::npos)
+            if (requestMessage.member("role") != nullptr)
+                requestMessage.member("role")->asString(role);
+            if (requestMessage.member("content") != nullptr)
+                requestMessage.member("content")->asString(content);
+
+            if (role == "tool" && content.find("This invocation was not executed") != std::string::npos)
+                refusalDelivered = true;
+
+            if (content.find("WARNING: You have performed the same tool call") != std::string::npos)
                 warningDelivered = true;
         }
 
-        require(warningDelivered,
-                "the fifth inference request carries the corrective warning through the ordinary tool-result path");
+        require(refusalDelivered,
+                "the fifth inference request carries the truthful refusal result through the ordinary tool-result path");
+        require(!warningDelivered,
+                "no repetition warning is embedded in any delivered message content");
     }
 
     // The last outcome's commitment is observed within its bounded window
@@ -5808,22 +5828,30 @@ void checkToolRepetitionInterleaved()
     if (results.size() == 5)
     {
         bool refusedFound = false;
-        bool warningFound = false;
+        bool refusalContentFound = false;
+        bool warningInjected = false;
 
         for (const SessionRecord& result : results)
-            if (result.payload.find("\"status\":\"refused\"") != std::string::npos &&
-                result.content.find("WARNING: You have performed the same tool call three times within the repetition lookback window")
-                    != std::string::npos)
+            if (result.payload.find("\"status\":\"refused\"") != std::string::npos)
             {
                 refusedFound = true;
-                warningFound = true;
+
+                if (result.content.find("This invocation was not executed") != std::string::npos)
+                    refusalContentFound = true;
+
+                if (result.content.find("WARNING: You have performed the same tool call")
+                        != std::string::npos)
+                    warningInjected = true;
             }
 
         require(refusedFound, "the fifth result was committed as a truthful refusal");
-        require(warningFound, "the corrective warning stands as the fifth result's content");
+        require(refusalContentFound, "the fifth result carries the truthful refusal content");
+        require(!warningInjected, "no repetition warning was injected into the tool-result content");
     }
 
-    // The corrective warning reached the model through normal result delivery.
+    // The refused invocation's result reaches the model through the ordinary
+    // tool-result path with its truthful content; no repetition warning is
+    // embedded in any delivered message.
     const std::vector<std::string> bodies = server.requestBodies();
 
     require(bodies.size() == 6, "exactly six inference requests were submitted");
@@ -5832,21 +5860,30 @@ void checkToolRepetitionInterleaved()
     {
         const std::vector<Value> sixth = requestMessages(bodies[5]);
 
+        bool refusalDelivered = false;
         bool warningDelivered = false;
 
         for (const Value& requestMessage : sixth)
         {
+            std::string role;
             std::string content;
 
-            if (requestMessage.member("content") != nullptr &&
-                requestMessage.member("content")->asString(content) &&
-                content.find("WARNING: You have performed the same tool call three times within the repetition lookback window")
-                    != std::string::npos)
+            if (requestMessage.member("role") != nullptr)
+                requestMessage.member("role")->asString(role);
+            if (requestMessage.member("content") != nullptr)
+                requestMessage.member("content")->asString(content);
+
+            if (role == "tool" && content.find("This invocation was not executed") != std::string::npos)
+                refusalDelivered = true;
+
+            if (content.find("WARNING: You have performed the same tool call") != std::string::npos)
                 warningDelivered = true;
         }
 
-        require(warningDelivered,
-                "the sixth inference request carries the corrective warning through the ordinary tool-result path");
+        require(refusalDelivered,
+                "the sixth inference request carries the truthful refusal result through the ordinary tool-result path");
+        require(!warningDelivered,
+                "no repetition warning is embedded in any delivered message content");
     }
 
     // The last outcome's commitment is observed within its bounded window
@@ -5980,51 +6017,113 @@ void checkRepetitionCorrectiveInstruction(bool autoContinue)
                                     "fixture-intent", "fixture-model"),
             "the operator direction was submitted");
 
-    // The corrective instruction reaches the model through the ordinary
-    // eligible-information delivery path: some delivered inference request
-    // carries the supervisor instruction alongside the settled refusal
-    // tool result.
-    const bool correctiveDelivered = fixture.drive([&]
+    // Drive the agentic cycle to completion: the loop observes the committed
+    // direction, dispatches the four invocations, the fourth is intercepted,
+    // and the committed supervisory instruction is carried into a delivered
+    // request alongside the settled refusal result.
+    require(fixture.drive([&]
     {
-        for (const std::string& body : server.requestBodies())
-        {
-            const std::vector<Value> messages = requestMessages(body);
+        return loop->initialScanComplete() && server.connectionsHandled() >= 1;
+    }, 10000), "the loop observed the committed direction and submitted the first inference");
 
-            bool warningDelivered = false;
-            bool instructionDelivered = false;
-
-            for (const Value& requestMessage : messages)
-            {
-                std::string role;
-                std::string content;
-
-                if (requestMessage.member("role") != nullptr)
-                    requestMessage.member("role")->asString(role);
-                if (requestMessage.member("content") != nullptr)
-                    requestMessage.member("content")->asString(content);
-
-                if (role == "tool" &&
-                    content.find("WARNING: You have performed the same tool call three times within the repetition lookback window")
-                        != std::string::npos)
-                    warningDelivered = true;
-
-                if (role == "system" &&
-                    content.find("You are stuck in a repetitive tool execution loop")
-                        != std::string::npos)
-                    instructionDelivered = true;
-            }
-
-            if (warningDelivered && instructionDelivered)
-                return true;
-        }
-
-        return false;
+    const bool cycleCompleted = fixture.drive([&]
+    {
+        return server.connectionsHandled() >= 5 &&
+               fixture.deliveredCount(sessionId) >= 5 &&
+               static_cast<StateValue>(loop->currentState()) == loop::WAIT;
     }, 60000);
 
-    require(correctiveDelivered,
-            "the corrective supervisor instruction reached the model alongside the settled tool result in an inference request");
+    require(cycleCompleted, "the agentic cycle completed and the loop returned to waiting");
 
-    if (!correctiveDelivered)
+    // This hotfix: the corrective intervention reaches the model through the
+    // ordinary eligible-information delivery path as an explicit supervisory
+    // instruction with its intended role and attribution — never a warning
+    // embedded in a tool result. The settled refusal tool result is delivered
+    // alongside it in the same request, with no concurrent inference request.
+    bool instructionDelivered = false;
+    bool refusalDelivered = false;
+    bool sameRequest = false;
+    bool warningEmbedded = false;
+
+    for (const std::string& body : server.requestBodies())
+    {
+        const std::vector<Value> messages = requestMessages(body);
+
+        bool requestInstruction = false;
+        bool requestRefusal = false;
+
+        for (const Value& requestMessage : messages)
+        {
+            std::string role;
+            std::string content;
+
+            if (requestMessage.member("role") != nullptr)
+                requestMessage.member("role")->asString(role);
+            if (requestMessage.member("content") != nullptr)
+                requestMessage.member("content")->asString(content);
+
+            if (role == "system" &&
+                content.find("You are stuck in a repetitive tool execution loop") != std::string::npos)
+                requestInstruction = true;
+
+            if (role == "tool" &&
+                content.find("This invocation was not executed") != std::string::npos)
+                requestRefusal = true;
+
+            if (content.find("WARNING: You have performed the same tool call") != std::string::npos)
+                warningEmbedded = true;
+        }
+
+        if (requestInstruction)
+            instructionDelivered = true;
+
+        if (requestRefusal)
+            refusalDelivered = true;
+
+        if (requestInstruction && requestRefusal)
+            sameRequest = true;
+    }
+
+    require(instructionDelivered,
+            "the corrective supervisor instruction reached the model as an explicit system-role instruction");
+    require(refusalDelivered,
+            "the settled refusal tool result reached the model through the ordinary tool-result path");
+    require(sameRequest,
+            "the supervisory instruction was delivered alongside the outstanding tool result in the same request");
+    require(!warningEmbedded,
+            "no repetition warning was embedded in any delivered message content");
+
+    // The delivered instruction identifies the repeated operation, its
+    // repetition count and the required corrective action explicitly.
+    bool instructionIdentifiesFacts = false;
+
+    for (const std::string& body : server.requestBodies())
+    {
+        const std::vector<Value> messages = requestMessages(body);
+
+        for (const Value& requestMessage : messages)
+        {
+            std::string role;
+            std::string content;
+
+            if (requestMessage.member("role") != nullptr)
+                requestMessage.member("role")->asString(role);
+            if (requestMessage.member("content") != nullptr)
+                requestMessage.member("content")->asString(content);
+
+            if (role == "system" &&
+                content.find("You are stuck in a repetitive tool execution loop") != std::string::npos &&
+                content.find("The repeated operation is \"file.read\"") != std::string::npos &&
+                content.find("performed 3 times within the repetition lookback window") != std::string::npos &&
+                content.find("Required corrective action:") != std::string::npos)
+                instructionIdentifiesFacts = true;
+        }
+    }
+
+    require(instructionIdentifiesFacts,
+            "the delivered supervisory instruction identifies the repeated operation, its repetition count and the required corrective action");
+
+    if (!cycleCompleted)
     {
         const AgentStatus diagnosticStatus = loop->status();
         std::cout << "  DIAG: state=" << loop->describeState(diagnosticStatus.state)
@@ -6059,8 +6158,42 @@ void checkRepetitionCorrectiveInstruction(bool autoContinue)
                     "the corrective instruction carries the supervisor role, never user authorship");
             require(record.id.rfind(obligationPrefix, 0) == 0,
                     "the corrective instruction identity carries the commander prefix");
-            require(record.content == repetitionCorrectiveInstruction,
-                    "the corrective instruction states the supervisor-authored corrective text");
+            require(record.content.rfind(repetitionCorrectiveInstruction, 0) == 0,
+                    "the corrective instruction states the supervisor-authored corrective direction");
+            require(record.content.find("The repeated operation is \"file.read\"") != std::string::npos,
+                    "the committed instruction identifies the repeated operation explicitly");
+            require(record.content.find("performed 3 times within the repetition lookback window")
+                        != std::string::npos,
+                    "the committed instruction states the repetition count explicitly");
+            require(record.content.find("Required corrective action:") != std::string::npos,
+                    "the committed instruction states the required corrective action");
+            require(record.payload.find("\"operation\":\"file.read\"") != std::string::npos,
+                    "the committed instruction payload carries the repeated operation");
+            require(record.payload.find("\"repetitionCount\":3") != std::string::npos,
+                    "the committed instruction payload carries the repetition count");
+        }
+
+    // This hotfix: the established intervention is visible in NOW through the
+    // existing observation boundary, carrying its intended role and attribution
+    // and the facts it identifies — never a warning embedded in a tool result.
+    const std::optional<SessionNow> now = fixture.nowTracker.snapshot(sessionId);
+
+    require(now.has_value() && !now->interventions.empty(),
+            "the established intervention is published into NOW");
+
+    if (now.has_value())
+        for (const NowIntervention& held : now->interventions)
+        {
+            require(held.kind == "repetition-intervention",
+                    "the published intervention identifies the repetition intervention");
+            require(held.role == supervisorRole,
+                    "the published intervention carries the supervisor role, never operator authorship");
+            require(held.content.rfind(repetitionCorrectiveInstruction, 0) == 0,
+                    "the published intervention carries the supervisor-authored corrective direction");
+            require(held.content.find("The repeated operation is \"file.read\"") != std::string::npos,
+                    "the published intervention identifies the repeated operation");
+            require(held.payload.find("\"provenance\":\"repetition-intervention\"") != std::string::npos,
+                    "the published intervention carries the repetition-intervention provenance");
         }
 
     // The occurrence was published through the existing notification
