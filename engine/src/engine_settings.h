@@ -30,13 +30,18 @@
 //
 // The permanent defaults:
 //
-//  - Engine configuration: ~/.alice/engine/config.json
+//  - Engine-wide configuration: ~/.alice/alice.json
 //  - Engine storage root:  ~/.alice/engine/   (engine.db beneath it)
 //  - Provider configuration: ~/.alice/alice-providers.json
 //
-// The storage root is not the workspace root. Workspace roots belong to
-// registered projects (Mission 11.7, §3) and are never inferred from the
-// engine storage directory.
+// The engine-wide configuration (Mission 10) is the authoritative persistent
+// configuration file for the whole engine. When it is absent it is created
+// from the documented default policy at startup; an existing operator file is
+// loaded and preserved, never overwritten. It is read through the existing
+// configuration infrastructure (configuration::loadFile), so no competing
+// loader or registry exists. The storage root is not the workspace root.
+// Workspace roots belong to registered projects (Mission 11.7, §3) and are
+// never inferred from the engine storage directory.
 //
 
 #include <cstdint>
@@ -61,17 +66,44 @@ struct ProjectSeed
     std::string workspace;
 };
 
+// The first engine-wide setting implemented in Mission 10: the policy for
+// stale-fingerprint recovery in the native file-manipulation capability.
+// Resolved from the engine-wide configuration's "file" section and made
+// available to the capability that owns fingerprint verification. Default true
+// preserves the existing WAS-validated recovery behaviour.
+struct FilePolicy
+{
+    // When true, a stale fingerprint that the committed WAS records establish was
+    // previously issued for the same session and path is recovered with an
+    // explicit warning. When false, the supplied fingerprint must match the
+    // current file; a stale fingerprint is refused with actionable recovery
+    // guidance and never silently recovered. In both modes an unknown or
+    // unusable fingerprint remains subject to the existing rejection rules.
+    bool allowStaleFingerprintRecovery = true;
+
+    // Retrieve this setting from a loaded engine-wide configuration, applying the
+    // compiled default when the path is absent. A present value of the wrong kind
+    // is reported and fails: a typo is an error, not a silent fallback.
+    bool loadFromConfiguration(const configuration::Configuration& configuration,
+                               FilePolicy& output, std::string& message);
+};
+
 // The effective configuration established for one startup. Every field states
 // what is actually in effect; absence stays absence and is never invented.
 struct StartupConfiguration
 {
-    // The engine configuration file in effect. Empty when none was named and
-    // the default location holds no file.
+    // The engine-wide configuration file in effect: ~/.alice/alice.json by default.
+    // Empty only when the HOME environment variable is not set, which is reported.
     std::string engineConfigurationPath;
     bool engineConfigurationFound = false;
 
-    // The loaded engine configuration, meaningful when engineConfigurationFound.
+    // The loaded engine-wide configuration, meaningful when engineConfigurationFound.
     configuration::Configuration engineConfiguration;
+
+    // The engine-wide file policy resolved from the engine-wide configuration's
+    // "file" section (Mission 10). The compiled default stands when the setting
+    // is absent, preserving existing behaviour.
+    FilePolicy filePolicy;
 
     // The effective listening address and port.
     std::string listenAddress = "127.0.0.1";
@@ -103,9 +135,24 @@ std::string aliceHomeDirectory();
 
 // The compiled defaults beneath the Alice home directory.
 std::string defaultEngineDirectory(const std::string& homeDirectory);
-std::string defaultEngineConfigurationPath(const std::string& homeDirectory);
 std::string defaultProviderConfigurationPath(const std::string& homeDirectory);
 std::string defaultEngineStorageRoot(const std::string& homeDirectory);
+
+// The engine-wide configuration location: ~/.alice/alice.json (Mission 10).
+std::string defaultEngineConfigurationPath(const std::string& homeDirectory);
+
+// The documented default engine-wide configuration document, written when the
+// file is absent on first start. It carries the default policy and is the
+// starting point the operator edits.
+std::string defaultEngineConfigurationDocument();
+
+// Establish the engine-wide configuration at startup. When the file is absent it
+// is created from the default document; an existing operator file is preserved.
+// Returns 0 when usable, 1 when invalid (diagnostics then carry actionable
+// reports). An explicitly named file that cannot be used is never silently
+// substituted with a default.
+int establishEngineConfiguration(const ProductionEnginePaths& paths,
+                                 StartupConfiguration& output);
 
 // Resolve the effective engine configuration for one startup. Returns 0 when
 // the configuration is usable and 1 when it is invalid; out.diagnostics then

@@ -2291,6 +2291,270 @@ void checkStaleFingerprintRecovery()
     scope->shutdown();
     cleanup(root);
 }
+// Mission 10: the operator-controlled stale-fingerprint recovery policy.
+// Recovery enabled preserves the existing WAS-validated recovery; recovery
+// disabled requires the supplied fingerprint to match the current file and
+// refuses a stale fingerprint with actionable guidance, never silently
+// recovering. A current fingerprint is accepted in both modes; an unknown
+// fingerprint is rejected in both modes.
+void checkStaleRecoveryPolicy()
+{
+    std::cout << "file-edit-stale-recovery-policy\n";
+
+    const std::string root = isolatedRoot();
+    require(!root.empty(), "an isolated storage root was created");
+
+    if (root.empty())
+        return;
+
+    std::string message;
+    std::shared_ptr<DatabaseScope> scope = makeScope(root, "recovery-policy", message);
+
+    require(scope != nullptr, "the isolated database scope was established");
+
+    if (scope == nullptr)
+    {
+        std::cout << "  DIAG: " << message << '\n';
+        cleanup(root);
+        return;
+    }
+
+    auto store = std::make_shared<SessionStore>(scope, nullptr);
+
+    const std::string sessionId = "recovery-policy-session";
+
+    {
+        const std::string owner = "recovery-policy-create";
+        const auto created = store->createSession(sessionId, "default", sessionId, "", "{}", owner);
+
+        require(created.submitted(), "the session creation was submitted");
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10000);
+        CompletedOperation record;
+
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (scope->takeCompletedFor(owner, record) && record.id == created.handle)
+                break;
+
+            std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        require(record.status == OperationStatus::Succeeded, "the session was created");
+    }
+
+    const std::string path = root + "/policy.txt";
+    const std::string original = "alpha\nbeta\n";
+    const std::string external = "alpha\nbeta\ngamma\n";
+    const std::string originalFingerprint = contentFingerprint(original);
+    const std::string externalFingerprint = contentFingerprint(external);
+
+    // Commit the successful file result so the original fingerprint is
+    // previously issued for this session and path (the recovery precondition).
+    writeFileText(path, original);
+
+    const std::string invocationId = "inv-policy";
+    const std::string resultContent =
+        "{\"path\":\"" + path + "\",\"content_hash\":\"" + originalFingerprint +
+        "\",\"bytes\":11,\"total_lines\":2}";
+
+    require(commitSuccessfulSourceResult(store, sessionId, invocationId, resultContent),
+            "the successful file result was committed");
+
+    // The file changes outside the invocation; the original fingerprint is now stale.
+    writeFileText(path, external);
+
+    Value staleEdit = lineEdit("replace");
+    setLine(staleEdit, 1);
+    setContentText(staleEdit, "ALPHA");
+
+    StateMachineList machines;
+    CollectingEmitter emitter;
+
+    InvocationOutcome outcome;
+    ProtocolError error;
+    std::string correlationId;
+
+    // --- Recovery enabled (the default policy) -------------------------------
+    {
+        FileManipulationSettings settings;
+        settings.baseDirectory = root;
+        settings.sessionStoreResolver = [store](const std::string& sessionId)
+        {
+            (void)sessionId;
+            return store;
+        };
+        settings.allowStaleFingerprintRecovery = true;
+
+        NativeFileManipulationCapability capability(machines, settings);
+
+        require(invokeThroughRegistry(machines, capability, emitter, "file.edit",
+                                      editArguments(path, originalFingerprint, { staleEdit }),
+                                      correlationId, outcome, error, sessionId),
+                "the recovery-enabled stale edit settled");
+
+        InvocationOutcome recovered = lastSettled(emitter, correlationId);
+
+        require(recovered.succeeded, "recovery enabled: the stale fingerprint is recovered");
+        require(memberText(recovered.result, "warning") ==
+                "WARNING: Your supplied file fingerprint was stale.\n"
+                "Reading the file before further edits is recommended\n"
+                "to prevent errors.",
+                "recovery enabled: the result carries the stale-fingerprint warning");
+        require(readFileText(path) == "ALPHA\nbeta\ngamma\n",
+                "recovery enabled: the edit applied against the current file contents");
+    }
+
+    // Restore the file to the externally-changed state for the next mode.
+    writeFileText(path, external);
+
+    // --- Recovery disabled --------------------------------------------------
+    {
+        FileManipulationSettings settings;
+        settings.baseDirectory = root;
+        settings.sessionStoreResolver = [store](const std::string& sessionId)
+        {
+            (void)sessionId;
+            return store;
+        };
+        settings.allowStaleFingerprintRecovery = false;
+
+        NativeFileManipulationCapability capability(machines, settings);
+
+        require(invokeThroughRegistry(machines, capability, emitter, "file.edit",
+                                      editArguments(path, originalFingerprint, { staleEdit }),
+                                      correlationId, outcome, error, sessionId),
+                "the recovery-disabled stale edit settled");
+
+        InvocationOutcome refused = lastSettled(emitter, correlationId);
+
+        require(!refused.succeeded, "recovery disabled: the stale fingerprint is refused");
+        require(refused.error.failure == ProtocolFailure::InvalidArgument,
+                "recovery disabled: the refusal is an invalid argument");
+        require(refused.error.message.find("the file changed since the fingerprint was taken") != std::string::npos &&
+                refused.error.message.find(externalFingerprint) != std::string::npos,
+                "recovery disabled: the refusal names the current fingerprint for recovery");
+        require(readFileText(path) == external,
+                "recovery disabled: no changes were applied and nothing was silently recovered");
+    }
+
+    // --- Current fingerprint accepted in both modes -------------------------
+    writeFileText(path, external);
+
+    Value currentEdit = lineEdit("replace");
+    setLine(currentEdit, 1);
+    setContentText(currentEdit, "ALPHA");
+
+    {
+        FileManipulationSettings enabled;
+        enabled.baseDirectory = root;
+        enabled.sessionStoreResolver = [store](const std::string& sessionId)
+        {
+            (void)sessionId;
+            return store;
+        };
+        enabled.allowStaleFingerprintRecovery = true;
+
+        NativeFileManipulationCapability capability(machines, enabled);
+
+        require(invokeThroughRegistry(machines, capability, emitter, "file.edit",
+                                      editArguments(path, externalFingerprint, { currentEdit }),
+                                      correlationId, outcome, error, sessionId),
+                "the recovery-enabled current-fingerprint edit settled");
+
+        InvocationOutcome accepted = lastSettled(emitter, correlationId);
+
+        require(accepted.succeeded, "recovery enabled: the current fingerprint is accepted");
+        require(memberText(accepted.result, "warning").empty(),
+                "recovery enabled: a current fingerprint carries no stale warning");
+    }
+
+    writeFileText(path, external);
+
+    {
+        FileManipulationSettings disabled;
+        disabled.baseDirectory = root;
+        disabled.sessionStoreResolver = [store](const std::string& sessionId)
+        {
+            (void)sessionId;
+            return store;
+        };
+        disabled.allowStaleFingerprintRecovery = false;
+
+        NativeFileManipulationCapability capability(machines, disabled);
+
+        require(invokeThroughRegistry(machines, capability, emitter, "file.edit",
+                                      editArguments(path, externalFingerprint, { currentEdit }),
+                                      correlationId, outcome, error, sessionId),
+                "the recovery-disabled current-fingerprint edit settled");
+
+        InvocationOutcome accepted = lastSettled(emitter, correlationId);
+
+        require(accepted.succeeded, "recovery disabled: the current fingerprint is accepted");
+        require(readFileText(path) == "ALPHA\nbeta\ngamma\n",
+                "recovery disabled: the current-fingerprint edit applied normally");
+    }
+
+    // --- Unknown fingerprint rejected in both modes -------------------------
+    const std::string unknownPath = root + "/unknown.txt";
+    writeFileText(unknownPath, external);
+
+    Value unknownEdit = lineEdit("replace");
+    setLine(unknownEdit, 1);
+    setContentText(unknownEdit, "UNKNOWN");
+
+    {
+        FileManipulationSettings enabled;
+        enabled.baseDirectory = root;
+        enabled.sessionStoreResolver = [store](const std::string& sessionId)
+        {
+            (void)sessionId;
+            return store;
+        };
+        enabled.allowStaleFingerprintRecovery = true;
+
+        NativeFileManipulationCapability capability(machines, enabled);
+
+        require(invokeThroughRegistry(machines, capability, emitter, "file.edit",
+                                      editArguments(unknownPath, contentFingerprint("never issued"),
+                                                   { unknownEdit }),
+                                      correlationId, outcome, error, sessionId),
+                "the recovery-enabled unknown-fingerprint edit settled");
+
+        InvocationOutcome refused = lastSettled(emitter, correlationId);
+
+        require(!refused.succeeded, "recovery enabled: an unknown fingerprint is rejected");
+        require(readFileText(unknownPath) == external, "recovery enabled: the rejected edit changed nothing");
+    }
+
+    {
+        FileManipulationSettings disabled;
+        disabled.baseDirectory = root;
+        disabled.sessionStoreResolver = [store](const std::string& sessionId)
+        {
+            (void)sessionId;
+            return store;
+        };
+        disabled.allowStaleFingerprintRecovery = false;
+
+        NativeFileManipulationCapability capability(machines, disabled);
+
+        require(invokeThroughRegistry(machines, capability, emitter, "file.edit",
+                                      editArguments(unknownPath, contentFingerprint("never issued"),
+                                                   { unknownEdit }),
+                                      correlationId, outcome, error, sessionId),
+                "the recovery-disabled unknown-fingerprint edit settled");
+
+        InvocationOutcome refused = lastSettled(emitter, correlationId);
+
+        require(!refused.succeeded, "recovery disabled: an unknown fingerprint is rejected");
+        require(readFileText(unknownPath) == external, "recovery disabled: the rejected edit changed nothing");
+    }
+
+    scope->shutdown();
+    cleanup(root);
+}
 
 // Invalid edit requests: every rejected shape names the accepted argument
 // shape and provides a valid example where appropriate.
@@ -2665,6 +2929,8 @@ int main(int argc, char** argv)
         checkAppendOperation();
     else if (check == "file-edit-stale-fingerprint-recovery")
         checkStaleFingerprintRecovery();
+    else if (check == "file-edit-stale-recovery-policy")
+        checkStaleRecoveryPolicy();
     else if (check == "file-edit-invalid-edit-requests")
         checkInvalidEditRequests();
     else if (check == "file-edit-move-and-copy")

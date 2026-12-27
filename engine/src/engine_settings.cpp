@@ -10,6 +10,7 @@
 
 #include <cstdlib>
 #include <filesystem>
+#include <fstream>
 
 #include "alice/engine/tcp_transport.h"
 
@@ -45,9 +46,36 @@ std::string defaultEngineDirectory(const std::string& homeDirectory)
 
 std::string defaultEngineConfigurationPath(const std::string& homeDirectory)
 {
-    const std::string engine = defaultEngineDirectory(homeDirectory);
+    // Mission 10: the engine-wide configuration is the authoritative persistent
+    // file for the whole engine, at ~/.alice/alice.json. It is distinct from the
+    // engine storage directory and from the provider configuration.
+    return homeDirectory.empty() ? std::string() : homeDirectory + "/alice.json";
+}
 
-    return engine.empty() ? std::string() : engine + "/config.json";
+// The documented default engine-wide configuration document. Written when the
+// file is absent on first start. It carries the default policy and is the
+// starting point the operator edits; no credential or production value is
+// embedded.
+std::string defaultEngineConfigurationDocument()
+{
+    return
+        "{\n"
+        "  \"file\": {\n"
+        "    \"allowStaleFingerprintRecovery\": true\n"
+        "  }\n"
+        "}\n";
+}
+
+bool FilePolicy::loadFromConfiguration(const configuration::Configuration& configuration,
+                                       FilePolicy& output, std::string& message)
+{
+    message.clear();
+
+    output.allowStaleFingerprintRecovery = true;
+
+    return configuration.optionalBoolean("file.allowStaleFingerprintRecovery",
+                                         output.allowStaleFingerprintRecovery,
+                                         output.allowStaleFingerprintRecovery, message);
 }
 
 std::string defaultProviderConfigurationPath(const std::string& homeDirectory)
@@ -78,7 +106,13 @@ int resolveStartupConfiguration(const ProductionEnginePaths& paths,
         return 1;
     }
 
-    // --- The engine configuration file ---------------------------------------
+    // --- The engine-wide configuration (Mission 10) --------------------------
+    //
+    // ~/.alice/alice.json is the authoritative engine-wide configuration file.
+    // When it is absent it is created from the documented default document; an
+    // existing operator file is loaded and preserved, never overwritten. An
+    // explicitly named file that cannot be used is reported, never silently
+    // substituted with a default.
     const bool explicitConfiguration = !paths.engineConfiguration.empty();
 
     output.engineConfigurationPath = explicitConfiguration
@@ -106,19 +140,53 @@ int resolveStartupConfiguration(const ProductionEnginePaths& paths,
             {
                 // The default file exists but could not be read or parsed:
                 // reported, never silently defaulted over.
-                reject(output, "the default engine configuration file could not be used: "
+                reject(output, "the engine-wide configuration file could not be used: "
                                + diagnostic.describe()
                            + "; correct the file or remove it");
                 return 1;
             }
 
-            // The default file is absent: the compiled defaults stand and the
-            // absence is stated rather than fabricated.
-            output.engineConfigurationPath.clear();
+            // The default file is absent: create it from the documented default
+            // document. The parent directory is created when it does not exist;
+            // a creation failure is reported, never accommodated.
+            std::error_code directoryError;
+            std::filesystem::create_directories(
+                std::filesystem::path(output.engineConfigurationPath).parent_path(), directoryError);
+
+            if (directoryError)
+            {
+                reject(output, "the engine-wide configuration directory could not be created: "
+                               + directoryError.message());
+                return 1;
+            }
+
+            std::ofstream creation(output.engineConfigurationPath, std::ios::binary);
+
+            if (!creation.is_open())
+            {
+                reject(output, "the engine-wide configuration file "
+                               + output.engineConfigurationPath
+                               + " could not be created on first start; correct the "
+                                 "location or its permissions");
+                return 1;
+            }
+
+            creation << defaultEngineConfigurationDocument();
+            creation.close();
         }
-        else
+
+        output.engineConfigurationFound = true;
+
+        // Resolve the engine-wide file policy. A present value of the wrong kind
+        // is reported, never silently defaulted over.
+        std::string policyMessage;
+
+        if (!output.filePolicy.loadFromConfiguration(output.engineConfiguration,
+                                                    output.filePolicy, policyMessage))
         {
-            output.engineConfigurationFound = true;
+            reject(output, "file.allowStaleFingerprintRecovery is invalid: " + policyMessage
+                           + "; correct the file");
+            return 1;
         }
     }
 
@@ -315,6 +383,17 @@ int resolveStartupConfiguration(const ProductionEnginePaths& paths,
     }
 
     return output.valid ? 0 : 1;
+}
+
+// Mission 10: the engine-wide configuration is established at startup. It is the
+// authoritative persistent configuration file for the whole engine. This is the
+// same resolution as resolveStartupConfiguration; the name states its
+// responsibility (establishment: default creation, operator preservation and
+// validation) rather than only precedence.
+int establishEngineConfiguration(const ProductionEnginePaths& paths,
+                                 StartupConfiguration& output)
+{
+    return resolveStartupConfiguration(paths, output);
 }
 
 }

@@ -3063,8 +3063,21 @@ void FileManipulationWorker::resolveFingerprint(const std::string& expected, con
         return;
     }
 
-    // Stale: the committed-history EXISTS recovery runs when a store and a
-    // session identity are available; otherwise the refusal stands.
+    // Stale. The operator-controlled policy (Mission 10) decides whether the
+    // committed-history recovery is attempted at all.
+    //
+    // When recovery is disabled, the supplied fingerprint must match the current
+    // file: a stale fingerprint is refused with actionable recovery guidance and
+    // never silently recovered. No history query runs in this mode.
+    if (!settings_.allowStaleFingerprintRecovery)
+    {
+        outcome_.succeeded = false;
+        outcome_.error = staleFingerprintRefusal(expected, text);
+        return;
+    }
+
+    // Recovery enabled: the committed-history EXISTS recovery runs when a store
+    // and a session identity are available; otherwise the refusal stands.
     std::shared_ptr<session::SessionStore> store;
 
     if (settings_.sessionStoreResolver != nullptr && !sessionId_.empty())

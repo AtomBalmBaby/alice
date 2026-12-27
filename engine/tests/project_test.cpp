@@ -452,13 +452,21 @@ void checkConfigDefaults()
     ProductionEnginePaths paths;
     StartupConfiguration startup;
 
-    require(resolveStartupConfiguration(paths, startup) == 0,
-            "startup resolves with the permanent defaults");
+    // Mission 10: the engine-wide configuration is established at startup. When
+    // absent it is created from the documented default document.
+    require(establishEngineConfiguration(paths, startup) == 0,
+            "startup establishes the engine-wide configuration with the permanent defaults");
 
-    require(!startup.engineConfigurationFound,
-            "the absent default configuration file is reported as absence");
-    require(startup.engineConfigurationPath.empty(),
-            "no engine configuration file is named when none exists");
+    require(startup.engineConfigurationFound,
+            "the engine-wide configuration file is established");
+    require(startup.engineConfigurationPath == home.root + "/.alice/alice.json",
+            "the engine-wide configuration location is ~/.alice/alice.json");
+
+    // The default document was created on first start and carries the default policy.
+    require(std::filesystem::exists(startup.engineConfigurationPath),
+            "the engine-wide configuration file was created when absent");
+    require(startup.filePolicy.allowStaleFingerprintRecovery,
+            "the default policy enables stale-fingerprint recovery");
 
     require(startup.port == 1701, "the compiled default listening port stands");
     require(startup.listenAddress == "127.0.0.1",
@@ -475,7 +483,7 @@ void checkConfigDefaults()
     require(startup.projectSeeds.empty(),
             "no project seeds are declared when no configuration exists");
     require(startup.diagnostics.empty(),
-            "an absent default configuration produces no diagnostic");
+            "establishing the default engine-wide configuration produces no diagnostic");
 }
 
 // ---------------------------------------------------------------------------
@@ -488,16 +496,17 @@ void checkConfigPrecedence()
 
     HomeFixture home("precedence");
 
-    const std::string engineDirectory = home.root + "/.alice/engine";
-
-    std::filesystem::create_directories(engineDirectory);
+    std::filesystem::create_directories(home.root + "/.alice");
     std::filesystem::create_directories(home.root + "/workspace");
 
     require(writeFile(home.root + "/providers.json", "{}"),
             "the configured provider configuration file exists");
 
+    // Mission 10: the engine-wide configuration is ~/.alice/alice.json. An
+    // existing operator file is loaded and preserved, never overwritten.
     const std::string configuration =
         "{\n"
+        "  \"file\": { \"allowStaleFingerprintRecovery\": false },\n"
         "  \"transport\": { \"address\": \"127.0.0.1\", \"port\": 1801 },\n"
         "  \"database\": { \"storageRoot\": \"" + home.root + "/configured-storage\" },\n"
         "  \"providers\": { \"config\": \"" + home.root + "/providers.json\" },\n"
@@ -505,17 +514,17 @@ void checkConfigPrecedence()
         + home.root + "/workspace\" } ]\n"
         "}\n";
 
-    require(writeFile(engineDirectory + "/config.json", configuration),
-            "the permanent engine configuration file was written");
+    require(writeFile(home.root + "/.alice/alice.json", configuration),
+            "the engine-wide configuration file was written");
 
     // The configuration file prevails over the compiled defaults.
     ProductionEnginePaths defaults;
     StartupConfiguration fileResolution;
 
-    require(resolveStartupConfiguration(defaults, fileResolution) == 0,
-            "the configuration file resolves");
+    require(establishEngineConfiguration(defaults, fileResolution) == 0,
+            "the engine-wide configuration file resolves");
     require(fileResolution.engineConfigurationFound,
-            "the default permanent configuration file was found");
+            "the engine-wide configuration file was found");
     require(fileResolution.port == 1801,
             "the configured listening port prevails over the compiled default");
     require(fileResolution.storageRoot == home.root + "/configured-storage",
@@ -527,16 +536,22 @@ void checkConfigPrecedence()
                 && fileResolution.projectSeeds[0].name == "configured-project"
                 && fileResolution.projectSeeds[0].workspace == home.root + "/workspace",
             "the configured project seed is carried");
+    require(!fileResolution.filePolicy.allowStaleFingerprintRecovery,
+            "the operator's disabled recovery policy is preserved");
+
+    // The operator's file is preserved, not overwritten by the default document.
+    require(readFile(home.root + "/.alice/alice.json") == configuration,
+            "the operator's engine-wide configuration is preserved unchanged");
 
     // Explicit command-line arguments prevail over the configuration file.
-        ProductionEnginePaths commandLine;
+    ProductionEnginePaths commandLine;
     StartupConfiguration explicitResolution;
 
-        commandLine.portExplicit = true;
-        commandLine.port = 1901;
-        commandLine.storageRoot = home.root + "/cli-storage";
+    commandLine.portExplicit = true;
+    commandLine.port = 1901;
+    commandLine.storageRoot = home.root + "/cli-storage";
 
-        require(resolveStartupConfiguration(commandLine, explicitResolution) == 0,
+    require(establishEngineConfiguration(commandLine, explicitResolution) == 0,
             "the explicit command-line resolution succeeds");
     require(explicitResolution.port == 1901,
             "the explicit listening port prevails over the configuration file");
@@ -556,34 +571,47 @@ void checkConfigInvalidRejection()
 
     HomeFixture home("invalid");
 
-    const std::string engineDirectory = home.root + "/.alice/engine";
+    // Mission 10: the engine-wide configuration is ~/.alice/alice.json. Invalid
+    // configuration is reported explicitly, never defaulted over.
+    const std::string aliceJson = home.root + "/.alice/alice.json";
 
-    std::filesystem::create_directories(engineDirectory);
+    // The engine-wide configuration directory must exist for the file to be written.
+    std::filesystem::create_directories(home.root + "/.alice");
 
-    // A malformed permanent configuration file is rejected, never defaulted over.
-    require(writeFile(engineDirectory + "/config.json", "{ not valid json"),
-            "the malformed configuration file was written");
+    // A malformed engine-wide configuration file is rejected, never defaulted over.
+    require(writeFile(aliceJson, "{ not valid json"),
+            "the malformed engine-wide configuration file was written");
 
     ProductionEnginePaths paths;
     StartupConfiguration startup;
 
-    require(resolveStartupConfiguration(paths, startup) == 1,
-            "a malformed configuration file is rejected");
+    require(establishEngineConfiguration(paths, startup) == 1,
+            "a malformed engine-wide configuration file is rejected");
     require(!startup.diagnostics.empty(), "the rejection carries an actionable diagnostic");
     require(!startup.diagnostics.empty()
-                && startup.diagnostics[0].find("config.json") != std::string::npos,
-            "the diagnostic names the configuration file");
+                && startup.diagnostics[0].find("alice.json") != std::string::npos,
+            "the diagnostic names the engine-wide configuration file");
 
     // A value of the wrong kind is reported, never coerced.
-    require(writeFile(engineDirectory + "/config.json",
-                       "{ \"transport\": { \"port\": \"eighty\" } }"),
-            "the wrong-typed configuration file was written");
+    require(writeFile(aliceJson, "{ \"transport\": { \"port\": \"eighty\" } }"),
+            "the wrong-typed engine-wide configuration file was written");
 
     StartupConfiguration wrongType;
 
-    require(resolveStartupConfiguration(paths, wrongType) == 1,
+    require(establishEngineConfiguration(paths, wrongType) == 1,
             "a wrong-typed configured value is rejected");
     require(!wrongType.diagnostics.empty(), "the rejection carries an actionable diagnostic");
+
+    // The new engine-wide setting of the wrong kind is reported, never coerced.
+    require(writeFile(aliceJson, "{ \"file\": { \"allowStaleFingerprintRecovery\": \"yes\" } }"),
+            "the wrong-typed recovery-policy value was written");
+
+    StartupConfiguration policyWrongType;
+
+    require(establishEngineConfiguration(paths, policyWrongType) == 1,
+            "a wrong-typed recovery policy is rejected");
+    require(!policyWrongType.diagnostics.empty(),
+            "the recovery-policy rejection carries an actionable diagnostic");
 
     // An explicitly named configuration file that does not exist is rejected.
     ProductionEnginePaths missing;
@@ -591,20 +619,19 @@ void checkConfigInvalidRejection()
 
     StartupConfiguration missingResolution;
 
-    require(resolveStartupConfiguration(missing, missingResolution) == 1,
+    require(establishEngineConfiguration(missing, missingResolution) == 1,
             "an explicitly named missing configuration file is rejected");
     require(!missingResolution.diagnostics.empty()
                 && missingResolution.diagnostics[0].find("--engine-config") != std::string::npos,
             "the diagnostic names the argument to correct");
 
     // A project seed without a workspace is rejected.
-    require(writeFile(engineDirectory + "/config.json",
-                       "{ \"projects\": [ { \"name\": \"no-workspace\" } ] }"),
+    require(writeFile(aliceJson, "{ \"projects\": [ { \"name\": \"no-workspace\" } ] }"),
             "the workspace-less project seed was written");
 
     StartupConfiguration seedResolution;
 
-    require(resolveStartupConfiguration(paths, seedResolution) == 1,
+    require(establishEngineConfiguration(paths, seedResolution) == 1,
             "a project seed without a workspace is rejected");
     require(!seedResolution.diagnostics.empty(), "the rejection carries an actionable diagnostic");
 }
@@ -619,21 +646,20 @@ void checkStorageIsolation()
 
     HomeFixture home("storage");
 
-    const std::string engineDirectory = home.root + "/.alice/engine";
+    // Mission 10: the engine-wide configuration is ~/.alice/alice.json.
+    std::filesystem::create_directories(home.root + "/.alice");
 
-    std::filesystem::create_directories(engineDirectory);
-
-    require(writeFile(engineDirectory + "/config.json",
+    require(writeFile(home.root + "/.alice/alice.json",
                        "{ \"database\": { \"storageRoot\": \"" + home.root
                        + "/configured-storage\" } }"),
             "the configured storage root was written");
 
-        ProductionEnginePaths commandLine;
-        commandLine.storageRoot = home.root + "/isolated-storage";
+    ProductionEnginePaths commandLine;
+    commandLine.storageRoot = home.root + "/isolated-storage";
 
     StartupConfiguration startup;
 
-        require(resolveStartupConfiguration(commandLine, startup) == 0,
+    require(establishEngineConfiguration(commandLine, startup) == 0,
             "the isolated storage resolution succeeds");
     require(startup.storageRoot == home.root + "/isolated-storage",
             "the explicit storage root override is honored");
@@ -648,20 +674,18 @@ void checkStorageIsolation()
             "engine.db resides beneath the configured engine storage root");
 
     // Without any configuration, the explicit override still stands alone.
-    cleanup(engineDirectory);
+    cleanup(home.root + "/.alice/alice.json");
 
     ProductionEnginePaths bare;
     bare.storageRoot = home.root + "/another-isolated-storage";
 
     StartupConfiguration bareResolution;
 
-    require(resolveStartupConfiguration(bare, bareResolution) == 0,
+    require(establishEngineConfiguration(bare, bareResolution) == 0,
             "the bare isolated resolution succeeds");
     require(bareResolution.storageRoot == home.root + "/another-isolated-storage",
             "the explicit storage root stands without any configuration");
 }
-
-// ---------------------------------------------------------------------------
 // 5. Registration of two distinct worktrees.
 // ---------------------------------------------------------------------------
 

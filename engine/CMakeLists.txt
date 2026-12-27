@@ -590,6 +590,7 @@ set(SOURCE_EDIT_CHECKS
     file-edit-multiline-content
     file-edit-append
     file-edit-stale-fingerprint-recovery
+    file-edit-stale-recovery-policy
     file-edit-invalid-edit-requests
     file-edit-move-and-copy
     file-edit-delete-list-and-stat

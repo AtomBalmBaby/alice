@@ -137,6 +137,17 @@ struct FileManipulationSettings
     std::function<std::shared_ptr<alice::engine::session::SessionStore>(const std::string& sessionId)>
         sessionStoreResolver;
 
+    // The engine-wide policy for stale-fingerprint recovery (Mission 10), resolved
+    // from ~/.alice/alice.json's "file.allowStaleFingerprintRecovery" and read
+    // once at engine startup. When true, a stale fingerprint the committed WAS
+    // records establish was previously issued for the same session and path is
+    // recovered with an explicit warning (the existing behaviour, preserved by
+    // default). When false, the supplied fingerprint must match the current file;
+    // a stale fingerprint is refused with actionable recovery guidance and never
+    // silently recovered. In both modes an unknown or unusable fingerprint remains
+    // subject to the existing rejection rules.
+    bool allowStaleFingerprintRecovery = true;
+
     std::size_t maximumReadBytes = 4u * 1024u * 1024u;
     std::size_t maximumWriteBytes = 4u * 1024u * 1024u;
     std::size_t maximumListEntries = 4096u;

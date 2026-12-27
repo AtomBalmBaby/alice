@@ -95,15 +95,17 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     std::cout << "Production engine startup\n";
     std::cout << '\n';
 
-    // --- The effective engine configuration ---------------------------------
+    // --- The engine-wide configuration (Mission 10) -------------------------
     //
-    // Explicit command-line arguments, then the engine configuration file, then
-    // the compiled defaults (Mission 11.7, §1 and §2). Invalid configuration is
-    // reported with an actionable diagnostic and the engine exits with failure;
-    // explicitly supplied values are never silently substituted.
+    // The authoritative engine-wide configuration is ~/.alice/alice.json. It is
+    // established at startup: created from the documented default when absent,
+    // loaded and preserved when present, validated through the existing
+    // configuration infrastructure. Invalid configuration is reported with an
+    // actionable diagnostic and the engine exits with failure; explicitly supplied
+    // values are never silently substituted.
     StartupConfiguration startup;
 
-    if (resolveStartupConfiguration(paths, startup) != 0)
+    if (establishEngineConfiguration(paths, startup) != 0)
     {
         std::cerr << "the engine configuration is not usable:\n";
 
@@ -327,6 +329,13 @@ int runProductionEngine(const ProductionEnginePaths& paths)
         (void)sessionId;
         return sessionStoreReadiness.tryAcquire(database::engineScopeName);
     };
+
+    // The engine-wide file policy (Mission 10) is resolved once at startup from
+    // the authoritative engine-wide configuration and made available to the
+    // capability that owns fingerprint verification. The compiled default
+    // (recovery enabled) stands when no engine-wide configuration was established,
+    // preserving existing behaviour.
+    capabilitySettings.allowStaleFingerprintRecovery = startup.filePolicy.allowStaleFingerprintRecovery;
 
     std::string settingsMessage;
 

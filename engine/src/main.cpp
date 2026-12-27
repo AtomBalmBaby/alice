@@ -176,9 +176,9 @@ void printHelp()
     std::cout << "  --engine-storage-root=DIR       isolated storage root for databases and capabilities.\n";
     std::cout << "                                              default ~/.alice/engine when nothing\n";
     std::cout << "                                              names one; it is never the workspace root.\n";
-    std::cout << "  --engine-config=FILE            engine configuration file.\n";
-    std::cout << "                                              default ~/.alice/engine/config.json when\n";
-    std::cout << "                                              that file exists.\n";
+    std::cout << "  --engine-config=FILE            engine-wide configuration file.\n";
+    std::cout << "                                              default ~/.alice/alice.json, created\n";
+    std::cout << "                                              from the default policy when absent.\n";
     std::cout << "  --providers-config=FILE         existing Alice provider configuration file.\n";
     std::cout << "                                              default ~/.alice/alice-providers.json\n";
     std::cout << "                                              when that file exists.\n";
