@@ -766,6 +766,31 @@ foreach(check IN LISTS AGENT_LOOP_CHECKS)
     add_test(NAME ${check} COMMAND engine_agent_loop_test ${check})
 endforeach()
 
+# Focused regression verification for inference cancellation during prefill,
+# reasoning and generation. Each check gets its own real exit code. The provider
+# connection consumes an outgoing inference queue over an isolated scripted
+# fixture server that accepts a request but produces no response bytes until
+# cancelled; the operator's Stop and Cancel actions are exercised through the
+# ordinary session capability invocation mechanism. Every database lives in an
+# isolated scratch directory created by the test itself; no production network
+# service, provider configuration or credential is touched, and no live inference
+# is involved.
+add_executable(engine_inference_cancellation_test tests/inference_cancellation_test.cpp)
+target_include_directories(engine_inference_cancellation_test PRIVATE tests)
+target_link_libraries(engine_inference_cancellation_test PRIVATE alice_engine_core)
+
+set(INFERENCE_CANCELLATION_CHECKS
+    cancellation-prefill
+    cancellation-reasoning
+    cancellation-generation
+    cancellation-stop-requests-connection
+    cancellation-cancel-requests-connection)
+
+foreach(check IN LISTS INFERENCE_CANCELLATION_CHECKS)
+    add_test(NAME ${check} COMMAND engine_inference_cancellation_test ${check})
+endforeach()
+
+# Focused Mission Commander continuation verification (Mission 13.2). Each check gets its
 # Focused Mission Commander continuation verification (Mission 13.2). Each check gets its
 # own real exit code. The actual production state machines run: the Mission Commander in
 # its own independently executing thread, the AgentLoop and its provider connection over an

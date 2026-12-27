@@ -167,7 +167,15 @@ std::string ProviderConnection::describeState(StateValue value) const
 
 void ProviderConnection::requestCancellation()
 {
-    cancellationRequested_ = true;
+    // A request, not an assertion: it is held atomically because it arrives from
+    // another context while this connection executes on its own thread. The
+    // connection's own stream() acts on it and reports what actually happened.
+    cancellationRequested_.store(true);
+}
+
+bool ProviderConnection::cancellationRequested() const
+{
+    return cancellationRequested_.load();
 }
 
 std::size_t ProviderConnection::requestsServed() const
@@ -373,7 +381,7 @@ void ProviderConnection::submit()
 
 void ProviderConnection::stream()
 {
-    if (cancellationRequested_)
+    if (cancellationRequested_.load())
     {
         const std::size_t received = session_ ? session_->bytesReceived() : 0;
 
@@ -656,7 +664,7 @@ void ProviderConnection::settle()
     }
 
     ++requestsServed_;
-    cancellationRequested_ = false;
+    cancellationRequested_.store(false);
     persistenceSubmitted_ = false;
     persistenceConfirmed_ = false;
     persistenceMessage_.clear();

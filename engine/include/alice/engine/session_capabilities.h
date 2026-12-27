@@ -383,6 +383,11 @@ public:
     std::shared_ptr<agent::AgentLoop> ensureAgentLoop(const std::string& sessionId);
     std::shared_ptr<agent::AgentLoop> tryAgentLoop(const std::string& sessionId) const;
 
+    // The session's provider connection, when established. Absence stays
+    // absence: a session without inference delivery reports no connection, and
+    // nothing is invented in its place.
+    std::shared_ptr<connection::ProviderConnection> tryProviderConnection(const std::string& sessionId) const;
+
     // The one authoritative execution deadline policy shared by this capability's
     // established loops and their independent deadline monitors. Established once;
     // an unpublished policy keeps the documented defaults and no consumer derives

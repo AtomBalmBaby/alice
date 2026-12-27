@@ -26,6 +26,7 @@
 // publication per opportunity and never blocks beyond its own bounded waits.
 //
 
+#include <atomic>
 #include <chrono>
 #include <memory>
 #include <string>
@@ -154,7 +155,15 @@ public:
 
     // Cancellation is directed to this executing subsystem. It requests
     // cancellation of the connection's active request; it does not assert it.
+    // The request is held atomically because it arrives from another context
+    // (the operator's Stop or Cancel action) while this connection executes on
+    // its own thread.
     void requestCancellation();
+
+    // Whether a cancellation has been requested for this connection. A request,
+    // not an assertion: it reports what was asked, never what the subsystem
+    // actually did. Distinct from the settlement the connection commits itself.
+    bool cancellationRequested() const;
 
     // Accounting for verification only. Counts, never contents.
     std::size_t requestsServed() const;
@@ -224,7 +233,11 @@ private:
     std::chrono::steady_clock::time_point startedAt_{};
     std::chrono::steady_clock::time_point lastProgressAt_{};
 
-    bool cancellationRequested_ = false;
+    // Cancellation is requested from another context (the operator's Stop or
+    // Cancel action) while this connection executes on its own thread, so the
+    // request is held atomically: it is a request, not an assertion, and the
+    // connection's own stream() reports what actually happened.
+    std::atomic<bool> cancellationRequested_{ false };
 
     std::size_t requestsServed_ = 0;
     std::size_t eventsPublished_ = 0;

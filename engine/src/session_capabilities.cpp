@@ -1334,6 +1334,16 @@ std::shared_ptr<agent::AgentLoop> NativeSessionCapability::tryAgentLoop(const st
     return found == agentLoops_.end() ? nullptr : found->second.lock();
 }
 
+// The session's provider connection, when established. Absence stays absence:
+// a session without inference delivery reports no connection, and nothing is
+// invented in its place.
+std::shared_ptr<connection::ProviderConnection> NativeSessionCapability::tryProviderConnection(const std::string& sessionId) const
+{
+    std::lock_guard<std::mutex> lock(loopsMutex_);
+    const auto found = providerConnections_.find(sessionId);
+    return found == providerConnections_.end() ? nullptr : found->second.lock();
+}
+
 std::shared_ptr<commander::MissionCommander> NativeSessionCapability::tryCommander(const std::string& sessionId) const
 {
     std::lock_guard<std::mutex> lock(loopsMutex_);
@@ -1883,9 +1893,34 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
         else if (suffix == "agent.resume")
             loop->resume();
         else if (suffix == "agent.stop")
+        {
+            // Stop settles the session's active and queued work truthfully and
+            // immediately. It cancels the dispatched tool workers AND requests
+            // cancellation of the session's provider connection, so an
+            // outstanding inference request — in any phase, including prompt
+            // prefill — is interrupted regardless of whether a token, streaming
+            // event or completed response has arrived. The connection reports
+            // what actually happened; this action does not assert termination.
             loop->stop();
+
+            if (const std::shared_ptr<connection::ProviderConnection> connection =
+                    tryProviderConnection(sessionId))
+                connection->requestCancellation();
+        }
         else if (suffix == "agent.cancel")
+        {
+            // Cancel requests cancellation of affected running work regardless
+            // of the current inference phase. It reaches the dispatched tool
+            // workers and the session's provider connection, so an outstanding
+            // inference request is interrupted even during prompt prefill, with
+            // no dependence on a token, streaming event or completed response.
+            // No further inference is dispatched automatically.
             loop->requestCancellation();
+
+            if (const std::shared_ptr<connection::ProviderConnection> connection =
+                    tryProviderConnection(sessionId))
+                connection->requestCancellation();
+        }
         else if (suffix == "agent.submit")
         {
             std::string content;
