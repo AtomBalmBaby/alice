@@ -147,7 +147,16 @@ enum class ProtocolFailure
     ParticipantGone,
 
     // An internal condition prevented the operation.
-    Internal
+    Internal,
+
+    // The capability's own execution exceeded its deadline. This is an observed
+    // execution condition, not an internal failure, so it is reported distinctly.
+    TimedOut,
+
+    // The capability could not start the execution it was asked to run. The
+    // operation was never executed; the condition is reported distinctly rather
+    // than folded into an internal failure.
+    LaunchFailure
 };
 
 struct ProtocolError

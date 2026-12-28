@@ -153,6 +153,20 @@ std::string ProtocolError::code() const
 
         break;
 
+        case ProtocolFailure::TimedOut:
+        {
+            return "TIMED_OUT";
+        }
+
+        break;
+
+        case ProtocolFailure::LaunchFailure:
+        {
+            return "LAUNCH_FAILURE";
+        }
+
+        break;
+
         default:
         {
             return "INTERNAL";
@@ -1752,6 +1766,10 @@ bool decodeMessage(std::string_view payload, Message& output, ProtocolError& err
             output.error.failure = ProtocolFailure::Cancelled;
         else if (code == "PARTICIPANT_GONE")
             output.error.failure = ProtocolFailure::ParticipantGone;
+        else if (code == "TIMED_OUT")
+            output.error.failure = ProtocolFailure::TimedOut;
+        else if (code == "LAUNCH_FAILURE")
+            output.error.failure = ProtocolFailure::LaunchFailure;
         else
             output.error.failure = ProtocolFailure::Internal;
 

@@ -2084,7 +2084,9 @@ void checkBashRun()
             "the settlement reports the command's output");
     require(output == "bash-ok\n", "the command's output is carried exactly");
 
-    // A failing command reports its failure with the fact that it was executed.
+    // A nonzero process exit is the command's own outcome, never a failure of
+    // the capability to execute it: the command settled as a successful execution
+    // carrying its actual exit status. The streams are preserved separately.
     InvocationRequest failureRequest;
     failureRequest.operation = "bash.run";
     failureRequest.arguments = argumentsWith({ { "command", Value::text("exit 3") } });
@@ -2093,15 +2095,23 @@ void checkBashRun()
 
     InvocationOutcome failureOutcome = capability.invoke(failureRequest, registrationError);
 
-    require(failureOutcome.deferred, "the failing invocation is admitted for deferred settlement");
+    require(failureOutcome.deferred, "the nonzero-exit invocation is admitted for deferred settlement");
 
     require(progressUntil(machines, [&] { return settledFor(failureRequest.correlationId, emitter) > 0; }, 2000),
-            "the failing invocation settled");
+            "the nonzero-exit invocation settled");
 
     InvocationOutcome failureSettled = settledOutcomeFor(failureRequest.correlationId, emitter);
 
-    require(!failureSettled.succeeded, "the failing command settled as failed");
-    require(failureSettled.error.executed, "the failure states that the command was actually executed");
+    require(failureSettled.succeeded, "the nonzero-exit command settled as a successful execution");
+    require(failureSettled.resultType == "bash_run", "the settlement names its result type");
+
+    std::int64_t failureExitStatus = -1;
+    const Value* failureExitValue = failureSettled.result.member("exitStatus");
+
+    require(failureExitValue != nullptr && failureExitValue->isInteger()
+                && failureExitValue->asInteger(failureExitStatus),
+            "the settlement reports the command's actual exit status");
+    require(failureExitStatus == 3, "the actual exit status 3 is preserved, never discarded");
 
     // An empty command is refused without execution.
     InvocationRequest emptyRequest;
@@ -4121,13 +4131,25 @@ void checkBashSessionPersistentState()
     runCommand("unset MI_ALICE7_PROBE", "", "persist:7");
 
     // Independent streams and the actual exit code, with no cross-command
-    // output contamination.
+    // output contamination. A nonzero process exit is the command's own outcome,
+    // never a failure of the capability to execute it: the execution settled as
+    // successful and carries its actual exit status and separately captured stderr.
     InvocationOutcome failing = runCommand("ls /nonexistent-alice7-probe-path", "", "persist:8");
 
-    require(!failing.succeeded, "the failing command settled as failed");
-    require(failing.error.executed, "the failure states the command was executed");
-    require(failing.error.message.find("status 2") != std::string::npos,
-            "the actual exit status 2 is reported, never invented");
+    require(failing.succeeded, "the nonzero-exit command settled as a successful execution");
+
+    std::int64_t failingExitStatus = -1;
+    const Value* failingExit = failing.result.member("exitStatus");
+
+    require(failingExit != nullptr && failingExit->isInteger()
+                && failingExit->asInteger(failingExitStatus),
+            "the settlement reports the command's actual exit status");
+    require(failingExitStatus == 2, "the actual exit status 2 is preserved, never discarded");
+
+    const Value* failingStderr = failing.result.member("stderr");
+
+    require(failingStderr != nullptr && failingStderr->isString(),
+            "the nonzero-exit command's stderr is preserved separately from stdout");
 
     InvocationOutcome succeeding = runCommand("echo stream-probe", "", "persist:9");
 

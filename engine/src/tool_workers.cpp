@@ -826,6 +826,58 @@ void BashSessionWorker::settleQueued(const std::string& reason, bool executed)
             item.emitter->settle(item.correlationId, outcome);
     }
 }
+// The concise model-facing presentation of one settled command execution,
+// supplied through the universal result presentation channel: the actionable
+// facts the model needs — the actual exit status, the separately captured
+// streams, the truthful retention state and the retained-output retrieval
+// identity. The authoritative structured result is never altered by it.
+std::string presentCommandOutcome(const ::alice::engine::execution::DispatchOutcome& outcome,
+                                  const std::string& executionId)
+{
+    std::string presentation;
+
+    if (outcome.exitStatusKnown)
+        presentation += "Command execution completed. Actual exit status: "
+                        + std::to_string(outcome.exitStatus) + ".";
+    else
+        presentation += "Command execution completed; no exit status was reported.";
+
+    if (!outcome.stdoutData.empty())
+    {
+        presentation += "\nstdout:\n";
+        presentation += outcome.stdoutData;
+    }
+
+    if (!outcome.stderrData.empty())
+    {
+        presentation += "\nstderr:\n";
+        presentation += outcome.stderrData;
+    }
+
+    if (outcome.stdoutBounded || outcome.stderrBounded)
+        presentation += "\nOutput was bounded by the durable retention limit; the discarded "
+                        "byte counts are reported in the structured result.";
+
+    if (!executionId.empty())
+        presentation += "\nRetained output retrieval: bash.execution.output.read with "
+                        "executionId=" + executionId;
+
+    return presentation;
+}
+
+// The concise model-facing presentation of one unsettled command execution
+// condition: the distinct classification and its diagnostic, delivered through
+// the universal presentation channel so the model receives actionable
+// information rather than only an internal failure code.
+std::string presentCommandFailure(const std::string& message, bool executed)
+{
+    std::string presentation = "Command execution condition: " + message;
+
+    presentation += executed ? "\nThe command was executed; no output is claimed beyond it."
+                             : "\nThe command was never executed.";
+
+    return presentation;
+}
 
 void BashSessionWorker::execute()
 {
@@ -1010,85 +1062,129 @@ void BashSessionWorker::execute()
             {
                 case ::alice::engine::execution::DispatchDisposition::Exited:
                 {
-                    if (outcome.exitStatusKnown && outcome.exitStatus == 0)
-                    {
-                        settledOutcome.succeeded = true;
-                        settledOutcome.resultType = "bash_run";
+                    // The command completed and the shell reported its disposition.
+                    // The capability executed the requested command: a nonzero
+                    // process exit is the command's own outcome, never a failure of
+                    // the capability to execute it. The execution identity, the
+                    // actual exit status, the separately captured stdout and stderr,
+                    // the retention metadata and the truncation information are
+                    // preserved regardless of the process exit code.
+                    settledOutcome.succeeded = true;
+                    settledOutcome.resultType = "bash_run";
 
-                        protocol::Value result = protocol::Value::object();
-                        result.setMember("exitStatus", protocol::Value::integer(outcome.exitStatus));
-                        result.setMember("output", protocol::Value::text(outcome.stdoutData));
-                        result.setMember("stderr", protocol::Value::text(outcome.stderrData));
+                    protocol::Value result = protocol::Value::object();
 
-                        // The durable retention bound is stated truthfully:
-                        // output beyond it was drained, and its discarded count
-                        // is reported rather than concealed.
-                        result.setMember("bounded",
-                                         protocol::Value::boolean(outcome.stdoutBounded
-                                                                  || outcome.stderrBounded));
-                        result.setMember("stdoutDiscarded",
-                                         protocol::Value::integer(static_cast<std::int64_t>(outcome.stdoutDiscarded)));
-                        result.setMember("stderrDiscarded",
-                                         protocol::Value::integer(static_cast<std::int64_t>(outcome.stderrDiscarded)));
-                        result.setMember("chunks",
-                                         protocol::Value::integer(static_cast<std::int64_t>(outcome.chunkCount)));
-
-                        if (outcome.capturePartial)
-                            result.setMember("capturePartial", protocol::Value::boolean(true));
-
-                        if (!outcome.cwd.empty())
-                            result.setMember("cwd", protocol::Value::text(outcome.cwd));
-
-                        // The shell's process identity where it is alive:
-                        // absence stays absence.
-                        if (shell_.shellProcessId() > 0)
-                            result.setMember("shellProcessId",
-                                             protocol::Value::integer(shell_.shellProcessId()));
-
-                        settledOutcome.result = std::move(result);
-                    }
+                    if (outcome.exitStatusKnown)
+                        result.setMember("exitStatus",
+                                         protocol::Value::integer(outcome.exitStatus));
                     else
+                        result.setMember("exitStatusKnown", protocol::Value::boolean(false));
+
+                    result.setMember("output", protocol::Value::text(outcome.stdoutData));
+                    result.setMember("stderr", protocol::Value::text(outcome.stderrData));
+
+                    // The durable retention bound is stated truthfully:
+                    // output beyond it was drained, and its discarded count
+                    // is reported rather than concealed.
+                    result.setMember("bounded",
+                                     protocol::Value::boolean(outcome.stdoutBounded
+                                                              || outcome.stderrBounded));
+                    result.setMember("stdoutDiscarded",
+                                     protocol::Value::integer(static_cast<std::int64_t>(outcome.stdoutDiscarded)));
+                    result.setMember("stderrDiscarded",
+                                     protocol::Value::integer(static_cast<std::int64_t>(outcome.stderrDiscarded)));
+                    result.setMember("chunks",
+                                     protocol::Value::integer(static_cast<std::int64_t>(outcome.chunkCount)));
+
+                    if (outcome.capturePartial)
+                        result.setMember("capturePartial", protocol::Value::boolean(true));
+
+                    if (!outcome.cwd.empty())
+                        result.setMember("cwd", protocol::Value::text(outcome.cwd));
+
+                    // The shell's process identity where it is alive:
+                    // absence stays absence.
+                    if (shell_.shellProcessId() > 0)
+                        result.setMember("shellProcessId",
+                                         protocol::Value::integer(shell_.shellProcessId()));
+
+                    settledOutcome.result = std::move(result);
+
+                    // The concise model-facing presentation through the universal
+                    // channel: the actual exit status, both streams and the
+                    // retained-output retrieval identity. The authoritative
+                    // structured result above is never altered by it.
+                    std::string running;
+
                     {
-                        settledOutcome.succeeded = false;
-                        settledOutcome.error.failure = protocol::ProtocolFailure::Internal;
-                        settledOutcome.error.message = outcome.exitStatusKnown
-                            ? "the command exited with status " + std::to_string(outcome.exitStatus)
-                            : "the command ended without a reported exit status";
-                        settledOutcome.error.executed = true;
-                        settledOutcome.error.retryable = false;
+                        std::lock_guard<std::mutex> lock(executionMutex_);
+                        running = runningInvocationId_;
                     }
+
+                    settledOutcome.presentation =
+                        presentCommandOutcome(outcome, running);
 
                     break;
                 }
 
                 case ::alice::engine::execution::DispatchDisposition::Cancelled:
                 {
+                    // Cancellation was requested and applied: reported
+                    // distinctly, never folded into an internal condition. No
+                    // exit status is claimed; none was earned.
                     settledOutcome.succeeded = false;
                     settledOutcome.error.failure = protocol::ProtocolFailure::Cancelled;
                     settledOutcome.error.message =
                         "the command execution was terminated by cancellation";
                     settledOutcome.error.executed = true;
                     settledOutcome.error.retryable = false;
+                    settledOutcome.presentation =
+                        presentCommandFailure(settledOutcome.error.message, true);
 
                     break;
                 }
 
                 case ::alice::engine::execution::DispatchDisposition::TimedOut:
                 {
+                    // The dispatch deadline expired: an observed execution
+                    // condition, reported distinctly rather than folded into an
+                    // internal failure. No exit status is claimed; none was earned.
                     settledOutcome.succeeded = false;
-                    settledOutcome.error.failure = protocol::ProtocolFailure::Internal;
+                    settledOutcome.error.failure = protocol::ProtocolFailure::TimedOut;
                     settledOutcome.error.message =
                         "the command execution exceeded its deadline";
                     settledOutcome.error.executed = true;
                     settledOutcome.error.retryable = false;
+                    settledOutcome.presentation =
+                        presentCommandFailure(settledOutcome.error.message, true);
+
+                    break;
+                }
+
+                case ::alice::engine::execution::DispatchDisposition::LaunchFailure:
+                {
+                    // The shell could not be started for this dispatch: a launch
+                    // failure, reported distinctly. Nothing was executed and no
+                    // exit status is claimed.
+                    settledOutcome.succeeded = false;
+                    settledOutcome.error.failure = protocol::ProtocolFailure::LaunchFailure;
+                    settledOutcome.error.message = outcome.failure.empty()
+                        ? "the command could not be dispatched: the persistent shell could not be started"
+                        : "the command could not be dispatched: " + outcome.failure;
+                    settledOutcome.error.executed = false;
+                    settledOutcome.error.retryable = false;
+                    settledOutcome.presentation =
+                        presentCommandFailure(settledOutcome.error.message, false);
 
                     break;
                 }
 
                 case ::alice::engine::execution::DispatchDisposition::Lost:
                 {
-                    // The shell died or its control channel was lost. The
-                    // dispatch happened; the outcome is not claimed beyond it.
+                    // The shell died or its control channel was lost. The dispatch
+                    // happened; the outcome is genuinely unknown and is reported as
+                    // such — never claimed beyond the dispatch and never folded
+                    // into a fabricated settlement.
                     settledOutcome.succeeded = false;
                     settledOutcome.error.failure = protocol::ProtocolFailure::Internal;
                     settledOutcome.error.message = outcome.failure.empty()
@@ -1096,18 +1192,25 @@ void BashSessionWorker::execute()
                         : "the command execution was lost: " + outcome.failure;
                     settledOutcome.error.executed = true;
                     settledOutcome.error.retryable = false;
+                    settledOutcome.presentation =
+                        presentCommandFailure(settledOutcome.error.message, true);
 
                     break;
                 }
 
+                case ::alice::engine::execution::DispatchDisposition::None:
                 default:
                 {
+                    // Genuinely unknown execution outcome: no disposition was
+                    // established, so nothing is claimed and nothing is invented.
                     settledOutcome.succeeded = false;
                     settledOutcome.error.failure = protocol::ProtocolFailure::Internal;
                     settledOutcome.error.message =
                         "the command execution ended without a settled outcome";
                     settledOutcome.error.executed = false;
                     settledOutcome.error.retryable = false;
+                    settledOutcome.presentation =
+                        presentCommandFailure(settledOutcome.error.message, false);
 
                     break;
                 }

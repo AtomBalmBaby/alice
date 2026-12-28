@@ -814,12 +814,50 @@ bool PersistentShellSession::pump()
     readControl();
 
     // The shell's death is observed before the dispatch disposition is
-    // composed: a dispatch whose shell died is lost, and no exit status is
-    // claimed for it.
+    // composed. A command that ended the shell itself (for example `exit`) is
+    // the command's own outcome: the shell is reaped without blocking and,
+    // where it exited normally, its actual exit status is earned and reported —
+    // never discarded. Only a death without a normal exit is genuinely lost,
+    // and it claims no exit status.
     if (shellDied_.load() && !dispatchSettled_.load())
     {
+        int status = 0;
+        bool normalExit = false;
+
+        if (!shellReaped_.load() && shellPid_ > 0)
+        {
+            const pid_t reaped = ::waitpid(shellPid_, &status, WNOHANG);
+
+            if (reaped == shellPid_)
+            {
+                shellReaped_.store(true);
+                normalExit = WIFEXITED(status);
+            }
+        }
+
+        // The streams the command produced before the shell ended are captured
+        // truthfully rather than discarded with it.
+        bool stdoutDrained = false;
+        bool stderrDrained = false;
+
+        readStream(stdoutReadFd_, outcome_.stdoutData, outcome_.stdoutBytesRead,
+                   outcome_.stdoutDiscarded, outcome_.stdoutBounded, stdoutDrained);
+        readStream(stderrReadFd_, outcome_.stderrData, outcome_.stderrBytesRead,
+                   outcome_.stderrDiscarded, outcome_.stderrBounded, stderrDrained);
+
         dispatchSettled_.store(true);
         outcome_.settled = true;
+
+        if (normalExit)
+        {
+            outcome_.disposition = DispatchDisposition::Exited;
+            outcome_.exitStatusKnown = true;
+            outcome_.exitStatus = WEXITSTATUS(status);
+            outcome_.reuseEstablished = false;
+
+            return true;
+        }
+
         outcome_.disposition = DispatchDisposition::Lost;
         outcome_.exitStatusKnown = false;
         outcome_.reuseEstablished = false;
