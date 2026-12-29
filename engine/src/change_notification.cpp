@@ -12,6 +12,19 @@ bool ChangeNotification::hasRecordIdentity() const
     return recordId != 0;
 }
 
+// Whether the submitting producer declared the session whose information
+// changed. Absence is reported as absence, never inferred.
+bool ChangeNotification::hasSessionIdentity() const
+{
+    return !sessionId.empty();
+}
+
+// Whether the submitting producer declared the record kind that changed.
+bool ChangeNotification::hasRecordKind() const
+{
+    return !recordKind.empty();
+}
+
 std::string ChangeNotification::describe() const
 {
     std::string description = "committed change in scope '" + scopeName + "' category '" + category + "'";
@@ -20,6 +33,17 @@ std::string ChangeNotification::describe() const
         description += ", record " + std::to_string(recordId);
     else
         description += ", no record identity reported";
+
+    // The declared committed-change identity, stated exactly as declared. An
+    // undeclared identity is reported as not reported rather than left implied.
+    if (hasSessionIdentity())
+        description += ", session " + sessionId;
+    else
+        description += ", no session identity reported";
+
+    if (hasRecordKind())
+        description += ", kind " + recordKind;
+
 
     switch (nature)
     {

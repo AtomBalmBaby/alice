@@ -420,6 +420,13 @@ public:
 
     // Ensure model discovery for the provider has been requested once.
     void ensureProviderReadiness(const std::string& provider);
+    // Re-probe a failed provider discovery when the operator queries status.
+    // A failed discovery is a one-shot cached state today: the provider can serve
+    // inference successfully while the cached readiness stays negative forever.
+    // Re-probing is bounded: at most three attempts per provider with increasing
+    // backoff, and a determined permanent failure is reported as permanent rather
+    // than retried indefinitely. Nothing unavailable is claimed as available.
+    void reProbeProviderReadiness(const std::string& provider);
 
     // Whether capacity resolution for the provider has settled.
     bool providerResolutionSettled(const std::string& provider) const;
@@ -546,6 +553,14 @@ private:
         std::string discovery = "pending";
         std::string message;
         std::vector<inference::DiscoveredModel> models;
+        std::string failureClass;
+        // Bounded re-probe accounting: how many discovery attempts were made and
+        // when the last one happened. Zero attemptCount means no attempt was made.
+        std::size_t attemptCount = 0;
+        std::int64_t lastAttemptAtMs = 0;
+        // The failure class actually determined: transient, permanent or
+        // undetermined. Absence of a determination is never inferred from a
+        // single failed attempt.
     };
 
     DiscoveryRequester discoveryRequester_;

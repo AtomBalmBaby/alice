@@ -34,6 +34,7 @@ function initContext(app)
     let promotionTimer = null;
     let promotionRequested = false;
     let promotionBaseline = 0;
+    let workbenchContainer = null;
 
     // One fixed mapping from the engine's accounting category to its presented
     // colour. A category keeps the same colour in both charts and in the legend,
@@ -259,6 +260,148 @@ function initContext(app)
         await load();
     }
 
+    // The mutually exclusive source retention modes, in the order the engine
+    // documents them. Only one applies at a time.
+    const RETENTION_MODES = [
+        "consolidate-overlapping",
+        "replace-superseded",
+        "retain-oldest",
+        "retain-historical"
+    ];
+
+    // The independently composable exclusion strategies.
+    const COMPOSABLE_STRATEGIES = [
+        { key: "excludeSupersededFileReads", label: "Range-aware superseded source reads" },
+        { key: "excludeRedundantToolResults", label: "Duplicate tool results" },
+        { key: "excludeRepeatedDirectoryListings", label: "Repeated directory listings" },
+        { key: "excludeObsoleteDiagnostics", label: "Obsolete diagnostics" },
+        { key: "excludeSettledHistoricalReasoning", label: "Settled historical reasoning" },
+        { key: "excludeHistoricalSourceSnapshots", label: "Historical source snapshots" },
+        { key: "excludeConsolidatedSourceRanges", label: "Overlapping-range consolidation" }
+    ];
+
+    // The experimental candidate controls the operator has chosen. They apply to an
+    // independently constructed candidate only: they never alter the active
+    // projection and never implicitly promote. Null means the engine's configured
+    // policy stands and no experimental choice has been made — absence is stated,
+    // never invented as a setting.
+    let candidateRetentionMode = null;
+    let candidateStrategies = null;
+    let retentionSelect = null;
+    let strategyChecks = [];
+    let workbenchStatusContainer = null;
+    let workbenchStatus = "";
+
+    async function applyCandidatePolicy(recalculate)
+    {
+        if (app.state.selectedSession === "")
+        {
+            error = "select a session first";
+            app.requestRender("context");
+            return;
+        }
+
+        const arguments = { sessionId: app.state.selectedSession, recalculate };
+
+        if (candidateRetentionMode !== null)
+            arguments.sourceRetentionMode = candidateRetentionMode;
+
+        if (candidateStrategies !== null)
+            for (const strategy of COMPOSABLE_STRATEGIES)
+                arguments[strategy.key] = candidateStrategies[strategy.key];
+
+        try
+        {
+            const result = await app.invoke("session.context.policy", arguments);
+            error = "";
+            workbenchStatus = result.content?.recalculationAccepted === true
+                ? "candidate recalculation requested under the experimental policy; the active "
+                  + "projection is untouched and no promotion was performed"
+                : (result.content?.recalculationRefusal ??
+                   "the experimental policy was set; recalculation was not requested");
+        }
+        catch (invocationError)
+        {
+            error = invocationError.message;
+            workbenchStatus = "";
+        }
+
+        await load();
+    }
+
+    function mountWorkbench()
+    {
+        const panel = document.createElement("details");
+        panel.className = "context-workbench";
+        const summary = document.createElement("summary");
+        summary.textContent = "Context optimization workbench (experimental candidate)";
+        panel.appendChild(summary);
+
+        const note = document.createElement("div");
+        note.className = "hint";
+        note.textContent = "Experimental settings apply to an independently constructed candidate only. They never alter the active projection and never implicitly promote it. Promotion remains the separate safe-boundary control. All accounting and policy evaluation stay engine-owned; this surface is a control and presentation surface only. No forced summarization is performed.";
+        panel.appendChild(note);
+
+        const modeRow = document.createElement("div");
+        modeRow.className = "row";
+        const modeLabel = document.createElement("label");
+        modeLabel.textContent = "Source retention mode (mutually exclusive): ";
+        retentionSelect = document.createElement("select");
+
+        for (const mode of RETENTION_MODES)
+        {
+            const option = document.createElement("option");
+            option.value = mode;
+            option.textContent = mode;
+            retentionSelect.appendChild(option);
+        }
+
+        retentionSelect.addEventListener("change", () =>
+        {
+            candidateRetentionMode = retentionSelect.value;
+            applyCandidatePolicy(false);
+        });
+
+        modeLabel.appendChild(retentionSelect);
+        modeRow.appendChild(modeLabel);
+        panel.appendChild(modeRow);
+
+        strategyChecks = [];
+
+        for (const strategy of COMPOSABLE_STRATEGIES)
+        {
+            const row = document.createElement("div");
+            row.className = "row";
+            const check = document.createElement("input");
+            check.type = "checkbox";
+            check.addEventListener("change", () =>
+            {
+                candidateStrategies = candidateStrategies ?? {};
+                candidateStrategies[strategy.key] = check.checked;
+                applyCandidatePolicy(false);
+            });
+            const label = document.createElement("label");
+            label.textContent = strategy.label;
+            label.appendChild(check);
+            row.appendChild(label);
+            panel.appendChild(row);
+            strategyChecks.push({ key: strategy.key, check });
+        }
+
+        const recalculateButton = document.createElement("button");
+        recalculateButton.textContent = "Recalculate candidate under these settings";
+        recalculateButton.addEventListener("click", () => applyCandidatePolicy(true));
+        panel.appendChild(recalculateButton);
+
+        workbenchStatusContainer = document.createElement("div");
+        workbenchStatusContainer.className = "hint";
+        panel.appendChild(workbenchStatusContainer);
+
+        workbenchContainer = document.createElement("div");
+        panel.appendChild(workbenchContainer);
+
+        body.appendChild(panel);
+    }
     function mount()
     {
         contentContainer = document.createElement("div");
@@ -285,6 +428,7 @@ function initContext(app)
         }
         recovery.appendChild(controls);
         body.appendChild(recovery);
+        mountWorkbench();
         errorContainer = document.createElement("div");
         body.appendChild(errorContainer);
     }
@@ -504,6 +648,148 @@ function initContext(app)
         return legend;
     }
 
+    // The workbench presentation: active and candidate policy identities, per-strategy
+    // exclusion statistics and token savings, the truthful candidate freshness and
+    // the measured construction cost. Every figure is the engine's report; the
+    // browser computes no accounting. Savings are estimates and are reported per
+    // strategy, so a combination is never double-counted.
+    function renderWorkbench(context)
+    {
+        if (workbenchContainer === null)
+            return;
+
+        workbenchContainer.textContent = "";
+
+        // Candidate freshness is the engine's own report and is stated regardless
+        // of whether a selection policy was reported: an unreported policy is
+        // absence, and it never conceals the freshness this projection actually has.
+        const freshness = document.createElement("div");
+        freshness.className = "hint";
+        freshness.textContent = "candidate freshness: "
+            + (context.candidateStale === true
+                ? "stale — it does not incorporate information committed since its construction"
+                : "fresh")
+            + " | potential reduction "
+            + formatTokens(finiteNumber(context.candidateEvaluation?.potentialReductionTokens) ?? 0)
+            + " estimated tokens";
+        workbenchContainer.appendChild(freshness);
+
+        const policies = context.selectionPolicy ?? null;
+
+        if (policies === null)
+        {
+            const hint = document.createElement("div");
+            hint.className = "hint";
+            hint.textContent =
+                "Selection policy has not been reported by the engine for this session.";
+            workbenchContainer.appendChild(hint);
+            return;
+        }
+
+        // The controls reflect the engine's reported candidate policy, so the
+        // surface never claims a setting the engine does not hold.
+        if (retentionSelect !== null && typeof policies.candidateSourceRetentionMode === "string")
+            retentionSelect.value = policies.candidateSourceRetentionMode;
+
+        if (strategyChecks !== null && candidateStrategies !== null)
+            for (const entry of strategyChecks)
+                if (candidateStrategies[entry.key] !== undefined)
+                    entry.check.checked = candidateStrategies[entry.key];
+
+        const identities = document.createElement("div");
+        identities.className = "hint";
+        identities.textContent =
+            "active policy: " + (policies.activePolicyIdentity || "(none reported)")
+            + " | candidate policy: " + (policies.candidatePolicyIdentity || "(none)")
+            + " | configured: " + (policies.configuredPolicyIdentity || "(not reported)")
+            + " | experimental candidate policy: "
+            + (policies.experimentalCandidatePolicyEstablished === true ? "established" : "not established");
+        workbenchContainer.appendChild(identities);
+
+        const modeLine = document.createElement("div");
+        modeLine.className = "hint";
+        modeLine.textContent = "source retention mode in effect: "
+            + (policies.sourceRetentionMode || "(not reported)")
+            + " | promotion pressure " + (policies.promotionPressurePercent ?? "not reported")
+            + "% | churn bound " + (policies.promotionChurnBound ?? "not reported");
+        workbenchContainer.appendChild(modeLine);
+
+        workbenchContainer.appendChild(exclusionTable("Active", policies.activeExclusions));
+        workbenchContainer.appendChild(exclusionTable("Candidate", policies.candidateExclusions));
+
+        workbenchContainer.appendChild(costLine("Active", policies.activeConstructionCost));
+        workbenchContainer.appendChild(costLine("Candidate", policies.candidateConstructionCost));
+
+        if (workbenchStatus !== "")
+        {
+            const status = document.createElement("div");
+            status.className = "hint";
+            status.textContent = workbenchStatus;
+            workbenchContainer.appendChild(status);
+        }
+    }
+
+    // One strategy's exclusion accounting: records excluded and estimated token
+    // savings. A strategy the engine did not apply reports no savings; nothing is
+    // inferred for it.
+    function exclusionTable(label, exclusions)
+    {
+        const container = document.createElement("div");
+        container.className = "hint";
+
+        if (!Array.isArray(exclusions) || exclusions.length === 0)
+        {
+            container.textContent = label + " exclusions: none reported";
+            return container;
+        }
+
+        const parts = [];
+        let total = 0;
+
+        for (const entry of exclusions)
+        {
+            const saved = finiteNumber(entry.savedEstimatedTokens) ?? 0;
+            total += saved;
+            parts.push(entry.strategy + ": " + (entry.excludedRecords ?? 0) + " records, "
+                + formatTokens(saved) + " estimated tokens saved");
+        }
+
+        container.textContent = label + " exclusions (estimated, per strategy so a"
+            + " combination is never double-counted): " + parts.join(" | ")
+            + " | total " + formatTokens(total) + " estimated tokens";
+
+        return container;
+    }
+
+    // The measured construction cost with its phases separate. A phase that did not
+    // occur is reported as unmeasured; absence of a projection is reported as
+    // absence, never estimated in its place.
+    function costLine(label, cost)
+    {
+        const container = document.createElement("div");
+        container.className = "hint";
+
+        if (cost === null || cost.established !== true)
+        {
+            container.textContent = label + " construction cost: not measured (no projection)";
+            return container;
+        }
+
+        const phase = (name, measured, milliseconds) =>
+            name + " " + (measured === true ? formatTokens(milliseconds) + " ms" : "unmeasured");
+
+        container.textContent = label + " construction cost: "
+            + phase("scheduling", cost.scheduleMeasured, cost.scheduleMs ?? 0)
+            + " | " + phase("retrieval", cost.retrievalMeasured, cost.retrievalMs ?? 0)
+            + " | " + phase("construction", cost.buildMeasured, cost.buildMs ?? 0)
+            + " | " + phase("persistence", cost.persistenceMeasured, cost.persistenceMs ?? 0)
+            + " | total " + (cost.totalMeasured === true
+                ? formatTokens(cost.totalMs ?? 0) + " ms" : "unmeasured")
+            + " (compaction economics charges " + formatTokens(cost.compactionMs ?? 0) + " ms)";
+
+        return container;
+    }
+
     function refresh()
     {
         contentContainer.textContent = "";
@@ -715,6 +1001,7 @@ function initContext(app)
                 + " · rebuilds: " + (context.rebuildCount ?? 0)
                 + (context.candidateStale === true ? " · candidate stale" : "");
             contentContainer.appendChild(line);
+            renderWorkbench(context);
 
             if (context.lastConstructionFailure !== undefined && context.lastConstructionFailure !== "")
             {

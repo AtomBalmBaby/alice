@@ -191,6 +191,12 @@ struct AgentStatus
 
     bool paused = false;
     bool stopped = false;
+    // The number of explicit operator Resume actions this loop instance has
+    // observed. An explicit operator Resume is a lifecycle action only: it
+    // commits no chat message. A supervisory consumer reads this count to learn
+    // that the operator explicitly resumed progression without any fabricated
+    // operator direction. Pause, stop and cancel do not advance it.
+    std::int64_t operatorResumeCount = 0;
 
     std::string interventionReason;
 
@@ -461,6 +467,10 @@ private:
     void persistLifecycle(const char* lifecycleState);
     void maintainContext();
     void evaluateCandidateAutomatically(const std::shared_ptr<context::InferenceContext>& active);
+    // True when a record was committed after this loop instance was established.
+    // Called under the loop mutex; the record's own captured origin decides it.
+    static bool committedAfterEstablishment(const session::SessionRecord& record,
+                                            std::int64_t establishedAtMillis);
     void notifyLifecycle();
     void recordMeasurement(const session::SessionRecord& record, const json::Node& measurement);
     std::string deliveryReconstructionSignature(
@@ -488,6 +498,14 @@ private:
     mutable std::mutex mutex_;
     std::atomic<bool> paused_{ false };
     std::atomic<bool> stopped_{ false };
+    // Explicit operator Resume actions observed by this instance.
+    std::atomic<std::int64_t> operatorResumeCount_{ 0 };
+    // The establishment instant of this loop instance in epoch milliseconds.
+    // A record committed after it is information newly committed by this engine
+    // instance, not pre-existing replayed history: it is deliverable regardless
+    // of whether the initial historical scan had settled. An origin that was
+    // never captured stays zero and falls back to the identity-based rules.
+    std::int64_t establishedAtMillis_ = 0;
     std::string interventionReason_;
     std::string selectedProvider_;
     std::string selectedModel_;

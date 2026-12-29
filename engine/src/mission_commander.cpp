@@ -9,6 +9,7 @@
 #include "alice/engine/mission_commander.h"
 
 #include <chrono>
+#include <cstdlib>
 #include <optional>
 #include <string_view>
 #include <unordered_map>
@@ -271,6 +272,10 @@ CommanderStatus MissionCommander::status() const
     status.autoContinuePersisted = autoContinuePersisted_;
     status.missionComplete = missionComplete_;
     status.awaitingOperator = awaitingOperator_;
+    status.dispositionSupersedeSeq = dispositionSupersedeSeq_;
+    status.dispositionSupersessionLoaded = dispositionSupersessionLoaded_;
+    status.dispositionSupersessionPersisted = dispositionSupersessionPersisted_;
+    status.dispositionSupersessionError = dispositionSupersessionError_;
     status.lastTerminationCondition = lastTerminationCondition_;
     status.lastDisposition = lastDisposition_;
     status.lastDecision = lastDecision_;
@@ -578,9 +583,13 @@ void MissionCommander::processObservedRecords(const std::vector<session::Session
                 unsuccessfulAttempts_ = 0;
                 suspensionReason_.clear();
 
+                // Genuine operator direction is durable supersession too: the
+                // watermark advances so a later engine restart never re-establishes
+                // the superseded standing state from a history replay.
                 const bool superseded = awaitingOperator_ || missionComplete_; 
                 awaitingOperator_ = false;
                 missionComplete_ = false;
+                dispositionSupersedeSeq_ = record.seq;
 
                 if (superseded)
                 {
@@ -668,7 +677,7 @@ void MissionCommander::processObservedRecords(const std::vector<session::Session
                     node->asString(reason, parseMessage);
             }
 
-            applyDisposition(disposition, reason);
+            applyDisposition(disposition, reason, record.seq);
             continue;
         }
 
@@ -813,7 +822,9 @@ void MissionCommander::decide()
     if (awaitingOperator_)
     {
         terminalConsumed_ = true;
-        refusalReason_ = "automatic continuation refused: the session awaits operator input";
+        refusalReason_ = "automatic continuation refused: the session awaits operator input"
+            " (await_operator disposition committed at sequence "
+            + std::to_string(dispositionSeq_) + ")";
 
         CommanderRecord recordEntry;
         recordEntry.atMs = currentMillis();
@@ -1077,13 +1088,188 @@ bool MissionCommander::settleObligation()
     return true;
 }
 
-void MissionCommander::applyDisposition(const std::string& disposition, const std::string& reason)
+void MissionCommander::observeOperatorResume()
+{
+    if (loop_ == nullptr)
+        return;
+    const agent::AgentStatus loopStatus = loop_->status();
+    // One acquisition only. mutex_ is not recursive: acquiring it twice on one
+    // thread blocks that thread permanently, and every other observer of this
+    // commander then blocks forever. The observed count and the watermark
+    // sequence are read under this acquisition, and the supersession is applied
+    // under the same one through the already-locked helper.
+    std::lock_guard<std::mutex> lock(mutex_);
+    observedOperatorResumeCount_ = loopStatus.operatorResumeCount;
+    if (loopStatus.operatorResumeCount <= 0)
+        return;
+    // The watermark is the sequence this instance has observed: a disposition
+    // committed at or below it is superseded, and a later genuine disposition is
+    // honoured exactly as before.
+    applyDispositionSupersession(observedSeq_);
+}
+
+// Loads the durable disposition supersession watermark through the existing
+// persistence boundary. It never blocks, and absence is reported as absence.
+void MissionCommander::loadDispositionSupersession()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (store_ == nullptr)
+    {
+        dispositionSupersessionLoaded_ = true;
+        return;
+    }
+    if (!supersedeFetchSubmitted_)
+    {
+        supersedeFetchOwner_ = "commander-supersede-" + sessionId_ + "-"
+                             + std::to_string(++supersedeFetchCount_);
+        supersedeFetch_ = store_->getSessionMetadata(sessionId_, dispositionSupersessionKey,
+                                                    supersedeFetchOwner_);
+        supersedeFetchSubmitted_ = supersedeFetch_.submitted();
+        if (!supersedeFetchSubmitted_)
+        {
+            dispositionSupersessionLoaded_ = true;
+            dispositionSupersessionPersisted_ = false;
+            dispositionSupersessionError_ = "the durable disposition supersession "
+                "could not be observed: " + supersedeFetch_.failureMessage;
+        }
+        return;
+    }
+    database::CompletedOperation record;
+    if (!store_->scope()->takeCompletedFor(supersedeFetchOwner_, record))
+        return;
+    supersedeFetchSubmitted_ = false;
+    dispositionSupersessionLoaded_ = true;
+    if (record.status != database::OperationStatus::Succeeded ||
+        supersedeFetch_.outcome == nullptr || !supersedeFetch_.outcome->succeeded ||
+        !supersedeFetch_.outcome->found)
+        return;
+    dispositionSupersedeSeq_ = std::atoll(supersedeFetch_.outcome->value.c_str());
+    if (dispositionSupersedeSeq_ < 0)
+        dispositionSupersedeSeq_ = 0;
+}
+
+// Observes the persisted watermark's completion and reports its failure truthfully.
+void MissionCommander::observeDispositionSupersessionCompletion()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!supersedePersistSubmitted_)
+        return;
+    database::CompletedOperation record;
+    if (!store_->scope()->takeCompletedFor(supersedePersistOwner_, record))
+        return;
+    supersedePersistSubmitted_ = false;
+    dispositionSupersessionPersisted_ =
+        record.status == database::OperationStatus::Succeeded &&
+        supersedePersist_.outcome != nullptr && supersedePersist_.outcome->succeeded;
+    if (!dispositionSupersessionPersisted_)
+        dispositionSupersessionError_ =
+            "the durable disposition supersession could not be persisted; "
+            "the supersession stands in this instance only";
+}
+
+// Applies the durable supersession watermark immediately and persists it. The
+// authoritative history is untouched: no chat message is committed and no
+// operator direction is fabricated.
+//
+// This entry point acquires mutex_ itself. Callers that already hold it use
+// applyDispositionSupersession(); acquiring a non-recursive std::mutex twice on
+// one thread blocks permanently rather than recursing.
+void MissionCommander::commitDispositionSupersession(std::int64_t seq)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    applyDispositionSupersession(seq);
+}
+
+// The same supersession applied under an acquisition the caller already holds.
+// Requires mutex_ held.
+void MissionCommander::applyDispositionSupersession(std::int64_t seq)
+{
+    if (seq <= dispositionSupersedeSeq_)
+        return;
+    dispositionSupersedeSeq_ = seq;
+    // The superseded awaiting-operator standing ends. A completed mission
+    // disposition is deliberately not superseded here: completion signifies the
+    // completion of an assignment and stands until the operator gives genuine
+    // new direction.
+    const bool supersededAwaiting = awaitingOperator_;
+    if (supersededAwaiting)
+    {
+        awaitingOperator_ = false;
+        terminalConsumed_ = false;
+        refusalReason_.clear();
+    }
+    CommanderRecord recordEntry;
+    recordEntry.atMs = currentMillis();
+    recordEntry.decision = supersededAwaiting
+        ? "explicit operator resume supersedes the awaiting-operator disposition"
+        : "explicit operator resume recorded durably";
+    recordEntry.provenance = "operator";
+    recordEntry.reason = "the operator explicitly resumed progression at sequence "
+        + std::to_string(seq) + ". No chat message was committed and no operator "
+        "direction was fabricated. A completed mission disposition is not "
+        "superseded by a resume.";
+    recordEntry.unsuccessfulAttempts = unsuccessfulAttempts_;
+    addRecord(recordEntry);
+    notify("disposition-superseded", [&] {
+        protocol::Value detail = protocol::Value::object();
+        detail.setMember("supersedeSeq", protocol::Value::integer(seq));
+        detail.setMember("supersededAwaitingOperator",
+                         protocol::Value::boolean(supersededAwaiting));
+        detail.setMember("persisted", protocol::Value::boolean(false));
+        return detail;
+    }());
+    if (store_ == nullptr)
+    {
+        dispositionSupersessionPersisted_ = false;
+        dispositionSupersessionError_ =
+            "no session store: the supersession cannot be made durable";
+        return;
+    }
+    supersedePersistOwner_ = "commander-supersede-write-" + sessionId_ + "-"
+                           + std::to_string(++supersedePersistCount_);
+    supersedePersist_ = store_->setSessionMetadata(sessionId_, dispositionSupersessionKey,
+                                                  std::to_string(seq), supersedePersistOwner_);
+    supersedePersistSubmitted_ = supersedePersist_.submitted();
+    if (!supersedePersistSubmitted_)
+    {
+        dispositionSupersessionPersisted_ = false;
+        dispositionSupersessionError_ =
+            "the durable disposition supersession could not be submitted: "
+            + supersedePersist_.failureMessage;
+    }
+}
+void MissionCommander::applyDisposition(const std::string& disposition, const std::string& reason,
+                                        std::int64_t seq)
 {
     // An unusable disposition is reported as absence, never coerced into a
     // decision.
     if (disposition != dispositionContinue && disposition != dispositionComplete &&
         disposition != dispositionAwaitOperator)
         return;
+    dispositionSeq_ = seq;
+    // An explicit operator Resume durably supersedes a standing disposition at or
+    // below its watermark. A history replay after an engine restart must never
+    // re-establish superseded awaiting-operator state; a disposition committed
+    // after the watermark is honoured exactly as before.
+    if (seq <= dispositionSupersedeSeq_)
+    {
+        // The disposition is reported as superseded history. It never re-establishes
+        // standing awaiting-operator state, and its authoritative record remains
+        // untouched.
+        CommanderRecord recordEntry;
+        recordEntry.atMs = currentMillis();
+        recordEntry.disposition = disposition;
+        recordEntry.provenance = "model";
+        recordEntry.decision =
+            "committed disposition superseded by an explicit operator resume";
+        recordEntry.reason = "the disposition was committed at sequence "
+            + std::to_string(seq) + ", at or below the durable operator-resume watermark "
+            + std::to_string(dispositionSupersedeSeq_) + "; it is superseded history "
+            "and never re-establishes standing disposition state";
+        recordEntry.unsuccessfulAttempts = unsuccessfulAttempts_;
+        addRecord(recordEntry);
+        return;
+    }
 
     lastDisposition_ = disposition;
 
@@ -1870,6 +2056,9 @@ void MissionCommander::execute()
                 loadPersistedSetting();
 
             observePersistCompletion();
+            loadDispositionSupersession();
+            observeDispositionSupersessionCompletion();
+            observeOperatorResume();
 
             // Event-driven task observation: indications refresh the view from
             // the authoritative task table; the refresh never blocks.

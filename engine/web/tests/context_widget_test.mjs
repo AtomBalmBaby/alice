@@ -168,7 +168,99 @@ test("candidate SVG is keyboard and pointer accessible and no separate promote b
 
     const candidateSvgs = body.querySelectorAll("svg").filter((svg) => svg.getAttribute("role") === "button");
     assert.equal(candidateSvgs.length, 1);
-    assert.equal(body.querySelectorAll("button").length, 2, "only rebuild and optimize controls remain");
+
+    // Promotion remains exclusively the press-and-hold candidate chart control.
+    // The recovery controls are rebuild and optimize, and the optimization
+    // workbench adds one candidate-recalculation control. None of them promotes:
+    // no separate promote button is rendered.
+    const buttons = Array.from(body.querySelectorAll("button"));
+    assert.equal(buttons.length, 3,
+        "rebuild, optimize and the workbench recalculation control remain");
+    assert.ok(buttons.every((button) => !/promote/i.test(button.textContent)),
+        "no button promotes a candidate; promotion is the candidate chart control alone");
+});
+
+// ---------------------------------------------------------------------------
+// Mission 11: the context optimization workbench.
+//
+// The browser is a control and presentation surface only: every figure is the
+// engine's report, and the widget computes no accounting itself.
+test("the workbench renders the mutually exclusive mode dropdown and the composable strategy controls", () =>
+{
+    const { dom } = harness({
+        active: projection(),
+        candidate: projection({ kind: "candidate", revision: 4, consumedEstimatedTokens: 400 }),
+        candidateStale: false,
+        selectionPolicy: {
+            configuredPolicyIdentity: "retention=consolidate-overlapping window=12",
+            activePolicyIdentity: "retention=consolidate-overlapping window=12",
+            candidatePolicyIdentity: "retention=retain-oldest window=12",
+            sourceRetentionMode: "consolidate-overlapping",
+            candidateSourceRetentionMode: "retain-oldest",
+            experimentalCandidatePolicyEstablished: true,
+            promotionPressurePercent: 90,
+            promotionChurnBound: 3,
+            activeExclusions: [{ strategy: "redundant_tool_result", excludedRecords: 12,
+                               savedEstimatedTokens: 3400, measured: false }],
+            candidateExclusions: [{ strategy: "consolidated_source_range", excludedRecords: 5,
+                                  savedEstimatedTokens: 1200, measured: false }],
+            activeConstructionCost: { established: true, scheduleMeasured: true, scheduleMs: 3,
+                                     retrievalMeasured: true, retrievalMs: 39,
+                                     buildMeasured: true, buildMs: 2630,
+                                     persistenceMeasured: false, persistenceMs: 0,
+                                     totalMeasured: true, totalMs: 2672, compactionMs: 2669 },
+            candidateConstructionCost: { established: false }
+        }
+    });
+
+    const body = dom.byId("context-body");
+    const select = body.querySelector("select");
+
+    assert.ok(select !== null, "the mutually exclusive source retention mode is a dropdown");
+
+    // The dropdown offers exactly the four documented modes, and no invented mode.
+    const options = Array.from(select.children).filter((child) => child.tagName === "option");
+    assert.equal(options.length, 4,
+        "exactly the four documented retention modes are offered");
+
+    const checkboxes = body.querySelectorAll("input").filter((input) => input.type === "checkbox");
+    assert.equal(checkboxes.length, 7,
+        "the independently composable strategies each have their own control");
+
+    const text = body.textContent;
+
+    assert.ok(text.includes("active policy:"), "the active policy identity is presented");
+    assert.ok(text.includes("candidate policy:"), "the candidate policy identity is presented");
+    assert.ok(text.includes("retention=retain-oldest window=12"),
+        "the reported candidate identity is presented exactly as the engine reported it");
+    assert.ok(text.includes("consolidated_source_range"),
+        "per-strategy exclusion accounting is presented from the engine's report");
+    assert.ok(text.includes("3,400 estimated tokens saved"),
+        "the estimated saving is presented as the engine reported it");
+    assert.ok(text.includes("retrieval 39 ms"),
+        "construction phases are presented separately as measured");
+    assert.ok(text.includes("persistence unmeasured"),
+        "a phase that did not occur is presented as unmeasured, never estimated");
+    assert.ok(text.includes("not measured (no projection)"),
+        "absence of a projection is presented as absence, never invented");
+    assert.ok(text.includes("No forced summarization"),
+        "the surface states that no forced summarization is performed");
+});
+
+test("an unreported selection policy is presented as absence, never invented", () =>
+{
+    const { dom } = harness({
+        active: projection(),
+        candidate: projection({ kind: "candidate", revision: 4 }),
+        candidateStale: true
+    });
+
+    const text = dom.byId("context-body").textContent;
+
+    assert.ok(text.includes("Selection policy has not been reported"),
+        "an unreported policy is stated as absence rather than defaulted");
+    assert.ok(text.includes("candidate freshness: stale"),
+        "candidate freshness is reported truthfully");
 });
 
 // ---------------------------------------------------------------------------

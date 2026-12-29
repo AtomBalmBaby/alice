@@ -1327,7 +1327,7 @@ void checkScopeIsolation()
     const SubscriptionId broadSubscription =
         dispatcher.subscribe("broad-consumer", broadInterest, 64, message);
 
-    dispatcher.publish(ChangeNotification{ "project-alpha", itemsTable, 99, ChangeNature::Inserted, 0 });
+    dispatcher.publish(ChangeNotification{ "project-alpha", itemsTable, 99, ChangeNature::Inserted, 0, "", "" });
     dispatcher.drainBounded();
 
     std::vector<ChangeNotification> broadReceived;
@@ -1374,7 +1374,7 @@ void checkRelevanceFiltering()
     const SubscriptionId otherSubscription = dispatcher.subscribe("other-consumer", otherInterest, 64, message);
     const SubscriptionId allSubscription = dispatcher.subscribe("all-consumer", allInterest, 64, message);
 
-    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 1, ChangeNature::Inserted, 0 });
+    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 1, ChangeNature::Inserted, 0, "", "" });
     dispatcher.drainBounded();
 
     std::vector<ChangeNotification> tableReceived;
@@ -1469,7 +1469,7 @@ void checkSubscriptionRegistrationRetirement()
     require(dispatcher.subscribe("third", interest, 64, message) == subscriptionIdNone,
             "the registration bound is enforced with a report");
 
-    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 5, ChangeNature::Inserted, 0 });
+    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 5, ChangeNature::Inserted, 0, "", "" });
     dispatcher.drainBounded();
 
     std::vector<ChangeNotification> bufferedReceived;
@@ -1523,15 +1523,15 @@ void checkConsolidation()
 
     // The same indication repeated: identical scope, category, record identity and
     // nature. Only identical indications merge, so no distinct identity is lost.
-    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 7, ChangeNature::Updated, 0 });
-    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 7, ChangeNature::Updated, 0 });
-    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 7, ChangeNature::Updated, 0 });
+    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 7, ChangeNature::Updated, 0, "", "" });
+    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 7, ChangeNature::Updated, 0, "", "" });
+    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 7, ChangeNature::Updated, 0, "", "" });
 
     // A distinct record identity must not merge with the identical ones.
-    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 8, ChangeNature::Updated, 0 });
+    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 8, ChangeNature::Updated, 0, "", "" });
 
     // The same identity in a different nature is a distinct indication.
-    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 7, ChangeNature::Inserted, 0 });
+    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 7, ChangeNature::Inserted, 0, "", "" });
 
     const std::size_t delivered = dispatcher.drainBounded();
 
@@ -1578,7 +1578,7 @@ void checkBoundedBufferingOverflow()
     // Publication buffering is bounded: the oldest is dropped and counted, and the
     // affected consumer is told its view requires refreshing from the database.
     for (int index = 0; index < 6; ++index)
-        dispatcher.publish(ChangeNotification{ "engine", itemsTable, index, ChangeNature::Inserted, 0 });
+        dispatcher.publish(ChangeNotification{ "engine", itemsTable, index, ChangeNature::Inserted, 0, "", "" });
 
     require(dispatcher.pendingPublicationCount() <= 2, "publication buffering is bounded");
     require(dispatcher.droppedCount() > 0, "overflow is counted, not silent");
@@ -1784,9 +1784,9 @@ void checkDuplicateIndications()
 
     const SubscriptionId subscription = dispatcher.subscribe("consumer", interest, 64, message);
 
-    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 0, ChangeNature::Inserted, 0 });
-    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 0, ChangeNature::Inserted, 0 });
-    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 0, ChangeNature::Inserted, 0 });
+    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 0, ChangeNature::Inserted, 0, "", "" });
+    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 0, ChangeNature::Inserted, 0, "", "" });
+    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 0, ChangeNature::Inserted, 0, "", "" });
     dispatcher.drainBounded();
     std::vector<ChangeNotification> received;
     require(dispatcher.takeNotifications(subscription, received, 16), "indications were observed");
@@ -1871,7 +1871,7 @@ void checkOutstandingWorkRevalidation()
 
     // Repeated indications after settlement must not cause duplicate execution.
     for (int index = 0; index < 5; ++index)
-        dispatcher.publish(ChangeNotification{ "engine", itemsTable, 1, ChangeNature::Inserted, 0 });
+        dispatcher.publish(ChangeNotification{ "engine", itemsTable, 1, ChangeNature::Inserted, 0, "", "" });
 
     dispatcher.drainBounded();
 
@@ -2213,7 +2213,7 @@ void checkDiagnosticVisibility()
     interest.scopeName = "engine";
 
     dispatcher.subscribe("consumer", interest, 64, message);
-    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 4, ChangeNature::Inserted, 0 });
+    dispatcher.publish(ChangeNotification{ "engine", itemsTable, 4, ChangeNature::Inserted, 0, "", "" });
 
     // Dispatch activity is observed through the notification machine receiving its
     // ordinary opportunities, not by draining the dispatcher directly.
@@ -2792,9 +2792,9 @@ void checkCommitNotificationBridge()
     require(notifier != nullptr, "the bridge registers through the common infrastructure");
 
     // Indications in the observed categories and one in an unobserved category.
-    dispatcher.publish(ChangeNotification{ "engine", "session_records", 5, ChangeNature::Inserted, 0 });
-    dispatcher.publish(ChangeNotification{ "engine", "session_todos", 2, ChangeNature::Inserted, 0 });
-    dispatcher.publish(ChangeNotification{ "engine", "items", 1, ChangeNature::Inserted, 0 });
+    dispatcher.publish(ChangeNotification{ "engine", "session_records", 5, ChangeNature::Inserted, 0, "", "" });
+    dispatcher.publish(ChangeNotification{ "engine", "session_todos", 2, ChangeNature::Inserted, 0, "", "" });
+    dispatcher.publish(ChangeNotification{ "engine", "items", 1, ChangeNature::Inserted, 0, "", "" });
 
     // The bridge subscribes on its first opportunities, then drains one bounded
     // batch and publishes at most one occurrence per changed category.

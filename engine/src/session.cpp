@@ -244,7 +244,8 @@ notifications::ChangeDispatcher* SessionStore::changeNotifications() const
 template <typename Outcome>
 Submitted<Outcome> SessionStore::submitOperation(database::DatabaseOperation operation,
                                                 const std::string& owner,
-                                                std::shared_ptr<Outcome>& outcome)
+                                                std::shared_ptr<Outcome>& outcome,
+                                                 std::vector<database::CommitIdentity> identities)
 {
     Submitted<Outcome> submitted;
 
@@ -252,7 +253,8 @@ Submitted<Outcome> SessionStore::submitOperation(database::DatabaseOperation ope
 
     database::SubmissionFailure failure;
 
-    if (!scope_->submit(std::move(operation), submitted.handle, failure, owner))
+    if (!scope_->submit(std::move(operation), submitted.handle, failure, owner,
+                        std::move(identities)))
         submitted.failureMessage = failure.describe();
 
     return submitted;
@@ -730,7 +732,14 @@ Submitted<AppendRecordOutcome> SessionStore::appendRecord(const std::string& ses
 
             result.succeeded = true;
         },
-        owner, outcome);
+        owner, outcome,
+        // The declared committed-change identity: this operation commits one record
+        // of one session and one kind. The indication therefore carries the session
+        // and the kind, which is what session-specific, model-input-aware
+        // invalidation requires. A record kind that is never transmitted to the
+        // provider is reported as such rather than left indistinguishable.
+        std::vector<database::CommitIdentity>{ database::CommitIdentity{
+            "session_records", sessionId, kind } });
 }
 
 Submitted<SessionMetadataOutcome> SessionStore::getSessionMetadata(const std::string& sessionId,
@@ -1361,7 +1370,15 @@ Submitted<CommitCompletionOutcome> SessionStore::commitInferenceCompletion(
             outcome->succeeded = true;
             result.succeeded = true;
         },
-        owner, outcome);
+        owner, outcome,
+        // The declared committed-change identity. This transaction commits several
+        // record kinds of one session together — the response, its invocations, its
+        // thinking and its outcome event — so a single kind cannot express it. The
+        // session is declared and the kind stays unestablished: the consumer reads
+        // the kind as genuinely unavailable and invalidates conservatively, which is
+        // correct for a transaction that also commits model input.
+        std::vector<database::CommitIdentity>{ database::CommitIdentity{
+            "session_records", sessionId, std::string() } });
 }
 
 Submitted<AppendRecordOutcome> SessionStore::recordToolResult(const std::string& sessionId,
@@ -2231,7 +2248,13 @@ Submitted<TodoOutcome> SessionStore::addTodo(const std::string& sessionId,
 
             result.succeeded = true;
         },
-        owner, outcome);
+        owner, outcome,
+        // The declared committed-change identity. Outstanding-task state is model
+        // input: a constructed projection carries synthetic outstanding-task items,
+        // so a task change genuinely affects model input and must invalidate. The
+        // indication therefore carries the session and the task category kind.
+        std::vector<database::CommitIdentity>{ database::CommitIdentity{
+            "session_todos", sessionId, "todo" } });
 }
 
 Submitted<TodoOutcome> SessionStore::updateTodoStatus(const std::string& sessionId,
@@ -2325,7 +2348,12 @@ Submitted<TodoOutcome> SessionStore::updateTodoStatus(const std::string& session
             outcome->succeeded = true;
             result.succeeded = true;
         },
-        owner, outcome);
+        owner, outcome,
+        // The declared committed-change identity: a task status transition changes
+        // outstanding-task state, which is model input, so the indication carries the
+        // session and the task category kind.
+        std::vector<database::CommitIdentity>{ database::CommitIdentity{
+            "session_todos", sessionId, "todo" } });
 }
 
 Submitted<TodoListOutcome> SessionStore::listTodos(const std::string& sessionId,

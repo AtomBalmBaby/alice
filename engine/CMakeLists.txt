@@ -845,6 +845,67 @@ foreach(check IN LISTS CALIBRATION_CHECKS)
     add_test(NAME ${check} COMMAND engine_calibration_test ${check})
 endforeach()
 
+# Focused verification of context selection correctness and the configurable
+# optimization strategies (Mission 11 — Context Management: Correctness and
+# Configurable Selection). The production ContextBuilder runs over synthesized
+# authoritative records shaped exactly as production commits them: tool
+# invocations whose arguments are nested JSON objects, and correlated results
+# carrying their own canonical path, retained range and observed original source
+# fingerprint. It verifies that the superseded-source-read policy is no longer
+# dead code, that supersession is range-aware rather than path-only, that an
+# excluded invocation excludes its correlated result so no tool message carries an
+# empty call id, that outstanding delivery obligations stay essential, that each
+# source retention mode behaves as documented and never presents historical source
+# as current, that per-strategy savings are never double-counted, and that
+# incremental maintenance applies the same exclusions while preserving the
+# provider-facing prefix. No database, thread, network, live inference or provider
+# is involved, and no authoritative record is modified.
+add_executable(engine_selection_test tests/context_selection_test.cpp)
+target_link_libraries(engine_selection_test PRIVATE alice_engine_core)
+
+set(SELECTION_CHECKS
+    selection-arguments-parsed-as-committed-object
+    selection-supersession-is-range-aware
+    selection-correlation-integrity
+    selection-outstanding-delivery-obligations-preserved
+    selection-retention-modes
+    selection-historical-source-never-presented-as-current
+    selection-per-strategy-savings-not-double-counted
+    incremental-maintenance-applies-exclusions
+    live-evidence-fragmented-read-accounting)
+
+foreach(check IN LISTS SELECTION_CHECKS)
+    add_test(NAME ${check} COMMAND engine_selection_test ${check})
+endforeach()
+
+# Live-session context selection benchmark. A measurement tool, deliberately not a
+# CTest entry: it depends on an operator session and must never be a precondition of
+# the suite. It copies the live database into a temporary directory so the engine's
+# own reading path runs against the copy and the operator's authoritative history
+# cannot be modified; it promotes nothing and commits no projection.
+add_executable(engine_context_benchmark tests/context_selection_benchmark.cpp)
+target_link_libraries(engine_context_benchmark PRIVATE alice_engine_core)
+
+# Engine-facing verification of the context selection policy controls: the same
+# capability operation path the browser interface invokes. A real database scope
+# backs the recalculation so the request is genuinely observable. It proves the
+# invariant that an experimental candidate setting does not alter the active
+# projection and does not implicitly promote, and that an unusable retention mode
+# is refused with its real reason rather than silently accommodated.
+add_executable(engine_policy_interface_test tests/context_policy_interface_test.cpp)
+target_link_libraries(engine_policy_interface_test PRIVATE alice_engine_core)
+
+set(POLICY_INTERFACE_CHECKS
+    policy-interface-reports-policy-identities
+    policy-interface-reports-exclusions-and-construction-cost
+    policy-interface-setting-candidate-does-not-alter-active
+    policy-interface-recalculation-without-promotion
+    policy-interface-refuses-invalid-retention-mode)
+
+foreach(check IN LISTS POLICY_INTERFACE_CHECKS)
+    add_test(NAME ${check} COMMAND engine_policy_interface_test ${check})
+endforeach()
+
 # Focused verification of the inference transfer deadline correction (Mission
 # 11 delivery-liveness follow-up hotfix). The HTTP transport imposes no
 # mandatory finite inference duration (its default total bound is zero,
@@ -947,6 +1008,7 @@ set(MISSION_COMMANDER_CHECKS
     commander-await-operator
     commander-auto-continue-disabled
     commander-operator-continue-pause
+    commander-operator-resume-supersedes-durably
     commander-outstanding-request
     commander-repeated-termination
     commander-two-sessions

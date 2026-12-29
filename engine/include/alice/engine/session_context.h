@@ -126,6 +126,21 @@ struct ContextItem
     // carried as committed information. Empty when the record states none: a
     // missing purpose is never fabricated and never affects selection.
     std::string purpose;
+    // Canonical source identity facts for a source-acquisition item. They are
+    // established from the invocation's own committed arguments and the
+    // correlated result's own reported facts; none is invented, and authoritative
+    // WAS records are never modified by any of this.
+    std::string sourcePath;
+    // The actually retained source range, 1-based inclusive. False when the
+    // acquisition states no range: a whole-source read. Absence is absence and
+    // is never inferred as a range.
+    bool sourceRangeEstablished = false;
+    std::int64_t sourceRangeStartLine = 0;
+    std::int64_t sourceRangeEndLine = 0;
+    // The observed original source fingerprint exactly as the acquisition
+    // reported it. Empty when none was reported; a replacement fingerprint is
+    // never disclosed here.
+    std::string sourceFingerprint;
 
 
     std::int64_t estimatedTokens = 0;
@@ -151,8 +166,48 @@ struct ContextSelectionPolicy
     bool excludeRepeatedDirectoryListings = true;
     bool excludeObsoleteDiagnostics = true;
     bool excludeSettledHistoricalReasoning = true;
+    bool excludeHistoricalSourceSnapshots = true;
+    bool excludeConsolidatedSourceRanges = true;
+
+    // --- Configurable source retention modes (mutually exclusive) ------------
+    //
+    // retain-historical:
+    //   Retain every historical source acquisition exactly as committed and
+    //   apply no supersession exclusion. Every retained historical acquisition
+    //   is labelled historical; none is ever presented as current source.
+    // retain-oldest:
+    //   Retain the oldest acquisition of each canonical source identity and
+    //   exclude a later acquisition whose retained range overlaps it. The
+    //   retained oldest snapshot may describe an older source version, so it is
+    //   labelled historical and never presented as current.
+    // consolidate-overlapping:
+    //   Retain the smallest set of retained ranges whose union covers the same
+    //   source lines: an acquisition whose retained range is fully covered by
+    //   another retained acquisition of the same canonical identity is excluded
+    //   without duplicate bytes. This is the design-sanctioned consolidation
+    //   mechanism; the originals remain unchanged.
+    // replace-superseded:
+    //   Retain only acquisitions observing the latest observed source version of
+    //   a canonical identity and exclude earlier-version acquisitions as
+    //   historical snapshots. It never resolves the current source itself:
+    //   source resolution remains an explicit, authorized model request.
+    std::string sourceRetentionMode = "consolidate-overlapping";
+
+    // Promotion pressure: the utilization percentage of the effective ceiling at
+    // which replacing the active context counts as budget pressure, and the
+    // recent-promotion bound beyond which a small benefit does not justify
+    // invalidating caches again. Exposed through alice.json rather than fixed.
+    std::int64_t promotionPressurePercent = 90;
+    std::int64_t promotionChurnBound = 3;
 
     bool validate(std::string& message) const;
+    // True when the named mode is one of the established modes.
+    static bool knownRetentionMode(const std::string& mode);
+    // A stable identity of this policy, for operator presentation, comparison and
+    // truthful reporting of which policy a projection was actually constructed
+    // under. It states the configured policy exactly and never a default that was
+    // not applied.
+    std::string identity() const;
 };
 
 // An explicit, actionable failure: essential information that cannot fit the
@@ -164,8 +219,49 @@ struct ContextBuildFailure
 
     bool occurred() const { return essentialInformationCannotFit || !message.empty(); }
 };
+// ---------------------------------------------------------------------------
+// Measured construction cost, with its phases kept separate.
+//
+// scheduleMs: submission admission delay, from the construction request to
+//   admission of the authoritative-source retrieval.
+// retrievalMs: the authoritative database retrieval itself.
+// buildMs: deterministic projection construction over the retrieved records.
+// persistenceMs: projection-summary persistence observation.
+// totalMs: the whole construction execution.
+//
+// Each phase is measured or reported as unmeasured. A phase that did not occur
+// stays zero and is never estimated in its place, and no phase is conflated with
+// another. compactionMs is the total of the phases compaction economics charges
+// for; scheduling delay is reported separately and never folded into it.
+// ---------------------------------------------------------------------------
+struct ConstructionCost
+{
+    bool scheduleMeasured = false;
+    std::int64_t scheduleMs = 0;
+    bool retrievalMeasured = false;
+    std::int64_t retrievalMs = 0;
+    bool buildMeasured = false;
+    std::int64_t buildMs = 0;
+    bool persistenceMeasured = false;
+    std::int64_t persistenceMs = 0;
+    bool totalMeasured = false;
+    std::int64_t totalMs = 0;
+    std::int64_t compactionMs() const { return retrievalMs + buildMs + persistenceMs; }
+};
 
 // ---------------------------------------------------------------------------
+// Per-strategy exclusion accounting: what one strategy actually excluded and
+// the estimated tokens it saved. Savings are estimates, never measured, and are
+// reported per strategy so a combination cannot double-count them.
+// ---------------------------------------------------------------------------
+struct ExclusionStatistics
+{
+    std::string strategy;
+    bool applied = false;
+    std::int64_t excludedRecords = 0;
+    std::int64_t excludedEstimatedTokens = 0;
+};
+
 // The context object: one model-facing projection of session information.
 // ---------------------------------------------------------------------------
 
@@ -204,9 +300,26 @@ public:
     {
         excludedCategories_ = std::move(categories);
     }
+    // Per-strategy exclusion accounting of this projection: what each strategy
+    // actually excluded and the estimated tokens it saved.
+    const std::vector<ExclusionStatistics>& exclusionStatistics() const { return exclusionStatistics_; }
+    void setExclusionStatistics(std::vector<ExclusionStatistics> statistics)
+    {
+        exclusionStatistics_ = std::move(statistics);
+    }
 
     std::int64_t constructionMs() const { return constructionMs_; }
     void setConstructionMs(std::int64_t ms) { constructionMs_ = ms; }
+    // The selection policy identity this projection was actually constructed
+    // under. It states the configured policy exactly; it is never a policy that
+    // was assumed rather than applied.
+    const std::string& policyIdentity() const { return policyIdentity_; }
+    void setPolicyIdentity(const std::string& identity) { policyIdentity_ = identity; }
+
+    // The measured construction cost of this projection, with its phases kept
+    // separate. Absence of a measurement stays absence and is never estimated.
+    const ConstructionCost& constructionCost() const { return constructionCost_; }
+    void setConstructionCost(const ConstructionCost& cost) { constructionCost_ = cost; }
 
     const ContextBudget& budget() const { return budget_; }
     void setBudget(const ContextBudget& budget) { budget_ = budget; }
@@ -245,7 +358,10 @@ private:
     bool tokenEstimated_ = TokenEstimator::countingIsEstimate;
 
     std::vector<std::string> excludedCategories_;
+    std::vector<ExclusionStatistics> exclusionStatistics_;
     std::int64_t constructionMs_ = 0;
+    std::string policyIdentity_;
+    ConstructionCost constructionCost_;
 
     ContextBudget budget_;
     std::chrono::system_clock::time_point builtAt_{};
@@ -269,6 +385,9 @@ struct ContextBuildResult
     bool succeeded = false;
     std::string message;
     ContextBuildFailure failure;
+    // Per-strategy exclusion accounting of this construction: what each strategy
+    // actually excluded and the estimated tokens it saved.
+    std::vector<ExclusionStatistics> exclusionStatistics;
     InferenceContext context;
 };
 
@@ -295,12 +414,23 @@ public:
     // ordering and the existing prefix are preserved for provider cache
     // retention; the essential latest direction must fit, and overflow ordinary
     // information is excluded with its category, never silently dropped.
+    //
+    // The same exclusion policies a full construction applies are applied to the
+    // appended records, so the active context does not accumulate known-redundant
+    // records that a rebuild would exclude. Excluding an appended record never
+    // alters the existing provider-facing prefix, so cache retention is preserved.
+    // An appended tool invocation and its correlated result are excluded together:
+    // an invocation already emitted in the retained prefix cannot be withdrawn
+    // without changing that prefix, so a result whose invocation is already
+    // retained is retained with it and correlation integrity is never broken.
     static ContextBuildResult extend(const std::string& sessionId,
                                      const InferenceContext& active,
                                      const std::vector<session::SessionRecord>& newRecords,
                                      const ContextBudget& budget,
-                                     const std::unordered_set<std::string>&
-                                         requiredDeliveryIds = {});
+                                      const std::unordered_set<std::string>&
+                                          requiredDeliveryIds = {},
+                                      const ContextSelectionPolicy& policy =
+                                          ContextSelectionPolicy());
 };
 
 // ---------------------------------------------------------------------------
@@ -350,6 +480,10 @@ struct CompactionInputs
     // Recent promotion count, so repeated promotion that would invalidate
     // useful inference caches is avoided.
     std::int64_t recentPromotionCount = 0;
+    // The configured promotion pressure and churn bound this evaluation applies.
+    // Absence of a configured value leaves the documented default standing.
+    std::int64_t promotionPressurePercent = 90;
+    std::int64_t promotionChurnBound = 3;
 };
 
 struct CompactionDecision
@@ -432,6 +566,12 @@ struct ContextAccounting
     bool countingIsEstimate = TokenEstimator::countingIsEstimate;
 
     std::vector<ContextCategoryAccounting> categories;
+    // Per-strategy exclusion accounting for this projection: what each strategy
+    // actually excluded and the estimated tokens it saved. Reported separately so
+    // a combination of strategies cannot double-count its savings.
+    std::vector<ExclusionStatistics> exclusions;
+    // The selection policy identity this projection was constructed under.
+    std::string policyIdentity;
 
     // Provider-measured anchoring. The provider-reported prompt tokens of the
     // last completed request are authoritative for that request's projection.
@@ -542,6 +682,11 @@ struct SessionContextState
     // The candidate was built before information committed since its
     // construction, so required intervening information is not incorporated.
     bool candidateStale = false;
+    // The monotonic count of times this session's candidate became stale. Each
+    // transition into staleness is one re-arm of automatic evaluation: a
+    // construction that makes the candidate fresh does not re-arm it, so a
+    // construction cycle never oscillates into repeated evaluation.
+    std::int64_t candidateStalenessEpoch = 0;
 
     std::int64_t candidateBuiltAtMs = 0;
 
@@ -622,6 +767,22 @@ public:
 
 // The selection policy this manager's constructions apply.
 ContextSelectionPolicy policyForConstruction() const;
+    // Sets the selection policy every later construction applies. It is engine-owned
+    // configuration; the browser is a control and presentation surface only.
+    void setSelectionPolicy(const ContextSelectionPolicy& policy);
+
+    // The experimental candidate selection policy. It applies only to independently
+    // constructed candidates, never to the active projection: changing an
+    // experimental candidate setting does not alter the active projection and does
+    // not implicitly promote a candidate. Absence of an experimental policy leaves
+    // the configured policy standing, which is stated rather than invented.
+    void setCandidateSelectionPolicy(const ContextSelectionPolicy& policy);
+    ContextSelectionPolicy candidateSelectionPolicy() const;
+    bool candidateSelectionPolicyEstablished() const;
+
+    // The policy a candidate construction actually applies: the established
+    // experimental policy, or the configured policy when none is established.
+    ContextSelectionPolicy policyForCandidateConstruction() const;
 
     // --- On-demand operations, callable from any context -------------------
 
@@ -670,6 +831,20 @@ ContextSelectionPolicy policyForConstruction() const;
     // does not create a second delivery authority.
     void requireDeliveryResults(const std::string& sessionId,
                                 const std::vector<std::string>& invocationIds);
+
+    // Records that model input was committed for one session up to a sequence.
+    // This is the loop's own authoritative observation of model input: a candidate
+    // is marked stale only when it does not incorporate that sequence. It is
+    // independent of notification delivery, so it still works when indications are
+    // lost; the dispatcher's refresh report then marks staleness conservatively.
+    void noteModelInputCommitted(const std::string& sessionId, std::int64_t seq);
+
+    // Whether an indication's declared record kind is model-facing information.
+    // Thinking, evidence records and outcome events are never transmitted to the
+    // provider, so their commits cannot make a candidate wrong and do not
+    // invalidate it. Task records are declared with a model-input kind, so
+    // TODO-driven invalidation runs through the committed-change indication itself
+    // rather than through a separate API standing in for functionality.
 
     // Whether a context construction for this session is already in progress.
     bool constructionPending(const std::string& sessionId) const;
@@ -733,7 +908,15 @@ ContextSelectionPolicy policyForConstruction() const;
                                  ConstructionPlacement placement,
                                  std::int64_t& revisionOut,
                                  std::string& projectionOwnerOut,
-                                 std::uint64_t pendingToken);
+                                 std::uint64_t pendingToken,
+                                 const ConstructionCost& cost = ConstructionCost());
+
+    // Records the measured projection-persistence cost of the construction this
+    // execution just completed. Persistence time is observed only after the
+    // projection completion, so it is recorded separately from the construction
+    // cost measured during the build. A phase that did not occur stays unmeasured.
+    void noteConstructionPersistenceCost(const std::string& sessionId, bool becameActive,
+                                          std::int64_t persistenceMs);
 
     // Called by one of its own construction executions when it settles, so the
     // pending-construction guard reflects actual progress.
@@ -784,6 +967,10 @@ private:
     // Releases the session's pending guard only for its owning construction.
     // Requires mutex_ held.
     void releasePending(const std::string& sessionId, std::uint64_t pendingToken);
+    // Marks one session's candidate stale and counts the transition. Requires
+    // mutex_ held. Each transition into staleness is one re-arm of automatic
+    // evaluation, so a construction cycle does not oscillate into repetition.
+    void markCandidateStale(SessionContextState& state);
 
     // Session -> the owning construction's token.
     std::unordered_map<std::string, std::uint64_t> pendingConstructions_;
@@ -796,6 +983,10 @@ private:
     std::size_t constructionCount_ = 0;
 
     CandidateEvaluationPolicy candidateEvaluationPolicy_;
+    // The experimental candidate policy, and whether one was actually established.
+    // Absence stays absence: no experimental policy is invented in its place.
+    ContextSelectionPolicy candidateSelectionPolicy_;
+    bool candidateSelectionPolicyEstablished_ = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -876,6 +1067,14 @@ private:
     std::string owner_;
 
     std::chrono::steady_clock::time_point startedAt_{};
+    // The measured phase instants of this construction execution. Each phase is
+    // measured between its own observed transitions; a phase that did not occur
+    // stays unmeasured and is never estimated in its place.
+    std::chrono::steady_clock::time_point admittedAt_{};
+    std::chrono::steady_clock::time_point sourceCompletedAt_{};
+    std::chrono::steady_clock::time_point buildStartedAt_{};
+    std::chrono::steady_clock::time_point projectionSubmittedAt_{};
+
     std::chrono::milliseconds ownTimeout_{ 30000 };
 
     bool settled_ = false;

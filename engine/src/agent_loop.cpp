@@ -163,6 +163,7 @@ AgentLoop::AgentLoop(ThreadedRegistry& workers,
 
     instanceTag_ = "loop-" + std::to_string(millis) + "-"
                  + std::to_string(instanceCounter.fetch_add(1) + 1);
+    establishedAtMillis_ = static_cast<std::int64_t>(millis);
 
     if (store_ == nullptr)
     {
@@ -257,6 +258,12 @@ void AgentLoop::resume()
     paused_.store(false);
     operatorLifecycleOverride_.store(true);
     lifecycleDirty_.store(true);
+    operatorResumeCount_.fetch_add(1);
+    // An explicit operator Resume is a lifecycle action only. It commits no chat
+    // message and fabricates no operator direction; it is observed as a count so a
+    // supervisory consumer can supersede a standing disposition durably without
+    // inventing conversation content. Pause, stop and cancel are untouched here
+    // and remain the operator's own lifecycle controls.
 }
 
 void AgentLoop::stop()
@@ -747,6 +754,7 @@ AgentStatus AgentLoop::status() const
     status.state = static_cast<StateValue>(state);
     status.paused = paused_.load();
     status.stopped = stopped_.load();
+    status.operatorResumeCount = operatorResumeCount_.load();
     status.interventionReason = interventionReason_;
     status.blockingReason = blockingReason_;
     status.restoration = restoration_;
@@ -1021,6 +1029,18 @@ AgentLoop::HistoryObservation AgentLoop::observeHistory()
 
     return HistoryObservation::Pending;
 }
+// Whether one authoritative record was committed after this loop instance was
+// established. The record's own captured origin decides it, so this is durable
+// information read from the record, never an inference from record sequence
+// position. An origin that was never captured stays zero and reports false:
+// absence is absence and never accommodated by guessing.
+bool AgentLoop::committedAfterEstablishment(const session::SessionRecord& record,
+                                            std::int64_t establishedAtMillis)
+{
+    if (establishedAtMillis <= 0 || record.originAtMs == 0)
+        return false;
+    return static_cast<std::int64_t>(record.originAtMs) > establishedAtMillis;
+}
 void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>& records)
 {
     // The bookkeeping is updated under the loop mutex so status() readers
@@ -1053,6 +1073,13 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
         if (record.kind != session::recordThinking && record.kind != session::recordEvent &&
             record.seq > contextInputSeq_)
             contextInputSeq_ = record.seq;
+        // The manager's invalidation signal is decided here, from the record's own
+        // kind and this session's own sequence: thinking, outcome events and
+        // evidence records are never transmitted to the provider, so their commits
+        // cannot make a candidate wrong and must not invalidate it.
+        if (record.kind != session::recordThinking && record.kind != session::recordEvent &&
+            record.kind != session::recordEvidence && contextManager_ != nullptr)
+            contextManager_->noteModelInputCommitted(sessionId_, record.seq);
 
         if (record.kind == session::recordUserMessage ||
             record.kind == session::recordMissionInstruction)
@@ -1073,10 +1100,15 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
                 lastUserContent_ = record.content;
 
                 // Pre-existing directions are not re-delivered after restart.
-                // A direction submitted while this loop existed becomes
-                // actionable only when its committed record is observed.
+                // A direction submitted while this loop existed becomes actionable
+                // only when its committed record is observed. A supervisor
+                // obligation committed by this engine instance's commander during
+                // the initial scan is likewise deliverable: its own captured origin
+                // establishes it as newly committed information, so an obligation
+                // established inside the initial-scan window is never silently lost.
                 const bool outstanding = outstandingUserRecordIds_.erase(record.id) != 0;
-                if (outstanding || initialScanDone_)
+                const bool newlyCommitted = committedAfterEstablishment(record, establishedAtMillis_);
+                if (outstanding || newlyCommitted || initialScanDone_)
                     deliveryNeeded_ = true;
             }
 
@@ -1217,7 +1249,19 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
             }
 
             // This result was not named by any settled request that carried it.
-            deliveryNeeded_ = true;
+            // Delivery obligation reconciliation mirrors the direction rule: a
+            // result replayed from pre-existing history — committed before this
+            // loop instance was established and not dispatched by it — does not
+            // create a delivery obligation. Without this guard a restart replay
+            // re-delivers the pre-existing direction, and an earlier instance's
+            // outstanding results manufacture a request the operator never asked
+            // for. Only newly committed information, or a result of an invocation
+            // this instance dispatched, obliges delivery.
+            const bool newlyCommitted = committedAfterEstablishment(record, establishedAtMillis_);
+            const bool dispatchedByThisInstance =
+                dispatchedInvocationIds_.count(record.parentId) != 0;
+            if (newlyCommitted || dispatchedByThisInstance)
+                deliveryNeeded_ = true;
         }
         else if (record.kind == session::recordEvent)
         {
@@ -2492,24 +2536,29 @@ void AgentLoop::evaluateCandidateAutomatically(
         return;
     }
 
-    const std::string signature =
-        std::to_string(active->revision()) + "|" + std::to_string(inputSeq) + "|" +
-        std::to_string(accounting.capacityTokens) + "|" +
-        std::to_string(active->excluded().size()) + "|" +
-        std::to_string(policy.evaluationThresholdPercent);
+    // Re-evaluation on staleness: notification-driven staleness does not change the
+    // revision or input signature, so a stale candidate would never be re-armed.
+    // The staleness epoch counts transitions into staleness, so each transition is
+    // one re-arm and a construction that makes the candidate fresh does not
+    // re-arm it again: a construction cycle never oscillates into repeated
+    // evaluation. The last valid candidate is preserved by construction: a failed
+    // reconstruction reports its failure and never replaces or discards it.
+    const context::SessionContextState* contextState = contextManager_->sessionState(sessionId_);
+    const std::int64_t stalenessEpoch = contextState != nullptr ? contextState->candidateStalenessEpoch : 0;
+    const std::string signature = std::to_string(active->revision()) + "|" + std::to_string(inputSeq) + "|" + std::to_string(accounting.capacityTokens) + "|" + std::to_string(active->excluded().size()) + "|" + std::to_string(policy.evaluationThresholdPercent) + "|staleness=" + std::to_string(stalenessEpoch);
 
     // Unchanged inputs are never evaluated twice.
     if (signature == evaluationSignature_)
         return;
 
-    // Evaluation never competes with delivery: it waits until no request is
-    // outstanding or about to be arranged, and no construction is in progress.
-    // A paused loop arranges no delivery, so pending delivery does not defer
-    // it unless delivery is blocked on the context itself.
-    if (requestOutstanding || deliveryBlocked ||
-        (deliveryNeeded_.load() && !paused_.load()) ||
-        contextManager_->constructionPending(sessionId_))
-        return;
+    // Candidate construction is independent of inference: it retrieves through the
+    // database scope boundary only and lands as the independently constructed
+    // candidate. Deferring it until inference is idle meant a candidate was
+    // essentially never fresh during active work, which is exactly the reported
+    // behaviour. Evaluation therefore proceeds while requests are outstanding;
+    // the evaluation result recording stays idle-safe and promotion remains strictly
+    // at the existing safe inference boundary. Only a construction already in
+    // progress defers this one.
 
     evaluationSignature_ = signature;
 
@@ -2527,6 +2576,14 @@ void AgentLoop::evaluateCandidateAutomatically(
         evaluation.state = "evaluating";
         evaluation.reason = "utilization is at or above the evaluation threshold; a candidate "
                             "is being constructed";
+        // Construction is independent of inference, so an outstanding request does
+        // not defer it. That fact is reported rather than left unexplained.
+        if (requestOutstanding)
+            evaluation.reason += " while one inference request stands outstanding;"
+            " construction retrieves through the database boundary only and lands"
+            " as the candidate, never as the in-flight request's context";
+        else if (deliveryBlocked)
+            evaluation.reason += " while delivery is blocked on the context itself";
 
         std::lock_guard<std::mutex> lock(mutex_);
         ++contextLifecycle_.automaticEvaluationCount;

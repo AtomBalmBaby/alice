@@ -176,6 +176,26 @@ struct SubmissionFailure
 // thread is joined. No busy-waiting occurs anywhere; waiting happens on the
 // worker's condition variable and on state machine opportunities.
 //
+// The committed-change identity of information one submitted operation commits.
+//
+// A submitting producer declares it because it knows those facts at the commit
+// context. SQLite's own update hook reports only database, table, row identity and
+// operation — no column values — so identity cannot be recovered from the hook.
+//
+// An empty category, session or kind member is reported as absence, never inferred.
+// No database record contents are carried.
+struct CommitIdentity
+{
+    // The information category (table name) the operation commits.
+    std::string category;
+
+    // The session whose information the operation commits.
+    std::string sessionId;
+
+    // The record kind within that category, when that category carries one.
+    std::string recordKind;
+};
+
 class DatabaseScope
 {
 public:
@@ -201,8 +221,16 @@ public:
     // `owner` names the submitter so its completion can be observed addressed to
     // itself. It may be empty; an unnamed submission is observable through
     // takeCompleted() like any other.
+    //
+    // `identities` declares the committed-change identity of the information this
+    // operation commits. Publication attaches a declared identity to the
+    // indications of its own completed transaction, so an indication can be
+    // attributed to one session and one record kind. An operation that declares
+    // none produces indications with no identity, and a consumer reading them falls
+    // back to its conservative interpretation. Nothing is invented.
     bool submit(DatabaseOperation operation, std::uint64_t& handleId,
-                SubmissionFailure& failure, const std::string& owner = std::string());
+                SubmissionFailure& failure, const std::string& owner = std::string(),
+                std::vector<CommitIdentity> identities = {});
 
     // Observe one completed operation, non-blocking. Returns false when no
     // completion is retained. The submitter observes completion through its
@@ -267,6 +295,8 @@ private:
         std::uint64_t id = 0;
         DatabaseOperation operation;
         std::string owner;
+        // The committed-change identities this operation declared at submission.
+        std::vector<CommitIdentity> identities;
     };
 
     // One staged row change awaiting the commit of its transaction. It carries
@@ -327,6 +357,12 @@ private:
     // Set when SQLite reports a commit attempt during the current operation.
     // An indication of attempted commitment, not proof of successful commitment.
     bool commitAttempted_ = false;
+
+    // The committed-change identities declared by the currently running operation.
+    // Owned exclusively by the worker thread and cleared whenever a new operation
+    // begins, exactly like the commit indication: publication attaches them only
+    // to the indications of this operation's own transaction.
+    std::vector<CommitIdentity> activeIdentities_;
 
     std::vector<StagedChange> stagedChanges_;
     std::set<std::string> overflowCategories_;

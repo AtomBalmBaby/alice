@@ -592,6 +592,27 @@ int runProductionEngine(const ProductionEnginePaths& paths)
             startup.candidateEvaluation.evaluationThresholdPercent;
         contextManager->setCandidateEvaluationPolicy(evaluationPolicy);
     }
+    // The engine-owned context selection policy (alice.json context.selection).
+    // Absent settings take the documented defaults and the absence stands. It is
+    // engine-owned configuration; the browser is a control and presentation surface
+    // only. No forced summarization is performed: the design is explicit that
+    // forced summarization and arbitrary limits are not substitutes for proper
+    // context selection.
+    {
+        context::ContextSelectionPolicy selectionPolicy;
+        selectionPolicy.sourceRetentionMode = startup.contextSelection.sourceRetentionMode;
+        selectionPolicy.recentInteractionRecords = startup.contextSelection.recentInteractionRecords;
+        selectionPolicy.excludeSupersededFileReads = startup.contextSelection.excludeSupersededFileReads;
+        selectionPolicy.excludeRedundantToolResults = startup.contextSelection.excludeRedundantToolResults;
+        selectionPolicy.excludeRepeatedDirectoryListings = startup.contextSelection.excludeRepeatedDirectoryListings;
+        selectionPolicy.excludeObsoleteDiagnostics = startup.contextSelection.excludeObsoleteDiagnostics;
+        selectionPolicy.excludeSettledHistoricalReasoning = startup.contextSelection.excludeSettledHistoricalReasoning;
+        selectionPolicy.excludeHistoricalSourceSnapshots = startup.contextSelection.excludeHistoricalSourceSnapshots;
+        selectionPolicy.excludeConsolidatedSourceRanges = startup.contextSelection.excludeConsolidatedSourceRanges;
+        selectionPolicy.promotionPressurePercent = startup.contextSelection.promotionPressurePercent;
+        selectionPolicy.promotionChurnBound = startup.contextSelection.promotionChurnBound;
+        contextManager->setSelectionPolicy(selectionPolicy);
+    }
 
 
     // --- Mission Commander foundation (Mission 13.2) -------------------------

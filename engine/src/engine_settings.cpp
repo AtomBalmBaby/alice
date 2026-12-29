@@ -13,6 +13,7 @@
 #include <fstream>
 
 #include "alice/engine/tcp_transport.h"
+#include "alice/engine/session_context.h"
 
 namespace alice::engine
 {
@@ -77,12 +78,25 @@ std::string defaultEngineConfigurationDocument()
         "    \"defaultProvider\": \"\",\n"
         "    \"defaultModel\": \"\"\n"
         "  },\n"
-        "  \"context\": {\n"
-        "    \"candidateEvaluation\": {\n"
-        "      \"enabled\": true,\n"
-        "      \"evaluationThresholdPercent\": 60\n"
-        "    }\n"
-        "  }\n"
+    "  \"context\": {\n"
+    "    \"candidateEvaluation\": {\n"
+    "      \"enabled\": true,\n"
+    "      \"evaluationThresholdPercent\": 60\n"
+    "    },\n"
+    "    \"selection\": {\n"
+    "      \"sourceRetentionMode\": \"consolidate-overlapping\",\n"
+    "      \"recentInteractionRecords\": 12,\n"
+    "      \"excludeSupersededFileReads\": true,\n"
+    "      \"excludeRedundantToolResults\": true,\n"
+    "      \"excludeRepeatedDirectoryListings\": true,\n"
+    "      \"excludeObsoleteDiagnostics\": true,\n"
+    "      \"excludeSettledHistoricalReasoning\": true,\n"
+    "      \"excludeHistoricalSourceSnapshots\": true,\n"
+    "      \"excludeConsolidatedSourceRanges\": true,\n"
+    "      \"promotionPressurePercent\": 90,\n"
+    "      \"promotionChurnBound\": 3\n"
+    "    }\n"
+    "  }\n"
         "}\n";
 }
 
@@ -202,6 +216,112 @@ bool CandidateEvaluationSettings::loadFromConfiguration(const configuration::Con
     if (output.evaluationThresholdPercent < 0 || output.evaluationThresholdPercent > 100)
     {
         message = "context.candidateEvaluation.evaluationThresholdPercent must be within 0..100";
+        return false;
+    }
+
+    return true;
+}
+bool ContextSelectionSettings::loadFromConfiguration(const configuration::Configuration& configuration,
+                                                    ContextSelectionSettings& output,
+                                                    std::string& message)
+{
+    message.clear();
+
+    output.sourceRetentionMode = "consolidate-overlapping";
+    output.recentInteractionRecords = 12;
+    output.excludeSupersededFileReads = true;
+    output.excludeRedundantToolResults = true;
+    output.excludeRepeatedDirectoryListings = true;
+    output.excludeObsoleteDiagnostics = true;
+    output.excludeSettledHistoricalReasoning = true;
+    output.excludeHistoricalSourceSnapshots = true;
+    output.excludeConsolidatedSourceRanges = true;
+    output.promotionPressurePercent = 90;
+    output.promotionChurnBound = 3;
+
+    // An absent setting takes the documented default: the default argument is the
+    // documented value itself, so absence never replaces it with an empty mode.
+    if (!configuration.optionalString("context.selection.sourceRetentionMode",
+                                      output.sourceRetentionMode, output.sourceRetentionMode,
+                                      message))
+        return false;
+
+    if (!configuration.optionalInteger("context.selection.recentInteractionRecords",
+                                       output.recentInteractionRecords,
+                                       output.recentInteractionRecords, message))
+        return false;
+
+    if (!configuration.optionalBoolean("context.selection.excludeSupersededFileReads",
+                                       output.excludeSupersededFileReads,
+                                       output.excludeSupersededFileReads, message))
+        return false;
+
+    if (!configuration.optionalBoolean("context.selection.excludeRedundantToolResults",
+                                       output.excludeRedundantToolResults,
+                                       output.excludeRedundantToolResults, message))
+        return false;
+
+    if (!configuration.optionalBoolean("context.selection.excludeRepeatedDirectoryListings",
+                                       output.excludeRepeatedDirectoryListings,
+                                       output.excludeRepeatedDirectoryListings, message))
+        return false;
+
+    if (!configuration.optionalBoolean("context.selection.excludeObsoleteDiagnostics",
+                                       output.excludeObsoleteDiagnostics,
+                                       output.excludeObsoleteDiagnostics, message))
+        return false;
+
+    if (!configuration.optionalBoolean("context.selection.excludeSettledHistoricalReasoning",
+                                       output.excludeSettledHistoricalReasoning,
+                                       output.excludeSettledHistoricalReasoning, message))
+        return false;
+
+    if (!configuration.optionalBoolean("context.selection.excludeHistoricalSourceSnapshots",
+                                       output.excludeHistoricalSourceSnapshots,
+                                       output.excludeHistoricalSourceSnapshots, message))
+        return false;
+
+    if (!configuration.optionalBoolean("context.selection.excludeConsolidatedSourceRanges",
+                                       output.excludeConsolidatedSourceRanges,
+                                       output.excludeConsolidatedSourceRanges, message))
+        return false;
+
+    if (!configuration.optionalInteger("context.selection.promotionPressurePercent",
+                                       output.promotionPressurePercent,
+                                       output.promotionPressurePercent, message))
+        return false;
+
+    if (!configuration.optionalInteger("context.selection.promotionChurnBound",
+                                       output.promotionChurnBound,
+                                       output.promotionChurnBound, message))
+        return false;
+
+    // A present value outside its documented bound is reported, never silently
+    // accommodated: a policy that cannot apply is a configuration error.
+    if (!alice::engine::context::ContextSelectionPolicy::knownRetentionMode(output.sourceRetentionMode))
+    {
+        message = "context.selection.sourceRetentionMode must be one of"
+            " retain-historical, retain-oldest, consolidate-overlapping or"
+            " replace-superseded";
+        return false;
+    }
+
+    if (output.recentInteractionRecords < 1)
+    {
+        message = "context.selection.recentInteractionRecords must retain at least"
+            " one record";
+        return false;
+    }
+
+    if (output.promotionPressurePercent < 0 || output.promotionPressurePercent > 100)
+    {
+        message = "context.selection.promotionPressurePercent must be within 0..100";
+        return false;
+    }
+
+    if (output.promotionChurnBound < 0)
+    {
+        message = "context.selection.promotionChurnBound must not be negative";
         return false;
     }
 
@@ -347,6 +467,16 @@ int resolveStartupConfiguration(const ProductionEnginePaths& paths,
                                                               output.candidateEvaluation, evaluationMessage))
         {
             reject(output, "context.candidateEvaluation is invalid: " + evaluationMessage
+                           + "; correct the file");
+            return 1;
+        }
+        std::string selectionMessage;
+
+        if (!output.contextSelection.loadFromConfiguration(output.engineConfiguration,
+                                                           output.contextSelection,
+                                                           selectionMessage))
+        {
+            reject(output, "context.selection is invalid: " + selectionMessage
                            + "; correct the file");
             return 1;
         }

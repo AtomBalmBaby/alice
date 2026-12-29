@@ -17,6 +17,7 @@
 #include <atomic>
 #include <cmath>
 #include <chrono>
+#include <map>
 #include <sstream>
 
 #include "alice/engine/json.h"
@@ -38,7 +39,14 @@ std::int64_t systemMillis()
         std::chrono::duration_cast<std::chrono::milliseconds>(
             std::chrono::system_clock::now().time_since_epoch()).count());
 }
+// Elapsed milliseconds between two observed instants. It measures what actually
+// elapsed; it never estimates a phase that did not occur.
 
+std::int64_t elapsedMillis(const std::chrono::steady_clock::time_point& from,
+                           const std::chrono::steady_clock::time_point& to)
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(to - from).count();
+}
 // A stable, conservative content fingerprint for redundancy comparison. It
 // compares recorded content; it never invents equivalence between different
 // information.
@@ -128,6 +136,264 @@ std::string committedPresentation(const std::string& payload)
 
     return payloadMember(*data, "presentation");
 }
+// One fact as the committed presentation states it, in its "<key><value>; " form.
+// This engine's committed read presentation carries the source path, the retained
+// line range and the observed original fingerprint textually rather than as
+// structured members, and that is the shape the live authoritative history
+// actually holds. An absent fact is reported as absence, never invented; a fact
+// that was never stated never implies anything about the source.
+std::string textualFact(const std::string& presentation, const std::string& key)
+{
+    const std::size_t position = presentation.find(key);
+
+    if (position == std::string::npos)
+        return std::string();
+
+    const std::size_t start = position + key.size();
+    std::size_t end = presentation.find(';', start);
+
+    if (end == std::string::npos)
+        end = presentation.size();
+
+    std::string value = presentation.substr(start, end - start);
+
+    // Leading and trailing whitespace are presentation formatting, not content.
+    std::size_t first = value.find_first_not_of(" \t");
+
+    if (first == std::string::npos)
+        return std::string();
+
+    std::size_t last = value.find_last_not_of(" \t");
+
+    return value.substr(first, last - first + 1);
+}
+
+
+// The committed arguments of one tool invocation, read exactly as they were
+// committed. Every invocation in the authoritative history carries arguments as a
+// nested JSON object; a reader that accepts only string members yields an empty
+// value for every invocation and every argument-derived policy becomes dead code.
+// A string member holding JSON is parsed once; anything else is reported as
+// absence and never coerced into a value it does not have.
+alice::engine::json::Node committedArguments(const alice::engine::json::Node& payloadRoot)
+{
+    const alice::engine::json::Node* arguments = payloadRoot.member("arguments");
+    if (arguments == nullptr)
+        return alice::engine::json::Node();
+    if (arguments->isObject())
+        return *arguments;
+    if (arguments->isString())
+    {
+        std::string text;
+        std::string message;
+        if (arguments->asString(text, message))
+        {
+            alice::engine::json::Document document;
+            if (alice::engine::json::Document::parse(text, document, message))
+                return document.root();
+        }
+    }
+    return alice::engine::json::Node();
+}
+
+// One committed argument member as text. A boolean is reported as its own
+// representation; a value of another kind is reported as absence.
+std::string argumentMember(const alice::engine::json::Node& arguments, const std::string& key)
+{
+    const alice::engine::json::Node* member = arguments.member(key);
+    if (member == nullptr)
+        return std::string();
+    if (member->isString())
+    {
+        std::string text;
+        std::string message;
+        if (member->asString(text, message))
+            return text;
+        return std::string();
+    }
+    if (member->isBoolean())
+    {
+        bool value = false;
+        std::string message;
+        if (member->asBoolean(value, message))
+            return value ? "true" : "false";
+        return std::string();
+    }
+    if (member->isNumber())
+        return member->serialize();
+    return std::string();
+}
+
+// One committed argument member as an integer. Absence and a non-integer value
+// are both reported as zero, which means "states no range": never invented.
+std::int64_t argumentInteger(const alice::engine::json::Node& arguments, const std::string& key)
+{
+    const alice::engine::json::Node* member = arguments.member(key);
+    if (member == nullptr || !member->isNumber())
+        return 0;
+    std::int64_t value = 0;
+    std::string message;
+    if (!member->asInteger(value, message))
+        return 0;
+    return value;
+}
+
+// The structured data member of one committed tool result. Absence is absence.
+alice::engine::json::Node resultData(const std::string& payload)
+{
+    const alice::engine::json::Node root = parsePayload(payload);
+    const alice::engine::json::Node* data = root.member("data");
+    return data != nullptr ? *data : alice::engine::json::Node();
+}
+
+// The engine-owned canonical source identity of one path. It normalizes the
+// representation of the same source without inventing identity: redundant
+// separators collapse, a leading "./" and a trailing separator are dropped. An
+// empty path stays empty, and two different files never collapse into one
+// identity. This is a canonical identity, not global file uniqueness.
+std::string canonicalSourcePath(const std::string& path)
+{
+    if (path.empty())
+        return std::string();
+    std::string normalized;
+    normalized.reserve(path.size());
+    bool previousSeparator = true;
+    for (const char character : path)
+    {
+        if (character == '/')
+        {
+            if (previousSeparator)
+                continue;
+            previousSeparator = true;
+        }
+        else
+            previousSeparator = false;
+        normalized.push_back(character);
+    }
+    while (normalized.size() > 1 && normalized.back() == '/')
+        normalized.pop_back();
+    if (normalized.size() > 2 && normalized.compare(0, 2, "./") == 0)
+        normalized.erase(0, 2);
+    return normalized;
+}
+
+// One source acquisition of one canonical source identity, with its actually
+// retained range and its observed original fingerprint.
+struct SourceReadObservation
+{
+    std::string invocationId;
+    std::int64_t seq = 0;
+    std::string path;
+    bool rangeEstablished = false;
+    std::int64_t startLine = 0;
+    std::int64_t endLine = 0;
+    std::string fingerprint;
+};
+
+// The retained line range as the committed presentation states it, in its
+// "lines <start>-<end> of <total>" form. A presentation that states no range
+// reports no range: absence is absence and is never inferred from the request.
+SourceReadObservation presentedRange(const std::string& presentation)
+{
+    SourceReadObservation observation;
+
+    const std::string stated = textualFact(presentation, "lines ");
+
+    if (stated.empty())
+        return observation;
+
+    const std::size_t separator = stated.find('-');
+
+    if (separator == std::string::npos)
+        return observation;
+
+    const std::size_t ofSeparator = stated.find(" of ");
+
+    if (ofSeparator == std::string::npos || ofSeparator <= separator)
+        return observation;
+
+    const std::int64_t start = std::atoll(stated.substr(0, separator).c_str());
+    const std::int64_t end =
+        std::atoll(stated.substr(separator + 1, ofSeparator - separator - 1).c_str());
+
+    // A range that cannot be read is reported as absent, never accommodated.
+    if (start <= 0 || end < start)
+        return observation;
+
+    observation.rangeEstablished = true;
+    observation.startLine = start;
+    observation.endLine = end;
+
+    return observation;
+}
+
+
+// Whether a later acquisition covers an earlier one's retained range. When one
+// states a range and the other does not, coverage is undetermined and is never
+// asserted: supersession must be range-aware, not path-only, so a later disjoint
+// read never supersedes an earlier one.
+bool coversRetainedRange(const SourceReadObservation& later, const SourceReadObservation& earlier)
+{
+    if (!later.rangeEstablished || !earlier.rangeEstablished)
+        return !later.rangeEstablished && !earlier.rangeEstablished;
+    return later.startLine <= earlier.startLine && later.endLine >= earlier.endLine;
+}
+
+// Whether a later acquisition observed a different source version, making the
+// earlier acquisition a historical snapshot rather than a superseded one. Only
+// observed fingerprints decide it; an unobserved fingerprint never implies a
+// version change, and the replacement fingerprint is never disclosed here.
+bool observedDifferentSourceVersion(const std::vector<SourceReadObservation>& observations,
+                                   const SourceReadObservation& earlier)
+{
+    if (earlier.fingerprint.empty())
+        return false;
+    for (const SourceReadObservation& later : observations)
+        if (later.seq > earlier.seq && !later.fingerprint.empty() &&
+            later.fingerprint != earlier.fingerprint)
+            return true;
+    return false;
+}
+
+// Whether a later acquisition of the same canonical identity supersedes an
+// earlier one: a later read covering this retained range supersedes it.
+bool isSupersededRead(const std::vector<SourceReadObservation>& observations,
+                      const SourceReadObservation& earlier)
+{
+    for (const SourceReadObservation& later : observations)
+        if (later.seq > earlier.seq && coversRetainedRange(later, earlier))
+            return true;
+    return false;
+}
+
+// Whether an EARLIER retained acquisition of the same identity overlaps this one.
+// Under the retain-oldest mode the oldest acquisition of a source region is the
+// retained observation, so a later acquisition overlapping it is the excluded one.
+// Excluding the older instead would invert the documented mode.
+bool overlappedByEarlierRange(const std::vector<SourceReadObservation>& observations,
+                              const SourceReadObservation& acquisition)
+{
+    for (const SourceReadObservation& earlier : observations)
+    {
+        if (earlier.seq >= acquisition.seq || !earlier.rangeEstablished
+            || !acquisition.rangeEstablished)
+            continue;
+        if (earlier.startLine <= acquisition.endLine && earlier.endLine >= acquisition.startLine)
+            return true;
+    }
+    return false;
+}
+
+// Whether another retained acquisition of the same identity already covers this
+// one, so consolidation excludes it without duplicate bytes.
+bool coveredByRetainedRange(const std::vector<SourceReadObservation>& observations,
+                           const SourceReadObservation& earlier)
+{
+    for (const SourceReadObservation& later : observations)
+        if (later.seq != earlier.seq && coversRetainedRange(later, earlier))
+            return true;
+    return false;
+}
 
 }
 
@@ -169,14 +435,55 @@ std::int64_t TokenEstimator::estimate(const std::string& text)
 bool ContextSelectionPolicy::validate(std::string& message) const
 {
     message.clear();
-
+    if (recentInteractionRecords < 1)
     if (recentInteractionRecords < 1)
     {
         message = "the recent interaction window must retain at least one record";
         return false;
     }
-
+    if (!knownRetentionMode(sourceRetentionMode))
+    {
+        message = "the source retention mode must be one of retain-historical, "
+            "retain-oldest, consolidate-overlapping or replace-superseded";
+        return false;
+    }
+    if (promotionPressurePercent < 0 || promotionPressurePercent > 100)
+    {
+        message = "the promotion pressure percent must be within 0..100";
+        return false;
+    }
+    if (promotionChurnBound < 0)
+    {
+        message = "the promotion churn bound must not be negative";
+        return false;
+    }
     return true;
+}
+
+bool ContextSelectionPolicy::knownRetentionMode(const std::string& mode)
+{
+    return mode == "retain-historical" || mode == "retain-oldest" ||
+        mode == "consolidate-overlapping" || mode == "replace-superseded";
+}
+
+// A stable identity of this policy. It states the configured policy exactly, so
+// an operator can see which policy a projection was actually constructed under
+// and compare two candidates constructed under different policies.
+std::string ContextSelectionPolicy::identity() const
+{
+    std::ostringstream rendered;
+    rendered << "retention=" << sourceRetentionMode
+             << " window=" << recentInteractionRecords
+             << " redundant=" << (excludeRedundantToolResults ? "on" : "off")
+             << " listings=" << (excludeRepeatedDirectoryListings ? "on" : "off")
+             << " diagnostics=" << (excludeObsoleteDiagnostics ? "on" : "off")
+             << " reasoning=" << (excludeSettledHistoricalReasoning ? "on" : "off")
+             << " historicalSource=" << (excludeHistoricalSourceSnapshots ? "on" : "off")
+             << " consolidation=" << (excludeConsolidatedSourceRanges ? "on" : "off")
+             << " supersession=" << (excludeSupersededFileReads ? "on" : "off")
+             << " pressure=" << promotionPressurePercent
+             << " churn=" << promotionChurnBound;
+    return rendered.str();
 }
 
 // ---------------------------------------------------------------------------
@@ -486,48 +793,149 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         if (item.kind == session::recordToolResult && !item.parentId.empty())
             resultForInvocation[item.parentId] = item.recordId;
 
-    // Payload-derived facts for deterministic filtering.
-    std::unordered_map<std::string, std::int64_t> latestReadSeqByPath;
+    // Payload-derived facts for deterministic filtering. The committed arguments
+    // are read exactly as committed — a JSON object member — so argument-derived
+    // selection is not dead code. Canonical source identity, the actually
+    // retained range and the observed original fingerprint come from the
+    // invocation's own arguments and the correlated result's own reported facts.
+    // Nothing authoritative is modified by any of this.
+    std::unordered_map<std::string, SourceReadObservation> readRequestByInvocationId;
+    std::unordered_map<std::string, SourceReadObservation> readResultByInvocationId;
     std::unordered_map<std::string, std::int64_t> latestListingSeqByArguments;
     std::unordered_map<std::string, std::string> payloadByInvocationId;
     std::unordered_map<std::string, std::string> resultContentFingerprint;
+    std::unordered_map<std::string, std::string> listingIdentityByInvocationId;
     std::int64_t latestDiagnosticResultSeq = -1;
 
     for (const ContextItem& item : items)
     {
-        if (item.kind == session::recordToolInvocation)
+        if (item.kind != session::recordToolInvocation)
+            continue;
+
+        payloadByInvocationId[item.recordId] = item.payload;
+
+        const alice::engine::json::Node root = parsePayload(item.payload);
+        const std::string operation = payloadMember(root, "operation");
+        const alice::engine::json::Node arguments = committedArguments(root);
+
+        if (operation == "file.read")
         {
-            payloadByInvocationId[item.recordId] = item.payload;
+            SourceReadObservation observation;
+            observation.invocationId = item.recordId;
+            observation.seq = item.seq;
+            observation.path = canonicalSourcePath(argumentMember(arguments, "path"));
 
-            const alice::engine::json::Node root = parsePayload(item.payload);
-            const std::string operation = payloadMember(root, "operation");
-            const std::string arguments = payloadMember(root, "arguments");
+            const std::int64_t start = argumentInteger(arguments, "start_line");
+            const std::int64_t end = argumentInteger(arguments, "end_line");
 
-            if (operation == "file.read")
+            if (start > 0 && end >= start)
             {
-                const std::string path = payloadMember(parsePayload(arguments), "path");
-
-                if (!path.empty())
-                    latestReadSeqByPath[path] = item.seq;
+                observation.rangeEstablished = true;
+                observation.startLine = start;
+                observation.endLine = end;
             }
-            else if (operation == "file.list")
-                latestListingSeqByArguments[arguments] = item.seq;
+
+            // A read that states no canonical path states none: it is never given
+            // an invented identity, so it can never be superseded for a wrong reason.
+            if (!observation.path.empty())
+                readRequestByInvocationId[item.recordId] = observation;
         }
-        else if (item.kind == session::recordToolResult)
+        else if (operation == "file.list")
         {
-            resultContentFingerprint[item.recordId] = contentFingerprint(item.content);
-
-            const auto payload = payloadByInvocationId.find(item.parentId);
-
-            if (payload != payloadByInvocationId.end())
-            {
-                const std::string operation = payloadMember(parsePayload(payload->second), "operation");
-
-                if (operation.find("diagnostic") != std::string::npos && item.seq > latestDiagnosticResultSeq)
-                    latestDiagnosticResultSeq = item.seq;
-            }
+            // The listing's identity is its canonical directory together with its
+            // committed arguments, so a listing is never superseded by an unrelated
+            // one for the wrong reason.
+            const std::string path = canonicalSourcePath(argumentMember(arguments, "path"));
+            listingIdentityByInvocationId[item.recordId] =
+                path.empty() ? arguments.serialize() : path + "\n" + arguments.serialize();
+            latestListingSeqByArguments[listingIdentityByInvocationId[item.recordId]] = item.seq;
         }
     }
+
+    for (const ContextItem& item : items)
+    {
+        if (item.kind != session::recordToolResult)
+            continue;
+
+        resultContentFingerprint[item.recordId] = contentFingerprint(item.content);
+
+        const auto payload = payloadByInvocationId.find(item.parentId);
+
+        if (payload == payloadByInvocationId.end())
+            continue;
+
+        const std::string operation = payloadMember(parsePayload(payload->second), "operation");
+
+        if (operation.find("diagnostic") != std::string::npos &&
+            item.seq > latestDiagnosticResultSeq)
+            latestDiagnosticResultSeq = item.seq;
+
+        if (readRequestByInvocationId.count(item.parentId) == 0)
+            continue;
+
+        // The correlated result's own reported facts. These are read from the
+        // result, never inferred from the request: the actually retained range may
+        // be narrower than the requested one, and the observed original fingerprint
+        // is the source version this acquisition actually saw.
+        //
+        // The structured members are read first. This engine's committed presentation
+        // carries the same facts textually — "lines 1-119 of 119; fingerprint
+        // sha256:…" — which is the shape the live authoritative history actually
+        // holds, so those are read from the presentation when the structured members
+        // are absent. Absence stays absence: nothing is invented, and a fingerprint
+        // that was never reported never implies a source-version change.
+        SourceReadObservation observation = readRequestByInvocationId[item.parentId];
+        const alice::engine::json::Node data = resultData(item.payload);
+
+        const std::string path = canonicalSourcePath(argumentMember(data, "path"));
+
+        if (!path.empty())
+            observation.path = path;
+
+        const std::int64_t start = argumentInteger(data, "start_line");
+        const std::int64_t end = argumentInteger(data, "end_line");
+
+        if (start > 0 && end >= start)
+        {
+            observation.rangeEstablished = true;
+            observation.startLine = start;
+            observation.endLine = end;
+        }
+
+        observation.fingerprint = argumentMember(data, "content_hash");
+        const std::string presentation = committedPresentation(item.payload);
+
+        if (observation.fingerprint.empty())
+            observation.fingerprint = textualFact(presentation, "fingerprint ");
+
+        if (!observation.rangeEstablished)
+        {
+            SourceReadObservation presented = presentedRange(presentation);
+
+            if (presented.rangeEstablished)
+            {
+                observation.rangeEstablished = true;
+                observation.startLine = presented.startLine;
+                observation.endLine = presented.endLine;
+            }
+        }
+        readResultByInvocationId[item.parentId] = observation;
+    }
+
+    // The read observations per canonical source identity, oldest first.
+    std::unordered_map<std::string, std::vector<SourceReadObservation>> readsByPath;
+
+    for (const auto& pair : readResultByInvocationId)
+        readsByPath[pair.second.path].push_back(pair.second);
+
+    for (const auto& pair : readRequestByInvocationId)
+        if (readResultByInvocationId.count(pair.first) == 0)
+            readsByPath[pair.second.path].push_back(pair.second);
+
+    for (auto& pair : readsByPath)
+        std::sort(pair.second.begin(), pair.second.end(),
+                  [](const SourceReadObservation& left, const SourceReadObservation& right)
+                  { return left.seq < right.seq; });
 
     // The recent interaction window and the current direction.
     const std::int64_t windowSize = policy.recentInteractionRecords;
@@ -535,12 +943,41 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
     std::int64_t newestRecordSeq = -1;
 
     for (const ContextItem& item : items)
+    {
         if (item.seq > newestRecordSeq)
             newestRecordSeq = item.seq;
+    }
+
+    // The canonical source identity, actually retained range and observed
+    // original fingerprint are carried on the items themselves, so selection and
+    // presentation both read established facts rather than re-deriving them.
+    for (ContextItem& item : items)
+    {
+        if (item.kind != session::recordToolInvocation)
+            continue;
+
+        const auto result = readResultByInvocationId.find(item.recordId);
+        const auto request = readRequestByInvocationId.find(item.recordId);
+
+        const SourceReadObservation* observation =
+            result != readResultByInvocationId.end() ? &result->second
+                : (request != readRequestByInvocationId.end() ? &request->second : nullptr);
+
+        if (observation == nullptr)
+            continue;
+
+        item.sourcePath = observation->path;
+        item.sourceRangeEstablished = observation->rangeEstablished;
+        item.sourceRangeStartLine = observation->startLine;
+        item.sourceRangeEndLine = observation->endLine;
+        item.sourceFingerprint = observation->fingerprint;
+    }
 
     // The projection's covered sequence is the greatest authoritative record
     // sequence it incorporates; incremental maintenance appends beyond it.
     context.setCoveredSeq(sourceCoveredSeq);
+    // The projection states the policy it was actually constructed under.
+    context.setPolicyIdentity(policy.identity());
 
     const std::int64_t windowStartSeq = newestRecordSeq - windowSize + 1;
 
@@ -606,20 +1043,85 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
             category = "settled_reasoning";
             reason = "historical reasoning settled outside the recent interaction window";
         }
-        else if (item.kind == session::recordToolInvocation && policy.excludeSupersededFileReads)
+        // The source-acquisition strategies are one decision, not a chain of
+        // independent branches: an else-if chain would let the first source branch
+        // swallow every tool invocation and leave the remaining strategies
+        // unreachable. Each strategy is evaluated in its documented order and the
+        // first that actually applies decides the exclusion.
+        else if (item.kind == session::recordToolInvocation)
         {
-            const alice::engine::json::Node root = parsePayload(item.payload);
+            const auto request = readRequestByInvocationId.find(item.recordId);
 
-            if (payloadMember(root, "operation") == "file.read")
+            if (request != readRequestByInvocationId.end())
             {
-                const std::string path = payloadMember(parsePayload(payloadMember(root, "arguments")), "path");
+                const SourceReadObservation observation =
+                    readResultByInvocationId.count(item.recordId) != 0
+                        ? readResultByInvocationId[item.recordId] : request->second;
 
-                const auto latest = latestReadSeqByPath.find(path);
+                const auto found = readsByPath.find(observation.path);
 
-                if (!path.empty() && latest != latestReadSeqByPath.end() && latest->second > item.seq)
+                if (found != readsByPath.end())
                 {
-                    category = "superseded_file_read";
-                    reason = "a later read of the same path supersedes this read";
+                    const std::vector<SourceReadObservation>& observations = found->second;
+
+                    // A different observed source version makes the earlier
+                    // acquisition a historical snapshot. It is excluded as
+                    // historical information and is never presented as current
+                    // source; the replacement fingerprint is never disclosed here.
+                    if (policy.excludeHistoricalSourceSnapshots &&
+                        observedDifferentSourceVersion(observations, observation))
+                    {
+                        category = "historical_source_snapshot";
+                        reason = "a later acquisition observed a different source"
+                            " version; this snapshot is historical information and is"
+                            " not current source";
+                    }
+                    // Overlapping-range consolidation: the smallest set of retained
+                    // ranges whose union covers the same source lines. An
+                    // acquisition fully covered by another retained acquisition of
+                    // the same identity is excluded without duplicate bytes; the
+                    // original records remain unchanged.
+                    else if (policy.excludeConsolidatedSourceRanges &&
+                             policy.sourceRetentionMode == "consolidate-overlapping" &&
+                             coveredByRetainedRange(observations, observation))
+                    {
+                        category = "consolidated_source_range";
+                        reason = "another retained acquisition of the same source"
+                            " covers this retained range; it is excluded without"
+                            " duplicate bytes and the original records remain"
+                            " unchanged";
+                    }
+                    // Range-aware supersession, decided by the retention mode.
+                    else if (policy.excludeSupersededFileReads
+                             && policy.sourceRetentionMode == "retain-oldest"
+                             && overlappedByEarlierRange(observations, observation))
+                    {
+                        category = "later_overlapping_source_read";
+                        reason = "an earlier retained acquisition of the same source"
+                            " overlaps this range and is retained instead; the"
+                            " retained snapshot may describe an older source version"
+                            " and is never presented as current";
+                    }
+                    else if (policy.excludeSupersededFileReads
+                             && policy.sourceRetentionMode == "replace-superseded"
+                             && observedDifferentSourceVersion(observations, observation))
+                    {
+                        category = "superseded_source_version";
+                        reason = "a later acquisition observed a later source version"
+                            " of this source; this acquisition is superseded and its"
+                            " replacement fingerprint is never disclosed here";
+                    }
+                    // Range coverage supersession. It applies only under the default
+                    // consolidation mode: the modes are mutually exclusive, so a mode
+                    // that has already decided retains its own acquisition instead.
+                    else if (policy.excludeSupersededFileReads
+                             && policy.sourceRetentionMode == "consolidate-overlapping"
+                             && isSupersededRead(observations, observation))
+                    {
+                        category = "superseded_file_read";
+                        reason = "a later acquisition covering this retained range"
+                            " supersedes it";
+                    }
                 }
             }
         }
@@ -641,16 +1143,23 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
                     seenResultFingerprints.push_back(fingerprint->second);
             }
         }
-        else if (item.kind == session::recordToolInvocation && policy.excludeRepeatedDirectoryListings)
+        // The directory-listing strategy is evaluated independently of the source
+        // chain: it is a different kind of repetition, and an else-if chain would
+        // leave it unreachable for every tool invocation.
+        if (category.empty() && item.kind == session::recordToolInvocation
+            && policy.excludeRepeatedDirectoryListings)
         {
-            const std::string arguments = payloadMember(parsePayload(item.payload), "arguments");
-
-            const auto latest = latestListingSeqByArguments.find(arguments);
-
-            if (latest != latestListingSeqByArguments.end() && latest->second > item.seq)
+            const auto identity = listingIdentityByInvocationId.find(item.recordId);
+            const std::string listingKey =
+                identity != listingIdentityByInvocationId.end() ? identity->second
+                    : std::string();
+            const auto latest = latestListingSeqByArguments.find(listingKey);
+            if (!listingKey.empty() &&
+                latest != latestListingSeqByArguments.end() && latest->second > item.seq)
             {
                 category = "repeated_directory_listing";
-                reason = "a later listing with identical arguments repeats this listing";
+                reason = "a later listing of the same directory with identical"
+                    " arguments repeats this listing";
             }
         }
         else if (item.kind == session::recordToolResult && policy.excludeObsoleteDiagnostics)
@@ -682,6 +1191,68 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         provisional[position] = true;
         item.origin = ItemOrigin::Included;
     }
+    // Correlation integrity: a tool invocation and its correlated result are
+    // excluded together. canonicalMessages() resolves a tool message's call id
+    // only from included invocations, so an excluded invocation with an included
+    // result would render a tool-role message with an empty call id, and an
+    // included invocation with an excluded result would leave a tool call with no
+    // response. Both are invalid provider requests. Essential information is
+    // never excluded, so an essential partner is retained and its flagged partner
+    // is retained with it: correlation integrity outranks the exclusion.
+    std::unordered_map<std::string, std::size_t> positionById;
+
+    for (std::size_t position = 0; position < items.size(); ++position)
+        positionById[items[position].recordId] = position;
+
+    for (std::size_t position = 0; position < items.size(); ++position)
+    {
+        ContextItem& item = items[position];
+
+        if (item.origin != ItemOrigin::Excluded)
+            continue;
+
+        if (item.kind != session::recordToolInvocation && item.kind != session::recordToolResult)
+            continue;
+
+        std::string partnerId;
+
+        if (item.kind == session::recordToolInvocation)
+        {
+            const auto found = resultForInvocation.find(item.recordId);
+            if (found == resultForInvocation.end())
+                continue;
+            partnerId = found->second;
+        }
+        else if (item.parentId.empty())
+            continue;
+        else
+            partnerId = item.parentId;
+
+        const auto located = positionById.find(partnerId);
+
+        if (located == positionById.end())
+            continue;
+
+        const std::size_t partner = located->second;
+
+        if (essential[partner])
+            continue;
+
+        ContextItem& partnerItem = items[partner];
+
+        if (partnerItem.origin == ItemOrigin::Excluded)
+            continue;
+
+        partnerItem.origin = ItemOrigin::Excluded;
+        partnerItem.exclusionCategory = item.exclusionCategory;
+        partnerItem.exclusionReason =
+            item.kind == session::recordToolInvocation
+                ? "its correlated tool invocation was excluded; the pair is excluded"
+                  " together so tool-call/result correlation stays intact"
+                : "its correlated tool invocation was excluded; the pair is excluded"
+                  " together so tool-call/result correlation stays intact";
+        provisional[partner] = false;
+    }
 
     // Fit enforcement: routine budget enforcement, normal operation.
     const std::int64_t ceiling = budget.effectiveInputCeiling();
@@ -695,11 +1266,7 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
     if (ceiling > 0 && essentialTotal > ceiling)
     {
         result.failure.essentialInformationCannotFit = true;
-        result.failure.message =
-            "essential information alone (" + std::to_string(essentialTotal) + " estimated tokens) "
-            "exceeds the effective input ceiling (" + std::to_string(ceiling) + " tokens). Raise the "
-            "configured budget or reduce the essential information; the context is never silently "
-            "exceeded";
+        result.failure.message = "essential information alone (" + std::to_string(essentialTotal) + " estimated tokens) exceeds the effective input ceiling (" + std::to_string(ceiling) + " tokens). Raise the configured budget or reduce the essential information; the context is never silently exceeded";
         return result;
     }
 
@@ -747,6 +1314,37 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         }
     }
 
+    // Per-strategy exclusion accounting. Each strategy's excluded records and
+    // estimated tokens are counted separately, so a combination of strategies is
+    // never double-counted: an item belongs to exactly one exclusion category.
+    //
+    // This is computed over the collected projection, so it accounts for every
+    // exclusion the construction actually made — including the routine budget
+    // ceiling, which is an exclusion like any other and is never left unaccounted.
+    std::vector<ExclusionStatistics> exclusionStatistics;
+    std::map<std::string, ExclusionStatistics> byStrategy;
+
+    for (const ContextItem& item : context.excluded_)
+    {
+        if (item.exclusionCategory.empty())
+            continue;
+
+        ExclusionStatistics& statistics = byStrategy[item.exclusionCategory];
+        statistics.strategy = item.exclusionCategory;
+        statistics.applied = true;
+        ++statistics.excludedRecords;
+        statistics.excludedEstimatedTokens += item.estimatedTokens;
+    }
+
+    for (const auto& pair : byStrategy)
+        exclusionStatistics.push_back(pair.second);
+
+    std::sort(exclusionStatistics.begin(), exclusionStatistics.end(),
+              [](const ExclusionStatistics& left, const ExclusionStatistics& right)
+              { return left.strategy < right.strategy; });
+
+    result.exclusionStatistics = std::move(exclusionStatistics);
+
     // Stable: synthetic items share a sequence position (every TODO is -2), so
     // their established relative order must survive every re-sort, or the
     // provider-facing prefix changes and prompt caches are invalidated.
@@ -756,6 +1354,10 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
     context.consumedEstimatedTokens_ = consumed;
     context.tokenEstimated_ = TokenEstimator::countingIsEstimate;
     context.setExcludedCategories(std::move(categories));
+    // The projection carries its own per-strategy exclusion accounting, so the
+    // operator-facing report describes what this construction actually excluded.
+    // The accounting is copied rather than moved: the build result reports it too.
+    context.setExclusionStatistics(result.exclusionStatistics);
 
     result.succeeded = true;
     result.context = std::move(context);
@@ -768,7 +1370,8 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
                                           const std::vector<session::SessionRecord>& newRecords,
                                           const ContextBudget& budget,
                                           const std::unordered_set<std::string>&
-                                              requiredDeliveryIds)
+                                              requiredDeliveryIds,
+                                          const ContextSelectionPolicy& policy)
 {
     ContextBuildResult result;
 
@@ -776,6 +1379,8 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
 
     context.sessionId_ = sessionId;
     context.budget_ = budget;
+    // The projection states the policy it was actually maintained under.
+    context.setPolicyIdentity(active.policyIdentity());
     context.builtAt_ = std::chrono::system_clock::now();
 
     std::unordered_set<std::string> knownIds;
@@ -841,6 +1446,138 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
         appended.push_back(std::move(item));
 
     }
+    // Incremental maintenance applies the same exclusion policies a full
+    // construction applies, so the active context does not accumulate
+    // known-redundant records that a rebuild would exclude. Excluding an appended
+    // record never alters the existing provider-facing prefix, so provider cache
+    // retention is preserved: the prefix is already emitted and is never rewritten.
+    std::unordered_set<std::string> retainedResultInvocations;
+    std::unordered_set<std::string> retainedFingerprints;
+
+    for (const ContextItem& item : context.items_)
+    {
+        if (item.kind != session::recordToolResult)
+            continue;
+        if (!item.parentId.empty())
+            retainedResultInvocations.insert(item.parentId);
+        retainedFingerprints.insert(contentFingerprint(item.content));
+    }
+
+    std::unordered_map<std::string, std::size_t> appendedPositionByInvocationId;
+    std::unordered_map<std::string, std::size_t> resultForAppended;
+
+    for (std::size_t position = 0; position < appended.size(); ++position)
+    {
+        if (appended[position].kind == session::recordToolInvocation)
+            appendedPositionByInvocationId[appended[position].recordId] = position;
+        else if (appended[position].kind == session::recordToolResult &&
+                 !appended[position].parentId.empty())
+            resultForAppended[appended[position].parentId] = position;
+    }
+
+    std::vector<bool> dropped(appended.size(), false);
+    std::vector<std::string> droppedCategory(appended.size());
+    std::vector<std::string> droppedReason(appended.size());
+
+    for (std::size_t position = 0; position < appended.size(); ++position)
+    {
+        const ContextItem& item = appended[position];
+
+        if (item.kind != session::recordToolResult || !policy.excludeRedundantToolResults)
+            continue;
+
+        // A result whose invocation is already retained in the emitted prefix
+        // cannot be withdrawn without changing that prefix, so it is retained with
+        // it: correlation integrity outranks the exclusion.
+        if (!item.parentId.empty() &&
+            retainedResultInvocations.count(item.parentId) != 0)
+            continue;
+
+        const std::string fingerprint = contentFingerprint(item.content);
+
+        if (retainedFingerprints.count(fingerprint) != 0)
+        {
+            dropped[position] = true;
+            droppedCategory[position] = "redundant_tool_result";
+            droppedReason[position] =
+                "this result repeats content already retained in the active context";
+            continue;
+        }
+
+        retainedFingerprints.insert(fingerprint);
+    }
+
+    // An appended invocation whose correlated result is excluded is excluded with
+    // it, so the pair is never orphaned. Essential appended information is never
+    // excluded.
+    for (std::size_t position = 0; position < appended.size(); ++position)
+    {
+        const ContextItem& item = appended[position];
+
+        if (dropped[position] || item.kind != session::recordToolInvocation)
+            continue;
+
+        const auto found = resultForAppended.find(item.recordId);
+
+        // An invocation whose correlated result was excluded is excluded with it:
+        // the pair is never orphaned. An invocation with no correlated result in
+        // this batch stays unresolved, which is explicitly unresolved rather than
+        // fabricated, and is never excluded for a missing result.
+        if (found == resultForAppended.end() || !dropped[found->second])
+            continue;
+
+        // Essential information is never excluded: an outstanding delivery pair
+        // stays essential, and an essential invocation keeps its result with it.
+        if (requiredDeliveryIds.count(item.recordId) != 0 ||
+            requiredDeliveryIds.count(appended[found->second].recordId) != 0)
+            continue;
+
+        dropped[position] = true;
+        droppedCategory[position] = "redundant_tool_result";
+        droppedReason[position] =
+            "its correlated result was excluded; the pair is excluded together so"
+            " tool-call/result correlation stays intact";
+    }
+
+    std::vector<std::string> categoriesForExtension;
+    std::vector<ContextItem> retainedAppended;
+    std::map<std::string, ExclusionStatistics> exclusionByCategory;
+
+    for (std::size_t position = 0; position < appended.size(); ++position)
+    {
+        if (dropped[position])
+        {
+            ExclusionStatistics& statistics = exclusionByCategory[droppedCategory[position]];
+            statistics.strategy = droppedCategory[position];
+            statistics.applied = true;
+            ++statistics.excludedRecords;
+            statistics.excludedEstimatedTokens += appended[position].estimatedTokens;
+            // Excluded information keeps its category and reason provenance and
+            // remains accessible through the database; it is never silently dropped.
+            ContextItem excluded = appended[position];
+            excluded.origin = ItemOrigin::Excluded;
+            excluded.exclusionCategory = droppedCategory[position];
+            excluded.exclusionReason = droppedReason[position];
+            context.excluded_.push_back(std::move(excluded));
+            categoriesForExtension.push_back(droppedCategory[position]);
+            continue;
+        }
+
+        retainedAppended.push_back(appended[position]);
+    }
+
+    appended = std::move(retainedAppended);
+
+    std::vector<ExclusionStatistics> exclusionStatistics;
+
+    for (const auto& pair : exclusionByCategory)
+        exclusionStatistics.push_back(pair.second);
+
+    std::sort(exclusionStatistics.begin(), exclusionStatistics.end(),
+              [](const ExclusionStatistics& left, const ExclusionStatistics& right)
+              { return left.strategy < right.strategy; });
+
+    result.exclusionStatistics = std::move(exclusionStatistics);
 
     // The covered sequence advances to the observed authoritative position even
     // when ordinary overflow is excluded: excluded information remains
@@ -912,6 +1649,9 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
     std::int64_t consumed = context.consumedEstimatedTokens_;
 
     std::vector<std::string> categories = context.excludedCategories();
+    for (const std::string& category : categoriesForExtension)
+        if (std::find(categories.begin(), categories.end(), category) == categories.end())
+            categories.push_back(category);
 
     for (const size_t position : positions)
     {
@@ -944,6 +1684,10 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
     context.consumedEstimatedTokens_ = consumed;
     context.tokenEstimated_ = TokenEstimator::countingIsEstimate;
     context.setExcludedCategories(std::move(categories));
+    // The exclusion statistics of this maintenance replace the inherited ones: they
+    // report what this maintenance actually excluded, never a cumulative claim.
+    // Copied, not moved: the maintenance result reports the same accounting too.
+    context.setExclusionStatistics(result.exclusionStatistics);
 
     result.succeeded = true;
     result.context = std::move(context);
@@ -996,8 +1740,9 @@ CompactionDecision CompactionEvaluator::evaluate(const CompactionInputs& inputs)
 
     if (projected.has_value())
         budgetPressure = *projected > inputs.effectiveCeiling - inputs.generationReserve;
-    else if (inputs.effectiveCeiling > 0 &&
-             inputs.activeConsumedTokens * 10 >= inputs.effectiveCeiling * 9)
+    else if (inputs.effectiveCeiling > 0 && inputs.promotionPressurePercent > 0 &&
+             inputs.activeConsumedTokens * 100 >=
+             inputs.effectiveCeiling * inputs.promotionPressurePercent)
         budgetPressure = true;
 
     addFactor("budgetPressure", budgetPressure ? "yes" : "no", false);
@@ -1032,7 +1777,13 @@ CompactionDecision CompactionEvaluator::evaluate(const CompactionInputs& inputs)
         return decision;
     }
 
-    if (inputs.recentPromotionCount >= promotionChurnBound && !budgetPressure)
+    // The configured churn bound, exposed through alice.json rather than fixed.
+    const std::int64_t churnBound =
+        inputs.promotionChurnBound >= 0 ? inputs.promotionChurnBound
+            : promotionChurnBound;
+    addFactor("promotionPressurePercent", std::to_string(inputs.promotionPressurePercent), false);
+    addFactor("promotionChurnBound", std::to_string(churnBound), false);
+    if (inputs.recentPromotionCount >= churnBound && !budgetPressure)
     {
         decision.promote = false;
         decision.reasoning =
@@ -1129,6 +1880,52 @@ ContextSelectionPolicy ContextManager::policyForConstruction() const
     return policy_;
 }
 
+// Sets the selection policy every later construction applies. It is engine-owned
+// configuration; the browser is a control and presentation surface only.
+void ContextManager::setSelectionPolicy(const ContextSelectionPolicy& policy)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    policy_ = policy;
+}
+
+void ContextManager::setCandidateSelectionPolicy(const ContextSelectionPolicy& policy)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    candidateSelectionPolicy_ = policy;
+    candidateSelectionPolicyEstablished_ = true;
+}
+
+ContextSelectionPolicy ContextManager::candidateSelectionPolicy() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return candidateSelectionPolicyEstablished_ ? candidateSelectionPolicy_ : policy_;
+}
+
+bool ContextManager::candidateSelectionPolicyEstablished() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return candidateSelectionPolicyEstablished_;
+}
+
+// The policy a candidate construction applies. Absence of an experimental policy
+// leaves the configured policy standing, and that is stated rather than invented.
+ContextSelectionPolicy ContextManager::policyForCandidateConstruction() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return candidateSelectionPolicyEstablished_ ? candidateSelectionPolicy_ : policy_;
+}
+
+// Whether a committed record kind is model-facing information. Thinking, evidence
+// records and outcome events are never transmitted to the provider (the builder
+// skips them and extend() never appends them), so their commits cannot make a
+// candidate wrong and must not invalidate it. An unreported kind is treated as
+// model input: absence is absence, and the conservative reading is the safe one.
+bool isModelInputKind(const std::string& recordKind)
+{
+    return recordKind != session::recordThinking && recordKind != session::recordEvidence
+        && recordKind != session::recordEvent;
+}
+
 void ContextManager::observeNotifications()
 {
     if (changeDispatcher_ == nullptr)
@@ -1139,10 +1936,15 @@ void ContextManager::observeNotifications()
         notifications::SubscriptionInterest interest;
 
         interest.scopeName = scopeName_;
-    // The manager's own projection descriptions are not authoritative
-    // information changes: committing a projection description never
-    // invalidates a candidate. Authoritative committed information does.
-    interest.categories = { "session_records", "session_executions", "handoffs" };
+        // The manager's own projection descriptions are not authoritative
+        // information changes: committing a projection description never
+        // invalidates a candidate. Authoritative committed information does.
+        //
+        // Task records are subscribed because outstanding-task state is model input:
+        // a constructed projection carries synthetic outstanding-task items, so a
+        // task transition genuinely affects model input and must invalidate.
+        interest.categories = { "session_records", "session_executions", "handoffs",
+                              "session_todos" };
 
         std::string message;
 
@@ -1174,23 +1976,79 @@ void ContextManager::observeNotifications()
 
         for (auto& entry : sessions_)
             if (entry.second.candidate != nullptr)
-                entry.second.candidateStale = true;
+                markCandidateStale(entry.second);
 
         return;
     }
 
     observedNotificationCount_ += notifications.size();
 
-    // A notification says information changed. The manager does not interpret
-    // it as authoritative content; candidates that may no longer incorporate
-    // the committed information are marked stale, and the authoritative records
-    // are retrieved by the manager's own construction.
+    // A notification says information changed; the manager does not interpret it as
+    // authoritative content. Invalidating is now decided from the indication's
+    // declared committed-change identity, which the submitting producer reports:
+    //
+    //  - an indication whose record kind is one that is never transmitted to the
+    //    provider (thinking, evidence, outcome event) cannot make a candidate wrong,
+    //    so it does not invalidate at all. This is the blanket invalidation removed:
+    //    the live session committed 37 thinking, 272 evidence and 1,674 outcome-event
+    //    records, every one of which used to invalidate candidates.
+    //  - an indication attributed to one session invalidates only that session's
+    //    candidate, so a commit in an unrelated session never invalidates it.
+    //  - an indication whose kind is unestablished, or whose session identity is
+    //    genuinely unavailable, is reported as such and invalidates conservatively.
+    //    Nothing is attributed by guessing.
     std::lock_guard<std::mutex> lock(mutex_);
 
-    for (auto& entry : sessions_)
-        if (entry.second.candidate != nullptr)
-            entry.second.candidateStale = true;
+    for (const notifications::ChangeNotification& notification : notifications)
+    {
+        // A record kind that is never model input cannot affect the projection.
+        if (notification.hasRecordKind() && !isModelInputKind(notification.recordKind))
+            continue;
+
+        // Task state is model input: a constructed projection carries synthetic
+        // outstanding-task items. The session_todos indication is declared with the
+        // "todo" kind, which is model input, so this is the production path for
+        // TODO-driven invalidation and no separate API stands in for it.
+        if (!notification.hasSessionIdentity())
+        {
+            // Attribution is genuinely unavailable, so every candidate that may no
+            // longer incorporate the information is conservatively marked stale.
+            for (auto& entry : sessions_)
+                if (entry.second.candidate != nullptr)
+                    markCandidateStale(entry.second);
+            continue;
+        }
+
+        const auto found = sessions_.find(notification.sessionId);
+
+        if (found == sessions_.end())
+            continue;
+
+        if (found->second.candidate == nullptr)
+            continue;
+
+        markCandidateStale(found->second);
+    }
 }
+
+// Records that model input was committed for one session up to a sequence.
+// Session-specific and model-input-aware: only a candidate that does not
+// incorporate this sequence becomes stale.
+void ContextManager::noteModelInputCommitted(const std::string& sessionId, std::int64_t seq)
+{
+    if (sessionId.empty() || seq <= 0)
+        return;
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = sessions_.find(sessionId);
+    if (found == sessions_.end())
+        return;
+    SessionContextState& state = found->second;
+    if (state.candidate == nullptr)
+        return;
+    if (state.candidate->coveredSeq() < seq)
+        markCandidateStale(state);
+}
+
 
 void ContextManager::execute()
 {
@@ -1404,7 +2262,7 @@ void ContextManager::requireDeliveryResults(
                     [&required](const std::string& id) { return required.count(id) == 0; });
 
     if (changed && sessions_[sessionId].candidate != nullptr)
-        sessions_[sessionId].candidateStale = true;
+        markCandidateStale(sessions_[sessionId]);
 
     required.clear();
     required.insert(invocationIds.begin(), invocationIds.end());
@@ -1416,6 +2274,18 @@ void ContextManager::releasePending(const std::string& sessionId, std::uint64_t 
 
     if (found != pendingConstructions_.end() && found->second == pendingToken)
         pendingConstructions_.erase(found);
+}
+
+// Marks one session's candidate stale and counts the transition. Each transition
+// into staleness is one re-arm of automatic evaluation, so a construction cycle
+// does not oscillate into repeated evaluation. Requires mutex_ held.
+void ContextManager::markCandidateStale(SessionContextState& state)
+{
+    if (!state.candidateStale)
+    {
+        state.candidateStale = true;
+        ++state.candidateStalenessEpoch;
+    }
 }
 
 void ContextManager::reportConstructionSettled(const std::string& sessionId,
@@ -1432,6 +2302,29 @@ void ContextManager::reportProjectionFailure(const std::string& sessionId,
     std::lock_guard<std::mutex> lock(mutex_);
 
     sessions_[sessionId].lastProjectionFailure = message;
+}
+
+// Records the measured projection-persistence cost of one construction. It is
+// recorded on the projection that placement landed, so persistence time is never
+// folded into the construction cost measured during the build.
+void ContextManager::noteConstructionPersistenceCost(const std::string& sessionId,
+                                                     bool becameActive,
+                                                     std::int64_t persistenceMs)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = sessions_.find(sessionId);
+    if (found == sessions_.end())
+        return;
+    std::shared_ptr<InferenceContext> target =
+        becameActive ? found->second.active : found->second.candidate;
+    if (target == nullptr)
+        return;
+    ConstructionCost cost = target->constructionCost();
+    cost.persistenceMeasured = true;
+    cost.persistenceMs = persistenceMs;
+    cost.totalMeasured = true;
+    cost.totalMs = cost.compactionMs();
+    const_cast<InferenceContext*>(target.get())->setConstructionCost(cost);
 }
 
 namespace
@@ -1710,11 +2603,12 @@ ContextAccounting ContextManager::accounting(const std::string& sessionId, bool 
 
         for (const auto& pair : byCategory)
             accounting.categories.push_back(pair.second);
-
+        accounting.policyIdentity = context->policyIdentity();
+        accounting.exclusions = context->exclusionStatistics();
         std::sort(accounting.categories.begin(), accounting.categories.end(),
-                  [](const ContextCategoryAccounting& left, const ContextCategoryAccounting& right) {
-                      return left.category < right.category;
-                  });
+                  [](const ContextCategoryAccounting& left,
+                    const ContextCategoryAccounting& right)
+                  { return left.category < right.category; });
     }
 
     // Provider-measured anchoring and provider calibration: the last completed
@@ -1939,7 +2833,11 @@ CompactionDecision ContextManager::evaluateCompaction(const std::string& session
 
             inputs.recentPromotionCount = state.promotionCount;
             inputs.candidateConstructionCostMs =
-                state.candidate != nullptr ? state.candidate->constructionMs() : 0;
+                state.candidate != nullptr ? state.candidate->constructionCost().compactionMs() : 0;
+            inputs.constructionCostMeasured =
+                state.candidate != nullptr && state.candidate->constructionCost().totalMeasured;
+            inputs.promotionPressurePercent = policy_.promotionPressurePercent;
+            inputs.promotionChurnBound = policy_.promotionChurnBound;
         }
     }
 
@@ -2031,7 +2929,8 @@ bool ContextManager::incorporateConstruction(const std::string& sessionId,
                                              ConstructionPlacement placement,
                                              std::int64_t& revisionOut,
                                              std::string& projectionOwnerOut,
-                                             std::uint64_t pendingToken)
+                                             std::uint64_t pendingToken,
+                                             const ConstructionCost& cost)
 {
     projectionOwnerOut.clear();
 
@@ -2056,6 +2955,11 @@ bool ContextManager::incorporateConstruction(const std::string& sessionId,
     }
 
     InferenceContext context = result.context;
+    // The measured construction cost with its phases kept separate, and the
+    // persisted construction figure is the cost compaction economics charges for.
+    // A phase that did not occur stays unmeasured; nothing is estimated in place.
+    context.setConstructionCost(cost);
+    context.setConstructionMs(cost.compactionMs());
 
     std::int64_t previousRevision = state.lastIssuedRevision;
 
@@ -2101,8 +3005,9 @@ bool ContextManager::incorporateConstruction(const std::string& sessionId,
             context.constructionMs(),
             projectionOwnerOut);
     }
-
     ++state.rebuildCount;
+    ++state.exclusionActivityCount;
+
 
     if (placement == ConstructionPlacement::Promote)
     {
@@ -2345,6 +3250,11 @@ void ContextConstructionExecution::execute()
 
         case contextExecution::AWAIT_SOURCE:
         {
+            // The admission instant of the authoritative-source retrieval: the
+            // scheduling delay is measured from the construction request to this
+            // admission and is reported separately from retrieval and construction.
+            if (!admittedAt_.time_since_epoch().count())
+                admittedAt_ = std::chrono::steady_clock::now();
             // Own waiting and own timeout. The completion is observed, never
             // called back, and unrelated state machines are never obstructed.
             const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -2386,16 +3296,19 @@ void ContextConstructionExecution::execute()
                 }
             }
 
+            sourceCompletedAt_ = std::chrono::steady_clock::now();
             state = contextExecution::BUILD;
         }
 
         break;
-
         case contextExecution::BUILD:
         {
             // Deterministic construction over authoritative records. Excluded
             // information remains accessible through the database; nothing here
             // deletes or overwrites authoritative history.
+            if (!buildStartedAt_.time_since_epoch().count())
+                buildStartedAt_ = std::chrono::steady_clock::now();
+
             ContextBuildResult built;
 
             if (reconcileAfterSeq_ >= 0)
@@ -2412,14 +3325,17 @@ void ContextConstructionExecution::execute()
 
                 built = ContextBuilder::extend(sessionId_, *active,
                                               history_.outcome->records, budget_,
-                                              requiredDeliveryIds_);
+                                              requiredDeliveryIds_,
+                                              manager_.policyForConstruction());
             }
             else
             {
                 built = ContextBuilder::build(
                     sessionId_, source_.outcome->records, source_.outcome->todos,
-                    source_.outcome->handoffs, manager_.policyForConstruction(), budget_,
-                    !handoffId_.empty(), handoffId_, requiredDeliveryIds_);
+                    source_.outcome->handoffs,
+                    promote_ ? manager_.policyForConstruction()
+                             : manager_.policyForCandidateConstruction(),
+                    budget_, !handoffId_.empty(), handoffId_, requiredDeliveryIds_);
             }
 
             const ConstructionPlacement placement =
@@ -2427,15 +3343,38 @@ void ContextConstructionExecution::execute()
                     : (promote_ ? ConstructionPlacement::Promote
                                 : ConstructionPlacement::Candidate);
 
+            // The measured construction cost, with its phases kept separate.
+            // Scheduling delay, retrieval, deterministic construction and
+            // persistence are each measured or reported as unmeasured; no phase is
+            // conflated with another and none is estimated in place.
+            ConstructionCost cost;
+            cost.scheduleMeasured = admittedAt_.time_since_epoch().count() != 0;
+            cost.scheduleMs = admittedAt_.time_since_epoch().count() != 0
+                ? elapsedMillis(startedAt_, admittedAt_) : 0;
+            cost.retrievalMeasured =
+                admittedAt_.time_since_epoch().count() != 0 &&
+                sourceCompletedAt_.time_since_epoch().count() != 0;
+            cost.retrievalMs = cost.retrievalMeasured
+                ? elapsedMillis(admittedAt_, sourceCompletedAt_) : 0;
+            cost.buildMeasured = buildStartedAt_.time_since_epoch().count() != 0;
+            cost.buildMs = cost.buildMeasured
+                ? elapsedMillis(buildStartedAt_, std::chrono::steady_clock::now()) : 0;
+            cost.totalMeasured = cost.buildMeasured || cost.retrievalMeasured;
+            cost.totalMs = cost.compactionMs();
+
             becameActive_ = manager_.incorporateConstruction(sessionId_, built, placement,
-                                                             builtRevision_, projectionOwner_,
-                                                             pendingToken_);
+                                                              builtRevision_,
+                                                              projectionOwner_, pendingToken_,
+                                                              cost);
 
             if (!built.succeeded)
                 failureMessage_ = built.failure.message.empty() ? built.message : built.failure.message;
 
             if (built.succeeded && !projectionOwner_.empty())
+            {
+                projectionSubmittedAt_ = std::chrono::steady_clock::now();
                 state = contextExecution::AWAIT_PROJECTION;
+            }
             else
                 state = contextExecution::SETTLE;
         }
@@ -2461,6 +3400,13 @@ void ContextConstructionExecution::execute()
             else
             {
                 projectionConfirmed_ = true;
+                // The persistence cost is measured separately from the
+                // construction cost: it is observed only after this completion.
+                if (projectionSubmittedAt_.time_since_epoch().count())
+                    manager_.noteConstructionPersistenceCost(
+                        sessionId_, becameActive_,
+                        elapsedMillis(projectionSubmittedAt_,
+                                      std::chrono::steady_clock::now()));
             }
 
             state = contextExecution::SETTLE;

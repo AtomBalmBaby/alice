@@ -83,7 +83,21 @@ enum class ChangeNature
 // is zero otherwise: recordId 0 means "information in this category changed,
 // with no single record identity reported". A consumer that needs identities
 // discovers them through its own relevance query rather than from the
-// notification. Nothing else about the record is carried.
+// notification.
+//
+// Committed-change identity (operator-authorized extension): a submitting
+// producer may declare which session and which record kind its own transaction
+// commits, because it knows those facts at the commit context. SQLite's own
+// update hook reports only database, table, row identity and operation — it
+// reports no column values — so identity cannot come from the hook. Declaring it
+// at submission is what lets an indication be attributed to one session and to
+// one record kind, which is what session-specific, model-input-aware
+// invalidation requires.
+//
+// Absence stays absence: an indication whose producer declared no identity
+// carries an empty session identity and an empty record kind. That is reported as
+// genuinely unavailable, never inferred, and a consumer reading it falls back to
+// its conservative interpretation. No database record contents are carried.
 struct ChangeNotification
 {
     // The named database scope whose information changed.
@@ -102,7 +116,19 @@ struct ChangeNotification
     // restart.
     std::uint64_t sequence = 0;
 
+    // The session whose information changed, when the submitting producer declared
+    // it. Empty when the producer declared none: absence is absence and is never
+    // inferred from the row identity or the category.
+    std::string sessionId;
+
+    // The record kind that changed within the category, when the producer declared
+    // it. Empty when none was declared. A consumer uses it to decide whether the
+    // change can affect model-facing information at all.
+    std::string recordKind;
+
     bool hasRecordIdentity() const;
+    bool hasSessionIdentity() const;
+    bool hasRecordKind() const;
 
     // Bounded diagnostic rendering. Contains no database contents.
     std::string describe() const;

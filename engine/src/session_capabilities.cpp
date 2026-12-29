@@ -33,6 +33,12 @@ constexpr std::size_t historyWindowSerializedBudget =
 // The number of records one window asks the store for. Larger histories are reached
 // by successive windows, not by a bigger single response.
 constexpr std::int64_t historyWindowRecords = 256;
+std::int64_t currentEpochMillis()
+{
+    return static_cast<std::int64_t>
+        (std::chrono::duration_cast<std::chrono::milliseconds>
+          (std::chrono::system_clock::now().time_since_epoch()).count());
+}
 
 std::atomic<std::int64_t> generatedIdentityCounter{ 0 };
 
@@ -95,6 +101,11 @@ protocol::Value buildCommanderValue(const commander::CommanderStatus& status)
     value.setMember("autoContinuePersisted", protocol::Value::boolean(status.autoContinuePersisted));
     value.setMember("missionComplete", protocol::Value::boolean(status.missionComplete));
     value.setMember("awaitingOperator", protocol::Value::boolean(status.awaitingOperator));
+    value.setMember("dispositionSupersedeSeq", protocol::Value::integer(status.dispositionSupersedeSeq));
+    value.setMember("dispositionSupersessionLoaded", protocol::Value::boolean(status.dispositionSupersessionLoaded));
+    value.setMember("dispositionSupersessionPersisted", protocol::Value::boolean(status.dispositionSupersessionPersisted));
+    if (!status.dispositionSupersessionError.empty())
+        value.setMember("dispositionSupersessionError", protocol::Value::text(status.dispositionSupersessionError));
     value.setMember("lastTerminationCondition", protocol::Value::text(status.lastTerminationCondition));
     value.setMember("lastDisposition", protocol::Value::text(status.lastDisposition));
     value.setMember("lastDecision", protocol::Value::text(status.lastDecision));
@@ -131,6 +142,56 @@ protocol::Value buildCommanderValue(const commander::CommanderStatus& status)
 
     value.setMember("records", std::move(records));
 
+    return value;
+}
+
+// Per-strategy exclusion accounting rendered for the operator interface. Each
+// strategy's excluded records and estimated token savings are reported separately,
+// so a combination of strategies is never double-counted. Savings are estimates,
+// never measured, and that is stated.
+protocol::Value exclusionStatisticsValue(const std::vector<context::ExclusionStatistics>& exclusions)
+{
+    protocol::Value array = protocol::Value::array(std::vector<protocol::Value>());
+    for (const context::ExclusionStatistics& statistics : exclusions)
+    {
+        protocol::Value entry = protocol::Value::object();
+        entry.setMember("strategy", protocol::Value::text(statistics.strategy));
+        entry.setMember("applied", protocol::Value::boolean(statistics.applied));
+        entry.setMember("excludedRecords", protocol::Value::integer(statistics.excludedRecords));
+        entry.setMember("savedEstimatedTokens", protocol::Value::integer(statistics.excludedEstimatedTokens));
+        entry.setMember("measured", protocol::Value::boolean(false));
+        array.push(std::move(entry));
+    }
+    return array;
+}
+
+// The measured construction cost with its phases kept separate. A phase that did
+// not occur is reported as unmeasured, never estimated in its place. Absence of a
+// projection is reported as absence, and a projection whose cost was never
+// measured is reported as unmeasured rather than as an established measurement.
+protocol::Value constructionCostValue(const std::shared_ptr<const context::InferenceContext> projection)
+{
+    protocol::Value value = protocol::Value::object();
+    if (projection == nullptr)
+    {
+        value.setMember("established", protocol::Value::boolean(false));
+        return value;
+    }
+    const context::ConstructionCost& cost = projection->constructionCost();
+    // "established" reports that a cost was actually measured, not merely that a
+    // projection exists: an unmeasured cost is never presented as a measurement.
+    value.setMember("established", protocol::Value::boolean(cost.totalMeasured));
+    value.setMember("scheduleMeasured", protocol::Value::boolean(cost.scheduleMeasured));
+    value.setMember("scheduleMs", protocol::Value::integer(cost.scheduleMs));
+    value.setMember("retrievalMeasured", protocol::Value::boolean(cost.retrievalMeasured));
+    value.setMember("retrievalMs", protocol::Value::integer(cost.retrievalMs));
+    value.setMember("buildMeasured", protocol::Value::boolean(cost.buildMeasured));
+    value.setMember("buildMs", protocol::Value::integer(cost.buildMs));
+    value.setMember("persistenceMeasured", protocol::Value::boolean(cost.persistenceMeasured));
+    value.setMember("persistenceMs", protocol::Value::integer(cost.persistenceMs));
+    value.setMember("totalMeasured", protocol::Value::boolean(cost.totalMeasured));
+    value.setMember("totalMs", protocol::Value::integer(cost.totalMs));
+    value.setMember("compactionMs", protocol::Value::integer(cost.compactionMs()));
     return value;
 }
 
@@ -1684,6 +1745,56 @@ std::shared_ptr<StateMachine> NativeSessionCapability::beginStartupRestoration()
     });
 }
 
+// The failure class actually determined from the provider's own reported message.
+// A determined permanent failure is reported as permanent; otherwise it is
+// undetermined. Nothing is inferred from a single failed attempt.
+std::string classifyDiscoveryFailure(const std::string& message)
+{
+    if (message.find("404") != std::string::npos ||
+        message.find("not found") != std::string::npos ||
+        message.find("unsupported") != std::string::npos)
+        return "permanent";
+    if (message.find("timeout") != std::string::npos ||
+        message.find("timed out") != std::string::npos ||
+        message.find("connection") != std::string::npos ||
+        message.find("not available") != std::string::npos ||
+        message.find("500") != std::string::npos ||
+        message.find("502") != std::string::npos ||
+        message.find("503") != std::string::npos)
+        return "transient";
+    return "undetermined";
+}
+
+// Re-probe a failed provider discovery with bounded attempts and increasing
+// backoff. A determined permanent failure is never retried; the bounded retry
+// exists so a transient startup failure does not stand as a permanent negative
+// report while the same provider serves inference successfully.
+void NativeSessionCapability::reProbeProviderReadiness(const std::string& provider)
+{
+    if (provider.empty())
+        return;
+    constexpr std::size_t maximumAttempts = 3;
+    const std::int64_t backoffMillis[] = { 2000, 5000, 10000 };
+    bool eligible = false;
+    {
+        std::lock_guard<std::mutex> lock(readinessMutex_);
+        const auto found = readiness_.find(provider);
+        if (found == readiness_.end())
+            return;
+        const ProviderReadiness& readiness = found->second;
+        if (readiness.discovery != "failed")
+            return;
+        if (readiness.failureClass == "permanent")
+            return;
+        if (readiness.attemptCount >= maximumAttempts)
+            return;
+        const std::size_t index = readiness.attemptCount < 3 ? readiness.attemptCount : 2;
+        eligible = currentEpochMillis() - readiness.lastAttemptAtMs >= backoffMillis[index];
+    }
+    if (!eligible)
+        return;
+    ensureProviderReadiness(provider);
+}
 void NativeSessionCapability::ensureProviderReadiness(const std::string& provider)
 {
     if (provider.empty())
@@ -1699,8 +1810,10 @@ void NativeSessionCapability::ensureProviderReadiness(const std::string& provide
 
         const auto found = readiness_.find(provider);
 
-        // Discovery is requested once per provider; a failed discovery is
-        // retried when the selection is established or changed again.
+        // Discovery is requested once per provider. A failed discovery is
+        // re-probed on a status query with bounded backoff, so a transient
+        // startup failure never stands as a permanent negative report while the
+        // same provider actually serves inference.
         if (found != readiness_.end() && found->second.discovery != "failed")
             return;
 
@@ -1708,6 +1821,8 @@ void NativeSessionCapability::ensureProviderReadiness(const std::string& provide
         readiness.discovery = "pending";
         readiness.message = "model discovery requested by the engine";
         readiness.models.clear();
+        readiness.attemptCount += 1;
+        readiness.lastAttemptAtMs = currentEpochMillis();
         requester = discoveryRequester_;
     }
 
@@ -1720,7 +1835,8 @@ void NativeSessionCapability::ensureProviderReadiness(const std::string& provide
                 ProviderReadiness& readiness = readiness_[provider];
                 readiness.discovery = succeeded ? "succeeded" : "failed";
                 readiness.message = message;
-                readiness.models = models;
+        readiness.models = models;
+        readiness.failureClass = succeeded ? std::string() : classifyDiscoveryFailure(message);
             }
 
             // Every session observing this provider re-reports its readiness.
@@ -1741,6 +1857,9 @@ void NativeSessionCapability::ensureProviderReadiness(const std::string& provide
         ProviderReadiness& readiness = readiness_[provider];
         readiness.discovery = "failed";
         readiness.message = "model discovery could not be requested for provider " + provider;
+        readiness.failureClass = "undetermined";
+        readiness.attemptCount += 1;
+        readiness.lastAttemptAtMs = currentEpochMillis();
     }
 }
 
@@ -2059,6 +2178,32 @@ const protocol::CapabilityDeclaration& NativeSessionCapability::declaration() co
                        "last optimization decision.",
             "session_context",
             { parameter("sessionId", "string", "The target session. Defaults to the session you are executing in; supply an explicit identity only for an intentional cross-session operation.", false, false) }));
+        declaration.operations.push_back(operation(
+            "context.policy", "Read or set the engine-owned context selection policy. Its absence "
+                        "reports the active and candidate policy identities, the mutually exclusive "
+                        "source retention mode actually in effect, the independently composable "
+                        "exclusion strategies, the promotion pressure and churn bounds, and whether "
+                        "an experimental candidate policy is established. Its presence sets the "
+                        "experimental candidate policy only: it triggers candidate recalculation and "
+                        "never alters the active projection and never implicitly promotes a "
+                        "candidate. All accounting and policy evaluation remain engine-owned; the "
+                        "browser is a control and presentation surface only.",
+            "session_context_policy",
+            {
+                parameter("sessionId", "string", "The target session. Defaults to the session you are executing in; supply an explicit identity only for an intentional cross-session operation.", false, false),
+                parameter("sourceRetentionMode", "string", "One of retain-historical, retain-oldest, consolidate-overlapping, replace-superseded. Sets the experimental candidate policy when present.", false, false),
+                parameter("recentInteractionRecords", "integer", "The recent interaction window. Sets the experimental candidate policy when present.", false, false),
+                parameter("excludeSupersededFileReads", "boolean", "Range-aware superseded source-read exclusion. Sets the experimental candidate policy when present.", false, false),
+                parameter("excludeRedundantToolResults", "boolean", "Duplicate tool-result exclusion. Sets the experimental candidate policy when present.", false, false),
+                parameter("excludeRepeatedDirectoryListings", "boolean", "Repeated directory-listing exclusion. Sets the experimental candidate policy when present.", false, false),
+                parameter("excludeObsoleteDiagnostics", "boolean", "Obsolete diagnostic exclusion. Sets the experimental candidate policy when present.", false, false),
+                parameter("excludeSettledHistoricalReasoning", "boolean", "Settled historical reasoning exclusion. Sets the experimental candidate policy when present.", false, false),
+                parameter("excludeHistoricalSourceSnapshots", "boolean", "Historical source-snapshot exclusion. Sets the experimental candidate policy when present.", false, false),
+                parameter("excludeConsolidatedSourceRanges", "boolean", "Overlapping-range consolidation exclusion. Sets the experimental candidate policy when present.", false, false),
+                parameter("promotionPressurePercent", "integer", "The promotion pressure percent. Sets the experimental candidate policy when present.", false, false),
+                parameter("promotionChurnBound", "integer", "The promotion churn bound. Sets the experimental candidate policy when present.", false, false),
+                parameter("recalculate", "boolean", "Request candidate recalculation under the experimental policy.", false, true, protocol::Value::boolean(false))
+            }));
 
         declaration.operations.push_back(operation(
             "rebuild", "Reconstruct a working context from authoritative records under the "
@@ -3220,11 +3365,70 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
             value.setMember("candidateEvaluation", std::move(entry));
         }
 
+        // Active and candidate policy identities, per-strategy exclusion accounting
+        // and the measured construction cost. All accounting is engine-owned; the
+        // browser presents what the engine reports and computes nothing itself.
+        // Savings are estimates and are reported per strategy, so a combination is
+        // never double-counted.
+        {
+            const context::ContextSelectionPolicy configured = contextManager_->policyForConstruction();
+            const std::shared_ptr<context::InferenceContext> activeProjection =
+                contextManager_->activeContext(sessionId);
+            const std::shared_ptr<context::InferenceContext> candidateProjection =
+                contextManager_->candidateContext(sessionId);
+
+            protocol::Value policies = protocol::Value::object();
+            policies.setMember("configuredPolicyIdentity", protocol::Value::text(configured.identity()));
+            policies.setMember("activePolicyIdentity", protocol::Value::text(
+                activeProjection != nullptr ? activeProjection->policyIdentity() : std::string()));
+            policies.setMember("candidatePolicyIdentity", protocol::Value::text(
+                candidateProjection != nullptr ? candidateProjection->policyIdentity() : std::string()));
+            policies.setMember("sourceRetentionMode", protocol::Value::text(configured.sourceRetentionMode));
+            policies.setMember("recentInteractionRecords", protocol::Value::integer(configured.recentInteractionRecords));
+            policies.setMember("excludeSupersededFileReads", protocol::Value::boolean(configured.excludeSupersededFileReads));
+            policies.setMember("excludeRedundantToolResults", protocol::Value::boolean(configured.excludeRedundantToolResults));
+            policies.setMember("excludeRepeatedDirectoryListings", protocol::Value::boolean(configured.excludeRepeatedDirectoryListings));
+            policies.setMember("excludeObsoleteDiagnostics", protocol::Value::boolean(configured.excludeObsoleteDiagnostics));
+            policies.setMember("excludeSettledHistoricalReasoning", protocol::Value::boolean(configured.excludeSettledHistoricalReasoning));
+            policies.setMember("excludeHistoricalSourceSnapshots", protocol::Value::boolean(configured.excludeHistoricalSourceSnapshots));
+            policies.setMember("excludeConsolidatedSourceRanges", protocol::Value::boolean(configured.excludeConsolidatedSourceRanges));
+            policies.setMember("promotionPressurePercent", protocol::Value::integer(configured.promotionPressurePercent));
+            policies.setMember("promotionChurnBound", protocol::Value::integer(configured.promotionChurnBound));
+            policies.setMember("experimentalCandidatePolicyEstablished",
+                             protocol::Value::boolean(contextManager_->candidateSelectionPolicyEstablished()));
+
+            const context::ContextSelectionPolicy candidatePolicy =
+                contextManager_->candidateSelectionPolicy();
+            policies.setMember("candidateSourceRetentionMode",
+                             protocol::Value::text(candidatePolicy.sourceRetentionMode));
+            policies.setMember("candidatePolicyIdentity",
+                             protocol::Value::text(candidatePolicy.identity()));
+
+            const context::ContextAccounting activeAccounting =
+                contextManager_->accounting(sessionId, false);
+            const context::ContextAccounting candidateAccounting =
+                contextManager_->accounting(sessionId, true);
+
+            policies.setMember("activeExclusions", exclusionStatisticsValue(activeAccounting.exclusions));
+            policies.setMember("candidateExclusions", exclusionStatisticsValue(candidateAccounting.exclusions));
+            policies.setMember("activeConstructionCost", constructionCostValue(activeProjection));
+            policies.setMember("candidateConstructionCost", constructionCostValue(candidateProjection));
+            policies.setMember("tokenCountingIsEstimate", protocol::Value::boolean(true));
+
+            value.setMember("selectionPolicy", std::move(policies));
+        }
+
         // The session's automatic context lifecycle and provider readiness,
         // when its loop is established.
         if (const std::shared_ptr<agent::AgentLoop> loop = tryAgentLoop(sessionId))
         {
             const agent::AgentStatus status = loop->status();
+            // A failed discovery is re-probed with bounded backoff when the
+            // operator queries status, so a transient startup failure never stands
+            // as a permanent negative report while the same provider serves
+            // inference. The re-probe is bounded and a determined permanent
+            // failure is reported as permanent rather than retried.
+            reProbeProviderReadiness(status.providerSelection.provider);
             protocol::Value lifecycle = protocol::Value::object();
             lifecycle.setMember("phase", protocol::Value::text(status.contextLifecycle.phase));
             lifecycle.setMember("reason", protocol::Value::text(status.contextLifecycle.reason));
@@ -3238,6 +3442,183 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
                             providerReadinessValue(status.providerSelection.provider,
                                                    status.providerSelection.model));
         }
+
+        outcome.result = std::move(value);
+
+        return outcome;
+    }
+
+    // The engine-owned context selection policy: read, or set the experimental
+    // candidate policy. Setting it never alters the active projection and never
+    // implicitly promotes a candidate; it triggers candidate recalculation only.
+    if (suffix == "context.policy")
+    {
+        std::string sessionId = stringArgument(request.arguments, "sessionId", std::string());
+
+        if (sessionId.empty())
+            sessionId = request.sessionId;
+
+        if (sessionId.empty())
+        {
+            ++refusedExecutionCount_;
+            return refuse(error, protocol::ProtocolFailure::InvalidArgument,
+                          "a session identity is required and no originating session was established",
+                          false, false);
+        }
+
+        if (contextManager_ == nullptr)
+        {
+            ++refusedExecutionCount_;
+            return refuse(error, protocol::ProtocolFailure::Internal,
+                          "context management is not established", false, true);
+        }
+
+        // A setting is read against the established experimental policy, or against
+        // the configured policy when none is established: absence is reported as
+        // absence and never invented as a setting.
+        context::ContextSelectionPolicy policy = contextManager_->candidateSelectionPolicy();
+        bool settingPresent = false;
+
+        if (request.arguments.member("sourceRetentionMode") != nullptr)
+        {
+            settingPresent = true;
+            if (!request.arguments.member("sourceRetentionMode")->asString(policy.sourceRetentionMode))
+            {
+                ++refusedExecutionCount_;
+                return refuse(error, protocol::ProtocolFailure::InvalidArgument,
+                              "sourceRetentionMode must be a string", false, false);
+            }
+        }
+
+        static const char* booleanSettings[] = {
+            "excludeSupersededFileReads", "excludeRedundantToolResults",
+            "excludeRepeatedDirectoryListings", "excludeObsoleteDiagnostics",
+            "excludeSettledHistoricalReasoning", "excludeHistoricalSourceSnapshots",
+            "excludeConsolidatedSourceRanges"
+        };
+
+        for (const char* name : booleanSettings)
+        {
+            const protocol::Value* member = request.arguments.member(name);
+
+            if (member == nullptr)
+                continue;
+
+            settingPresent = true;
+
+            bool value = false;
+
+            if (!member->asBoolean(value))
+            {
+                ++refusedExecutionCount_;
+                return refuse(error, protocol::ProtocolFailure::InvalidArgument,
+                              std::string(name) + " must be a boolean", false, false);
+            }
+
+            if (std::string(name) == "excludeSupersededFileReads")
+                policy.excludeSupersededFileReads = value;
+            else if (std::string(name) == "excludeRedundantToolResults")
+                policy.excludeRedundantToolResults = value;
+            else if (std::string(name) == "excludeRepeatedDirectoryListings")
+                policy.excludeRepeatedDirectoryListings = value;
+            else if (std::string(name) == "excludeObsoleteDiagnostics")
+                policy.excludeObsoleteDiagnostics = value;
+            else if (std::string(name) == "excludeSettledHistoricalReasoning")
+                policy.excludeSettledHistoricalReasoning = value;
+            else if (std::string(name) == "excludeHistoricalSourceSnapshots")
+                policy.excludeHistoricalSourceSnapshots = value;
+            else
+                policy.excludeConsolidatedSourceRanges = value;
+        }
+
+        for (const char* name : { "recentInteractionRecords", "promotionPressurePercent",
+                                 "promotionChurnBound" })
+        {
+            const protocol::Value* member = request.arguments.member(name);
+
+            if (member == nullptr)
+                continue;
+
+            settingPresent = true;
+
+            std::int64_t integer = 0;
+
+            if (!member->asInteger(integer))
+            {
+                ++refusedExecutionCount_;
+                return refuse(error, protocol::ProtocolFailure::InvalidArgument,
+                              std::string(name) + " must be an integer", false, false);
+            }
+
+            if (std::string(name) == "recentInteractionRecords")
+                policy.recentInteractionRecords = integer;
+            else if (std::string(name) == "promotionPressurePercent")
+                policy.promotionPressurePercent = integer;
+            else
+                policy.promotionChurnBound = integer;
+        }
+
+        protocol::InvocationOutcome outcome;
+        outcome.succeeded = true;
+        outcome.resultType = "session_context_policy";
+
+        protocol::Value value = protocol::Value::object();
+        value.setMember("sessionId", protocol::Value::text(sessionId));
+        value.setMember("settingPresent", protocol::Value::boolean(settingPresent));
+
+        // A policy that cannot apply is refused with its real reason; it is never
+        // silently accommodated by a default.
+        if (settingPresent)
+        {
+            std::string policyMessage;
+
+            if (!policy.validate(policyMessage))
+            {
+                ++refusedExecutionCount_;
+                return refuse(error, protocol::ProtocolFailure::InvalidArgument,
+                              policyMessage, false, false);
+            }
+
+            contextManager_->setCandidateSelectionPolicy(policy);
+        }
+
+        // Automatic candidate recalculation when the policy changes. It constructs a
+        // candidate only: the active projection is untouched and no promotion is
+        // performed. The safe-boundary promotion control is a separate decision.
+        bool recalculationRequested = false;
+
+        if (const protocol::Value* member = request.arguments.member("recalculate"))
+        {
+            member->asBoolean(recalculationRequested);
+        }
+
+        value.setMember("recalculationRequested", protocol::Value::boolean(recalculationRequested));
+
+        if (settingPresent && recalculationRequested)
+        {
+            const context::ContextBudget budget = contextManager_->budgetFor(sessionId, std::string());
+            const bool requested = contextManager_->requestConstruction(sessionId, budget, false,
+                                                                      nullptr, "context-policy-recalculation");
+            value.setMember("recalculationRequested", protocol::Value::boolean(requested));
+            value.setMember("recalculationAccepted", protocol::Value::boolean(requested));
+
+            if (!requested)
+                value.setMember("recalculationRefusal", protocol::Value::text(
+                    "a candidate construction for this session is already in progress"));
+        }
+
+        value.setMember("activePolicyIdentity", protocol::Value::text(
+            contextManager_->activeContext(sessionId) != nullptr
+                ? contextManager_->activeContext(sessionId)->policyIdentity() : std::string()));
+        value.setMember("candidatePolicyIdentity", protocol::Value::text(policy.identity()));
+        value.setMember("configuredPolicyIdentity", protocol::Value::text(
+            contextManager_->policyForConstruction().identity()));
+        value.setMember("sourceRetentionMode", protocol::Value::text(policy.sourceRetentionMode));
+        value.setMember("experimentalCandidatePolicyEstablished",
+                         protocol::Value::boolean(settingPresent ||
+                             contextManager_->candidateSelectionPolicyEstablished()));
+        value.setMember("activeProjectionAltered", protocol::Value::boolean(false));
+        value.setMember("promoted", protocol::Value::boolean(false));
 
         outcome.result = std::move(value);
 

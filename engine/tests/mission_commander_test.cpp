@@ -1016,6 +1016,34 @@ struct CommanderFixture
         return submitted.outcome->records.size();
     }
 
+    // One durable session metadata value, read directly through the existing
+    // persistence boundary. This is an authoritative observation that never goes
+    // through the commander's own state, so it can establish whether the commander
+    // committed something even if that commander stopped making progress.
+    std::string readMetadata(const std::string& sessionId, const std::string& key)
+    {
+        const std::string owner = "test-meta-" + std::to_string(++observationCounter_);
+        auto submitted = store->getSessionMetadata(sessionId, key, owner);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10000);
+        CompletedOperation record;
+
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (scope->takeCompletedFor(owner, record) && record.id == submitted.handle)
+                break;
+
+            std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        if (record.status != OperationStatus::Succeeded || submitted.outcome == nullptr ||
+            !submitted.outcome->succeeded || !submitted.outcome->found)
+            return std::string();
+
+        return submitted.outcome->value;
+    }
+
     bool waitForRecordCount(const std::string& sessionId, const std::string& kind,
                             std::size_t expected, int timeoutMs)
     {
@@ -1514,6 +1542,105 @@ void checkAwaitOperator()
 
     require(!status.awaitingOperator, "the operator's direction ended awaiting-operator state");
     require(status.missionComplete, "the mission completed explicitly");
+
+    shutDown(fixture);
+    cleanup(root);
+}
+
+// An explicit operator Resume durably supersedes a standing await-operator
+// disposition without fabricating a chat message, and the commander keeps making
+// progress afterwards.
+//
+// This is a regression check for a synchronization defect, not a timing probe.
+// The resume observation used to acquire the commander's mutex and then call a
+// supersession routine that acquired the same non-recursive mutex again, blocking
+// that execution thread permanently. Every other observer of the commander then
+// blocked forever: the operator interface reading its status, and shutdown joining
+// its execution thread.
+//
+// Every assertion here is an authoritative observation — durable session metadata
+// and committed record counts — and none reads the commander's own state, so a
+// recurrence FAILS this check rather than hanging it.
+void checkOperatorResumeSupersession()
+{
+    std::cout << "commander-operator-resume-supersedes-durably\n";
+
+    const std::string root = scratchRoot("operator-resume");
+    cleanup(root);
+
+    FixtureHttpServer server;
+    std::string message;
+
+    require(server.start(message), "the fixture server started");
+
+    if (!server.start(message))
+        return;
+
+    server.pushScript(dispositionScript("call-await-1", "await_operator"));
+    server.pushScript(finalTextScript("Awaiting operator input."));
+    server.pushScript(finalTextScript("Continued after the operator resumed."));
+
+    CommanderFixture fixture;
+
+    require(fixture.assemble(server, root), "the fixture engine assembled");
+
+    const std::string sessionId = "m13-2-operator-resume";
+
+    require(fixture.createSession(sessionId), "the session was created");
+
+    fixture.makeConnection(sessionId);
+
+    std::shared_ptr<AgentLoop> loop = fixture.makeLoop(sessionId);
+    std::shared_ptr<MissionCommander> commander = fixture.makeCommander(sessionId, loop);
+
+    require(commander->setAutoContinue(true), "auto-continue was enabled");
+
+    require(loop->submitUserMessage("Begin, then wait for my input.",
+                                    "fixture-intent", "fixture-model"),
+            "the operator direction was submitted");
+
+    // The awaiting-operator standing is established before the resume.
+    const bool awaited = fixture.drive(
+        [&]
+        {
+            return commander->status().awaitingOperator;
+        }, 30000);
+
+    require(awaited, "the explicit await-operator disposition established the standing state");
+
+    require(fixture.readMetadata(sessionId, dispositionSupersessionKey).empty(),
+            "no supersession watermark exists before an operator Resume");
+
+    // An explicit operator Resume is a lifecycle action only: it commits no chat
+    // message and fabricates no operator direction.
+    loop->resume();
+
+    // The durable watermark is read directly from the authoritative session
+    // metadata, so this observation does not depend on the commander's own state.
+    const bool watermarkObserved = fixture.drive(
+        [&] { return !fixture.readMetadata(sessionId, dispositionSupersessionKey).empty(); },
+        20000);
+
+    require(watermarkObserved,
+            "the explicit operator Resume durably superseded the standing disposition");
+
+    const std::string watermark = fixture.readMetadata(sessionId, dispositionSupersessionKey);
+
+    require(!watermark.empty() && std::atoll(watermark.c_str()) > 0,
+            "the durable watermark is a positive committed sequence");
+
+    // The commander must keep making progress afterwards: supersession ends the
+    // standing awaiting-operator refusal, so automatic continuation becomes
+    // establishable again. If the commander's mutex were held permanently, no
+    // obligation would ever be committed and this assertion fails cleanly.
+    const bool progressed = fixture.waitForRecordCount(sessionId, recordMissionInstruction,
+                                                      1, 30000);
+
+    require(progressed, "the commander continues to make progress after an explicit operator Resume");
+
+    // No chat message was fabricated: the resume committed no user message.
+    require(fixture.countRecords(sessionId, recordUserMessage) == 1,
+            "the operator Resume fabricated no chat message");
 
     shutDown(fixture);
     cleanup(root);
@@ -3014,6 +3141,8 @@ int main(int argc, char** argv)
         checkAutoContinueDisabled();
     else if (check == "commander-operator-continue-pause")
         checkOperatorPauseStop();
+    else if (check == "commander-operator-resume-supersedes-durably")
+        checkOperatorResumeSupersession();
     else if (check == "commander-outstanding-request")
         checkOutstandingRequest();
     else if (check == "commander-repeated-termination")

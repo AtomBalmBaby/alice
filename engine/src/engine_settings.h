@@ -148,6 +148,56 @@ struct CandidateEvaluationSettings
                                CandidateEvaluationSettings& output, std::string& message);
 };
 
+// The engine-owned context selection policy (Mission 11 context optimization):
+// ~/.alice/alice.json "context.selection".
+//
+// This is extensible selection-policy configuration, not a second context
+// authority. It states which independently composable exclusion strategies apply,
+// which mutually exclusive source retention mode applies, and the promotion
+// pressure and churn bounds. Absent settings take the documented defaults and the
+// absence stands; a present value outside its documented bound is reported and
+// fails rather than being silently accommodated.
+//
+// The mutually exclusive source retention modes:
+//
+//  - retain-historical: retain every historical source acquisition exactly as
+//    committed and apply no supersession exclusion. Historical source is labelled
+//    historical and is never presented as current.
+//  - retain-oldest: retain the oldest acquisition of each canonical source identity
+//    and exclude a later acquisition whose retained range overlaps it. The
+//    retained oldest snapshot may describe an older source version, so it is
+//    labelled historical and never presented as current.
+//  - consolidate-overlapping (default): retain the smallest set of retained ranges
+//    whose union covers the same source lines. This is the design-sanctioned
+//    consolidation mechanism; the original records remain unchanged.
+//  - replace-superseded: retain only acquisitions observing the latest observed
+//    source version and exclude earlier-version acquisitions as historical
+//    snapshots. It never resolves the current source itself: source resolution
+//    remains an explicit, authorized model request, so no automatic refresh is
+//    performed and none is claimed.
+struct ContextSelectionSettings
+{
+    // The mutually exclusive source retention mode actually in effect.
+    std::string sourceRetentionMode = "consolidate-overlapping";
+
+    // Independently composable exclusion strategies.
+    std::int64_t recentInteractionRecords = 12;
+    bool excludeSupersededFileReads = true;
+    bool excludeRedundantToolResults = true;
+    bool excludeRepeatedDirectoryListings = true;
+    bool excludeObsoleteDiagnostics = true;
+    bool excludeSettledHistoricalReasoning = true;
+    bool excludeHistoricalSourceSnapshots = true;
+    bool excludeConsolidatedSourceRanges = true;
+
+    // Promotion pressure and churn bounds, exposed rather than fixed.
+    std::int64_t promotionPressurePercent = 90;
+    std::int64_t promotionChurnBound = 3;
+
+    bool loadFromConfiguration(const configuration::Configuration& configuration,
+                               ContextSelectionSettings& output, std::string& message);
+};
+
 // Explicit provider/model defaults for newly created sessions.
 // Empty provider means no default and no provider inference fallback.
 struct ProviderSelectionPolicy
@@ -183,6 +233,7 @@ struct StartupConfiguration
     SessionRestorationPolicy sessionRestoration;
 
     CandidateEvaluationSettings candidateEvaluation;
+    ContextSelectionSettings contextSelection;
 
     ProviderSelectionPolicy providerSelection;
 

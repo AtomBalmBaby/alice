@@ -114,6 +114,15 @@ constexpr const char* supervisorRole = "supervisor";
 
 // The record identity prefix of commander-established obligations.
 constexpr const char* obligationPrefix = "commander-";
+// The durable session metadata key carrying the sequence watermark at which an
+// explicit operator Resume superseded any standing mission disposition. The
+// watermark is durable, so a disposition committed at or below it is never
+// re-established as standing awaiting-operator state by a later history replay.
+// Absence of the key means no operator Resume has superseded anything: that is a
+
+// The durable session metadata key carrying the sequence watermark at which an
+// explicit operator Resume superseded any standing mission disposition.
+constexpr const char* dispositionSupersessionKey = "disposition_superseded_seq";
 
 // The corrective instruction the Mission Commander states to the model when
 // a tool-dispatch repetition intervention is observed: the model is stuck in
@@ -227,7 +236,17 @@ struct CommanderStatus
     bool missionComplete = false;
     bool awaitingOperator = false;
 
-    // The observed termination condition and the last model disposition.
+    // The sequence watermark at which an explicit operator Resume durably
+    // superseded a standing mission disposition. Zero when none was recorded.
+    std::int64_t dispositionSupersedeSeq = 0;
+
+    // Whether the durable supersession watermark was actually observed. False
+    // reports that it could not be observed; the absence is then reported as
+    // absence and never treated as supersession.
+    bool dispositionSupersessionLoaded = false;
+    bool dispositionSupersessionPersisted = true;
+    std::string dispositionSupersessionError;
+
     std::string lastTerminationCondition;
     std::string lastDisposition;
 
@@ -344,6 +363,13 @@ public:
     // through the same authoritative boundary; it never fabricates user
     // authorship.
     void requestOperatorContinuation();
+    // An explicit operator Resume. This is a lifecycle action only: it commits no
+    // chat message and fabricates no operator direction. It durably supersedes a
+    // standing await_operator disposition through a persisted sequence watermark,
+    // so the supersession survives an engine restart and a later history replay.
+    // A completed mission disposition is deliberately NOT superseded here:
+    // completion signifies the completion of an assignment and stands until the
+    // operator gives genuine new direction. Pause, stop and cancel are untouched.
 
     // Observation of a tool-dispatch repetition intervention occurrence. The
     // commander records the occurrence in its bounded diagnostic records,
@@ -445,7 +471,22 @@ private:
     // of the continuation obligation: no Auto-continue gating, no terminal
     // observation gating and no separate inference request.
     void settleCorrectiveInstructions();
-    void applyDisposition(const std::string& disposition, const std::string& reason);
+    void applyDisposition(const std::string& disposition, const std::string& reason,
+                          std::int64_t seq);
+    void loadDispositionSupersession();
+    void observeDispositionSupersessionCompletion();
+    // Applies the durable watermark immediately and persists it. It acquires
+    // mutex_ itself and must be called with that mutex NOT already held.
+    void commitDispositionSupersession(std::int64_t seq);
+    // The same supersession applied under an acquisition the caller already holds.
+    // mutex_ is not recursive: acquiring it twice on one thread blocks that thread
+    // permanently and every other observer of this commander then blocks forever.
+    // Requires mutex_ held.
+    void applyDispositionSupersession(std::int64_t seq);
+    // Observes the loop's explicit operator Resume count and applies durable
+    // supersession when it advances. Pause, stop and cancel never advance it.
+    // It acquires mutex_ exactly once per observation.
+    void observeOperatorResume();
     void addRecord(const CommanderRecord& record);
     void notify(const std::string& kind, const protocol::Value& detail) const;
     // Event-driven task observation: the commander subscribes to the existing
@@ -636,6 +677,26 @@ private:
     bool missionComplete_ = false;
     bool awaitingOperator_ = false;
     std::string lastDisposition_;
+    // The durable supersession watermark of an explicit operator Resume, and its
+    // observation/persistence state. Absence of a watermark is a resolved
+    // absence, never an unknown disposition state.
+    std::int64_t dispositionSupersedeSeq_ = 0;
+    bool dispositionSupersessionLoaded_ = false;
+    bool dispositionSupersessionPersisted_ = true;
+    std::string dispositionSupersessionError_;
+    session::Submitted<session::SessionMetadataOutcome> supersedeFetch_;
+    std::string supersedeFetchOwner_;
+    std::uint64_t supersedeFetchCount_ = 0;
+    bool supersedeFetchSubmitted_ = false;
+    session::Submitted<session::SessionMetadataOutcome> supersedePersist_;
+    std::string supersedePersistOwner_;
+    std::uint64_t supersedePersistCount_ = 0;
+    bool supersedePersistSubmitted_ = false;
+    // The sequence of the committed disposition this instance last interpreted,
+    // so a refusal reason states which disposition actually stands.
+    std::int64_t dispositionSeq_ = 0;
+    // The last operator Resume count observed from the loop.
+    std::int64_t observedOperatorResumeCount_ = 0;
 
     // Supervisory accounting. The counter is reset only when meaningful
     // progress is established, never merely because another inference request

@@ -913,7 +913,8 @@ private:
     template <typename Outcome>
     Submitted<Outcome> submitOperation(database::DatabaseOperation operation,
                                        const std::string& owner,
-                                       std::shared_ptr<Outcome>& outcome);
+                                       std::shared_ptr<Outcome>& outcome,
+                                       std::vector<database::CommitIdentity> identities = {});
 
     std::shared_ptr<database::DatabaseScope> scope_;
     notifications::ChangeDispatcher* changeNotifications_;

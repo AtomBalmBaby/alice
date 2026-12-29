@@ -202,7 +202,8 @@ const std::string& DatabaseScope::databasePath() const
 }
 
 bool DatabaseScope::submit(DatabaseOperation operation, std::uint64_t& handleId,
-                            SubmissionFailure& failure, const std::string& owner)
+                          SubmissionFailure& failure, const std::string& owner,
+                          std::vector<CommitIdentity> identities)
 {
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -221,7 +222,8 @@ bool DatabaseScope::submit(DatabaseOperation operation, std::uint64_t& handleId,
         }
 
         handleId = nextId_++;
-        queue_.push_back(QueuedOperation{ handleId, std::move(operation), owner });
+        queue_.push_back(QueuedOperation{ handleId, std::move(operation), owner,
+                                          std::move(identities) });
     }
 
     condition_.notify_one();
@@ -460,6 +462,52 @@ void DatabaseScope::publishStagedChanges()
     if (changeNotifications_ == nullptr)
         return;
 
+    // The committed-change identity this operation declared for one category.
+    //
+    // One transaction can commit several record kinds of the same category (an
+    // inference completion commits a response, its invocations, its thinking and
+    // its outcome event together). A single declared kind cannot express that,
+    // so the kind is attached only when the operation declared exactly one for the
+    // category. Otherwise the kind stays unestablished and the consumer reads it as
+    // genuinely unavailable and invalidates conservatively — which is correct for a
+    // transaction that also commits model input. The session identity is attached
+    // whenever declared, because one transaction commits one session.
+    auto declaredSession = [this](const std::string& category) -> std::string
+    {
+        for (const CommitIdentity& identity : activeIdentities_)
+            if (identity.category == category)
+                return identity.sessionId;
+        return std::string();
+    };
+
+    // The kind is attached only when exactly one was declared for the category.
+    auto declaredKind = [this](const std::string& category) -> std::string
+    {
+        std::string recordKind;
+        std::size_t declaredKinds = 0;
+
+        for (const CommitIdentity& identity : activeIdentities_)
+        {
+            if (identity.category != category)
+                continue;
+
+            recordKind = identity.recordKind;
+            ++declaredKinds;
+        }
+
+        return declaredKinds == 1 ? recordKind : std::string();
+    };
+
+    auto attachIdentity =
+        [&declaredSession, &declaredKind](notifications::ChangeNotification& notification,
+                                         const std::string& category)
+    {
+        notification.sessionId = declaredSession(category);
+        notification.recordKind = declaredKind(category);
+    };
+
+
+
     for (const auto& staged : stagedChanges_)
     {
         notifications::ChangeNotification notification;
@@ -467,6 +515,8 @@ void DatabaseScope::publishStagedChanges()
         notification.category = staged.category;
         notification.recordId = staged.recordId;
         notification.nature = staged.nature;
+
+        attachIdentity(notification, staged.category);
 
         changeNotifications_->publish(notification);
         ++publishedChangeCount_;
@@ -480,12 +530,18 @@ void DatabaseScope::publishStagedChanges()
         notification.recordId = 0;
         notification.nature = notifications::ChangeNature::Inserted;
 
+        // Overflow cannot enumerate the changes individually, so its indication
+        // carries no record identity. The declared session identity is still
+        // attributable because it belongs to this operation's own transaction.
+        attachIdentity(notification, category);
+
         changeNotifications_->publish(notification);
         ++publishedChangeCount_;
     }
 
     stagedChanges_.clear();
     overflowCategories_.clear();
+    activeIdentities_.clear();
 }
 
 void DatabaseScope::discardStagedChanges()
@@ -521,9 +577,11 @@ void DatabaseScope::runWorker()
             running_ = true;
             runningId_ = task.id;
 
-            // A commit indication belongs to one operation, so it is cleared
-            // whenever a new operation begins.
+            // A commit indication and its declared committed-change identities
+            // belong to one operation, so both are cleared whenever a new
+            // operation begins.
             commitAttempted_ = false;
+            activeIdentities_ = std::move(task.identities);
         }
 
         OperationResult result;
