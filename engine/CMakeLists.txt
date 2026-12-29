@@ -134,7 +134,14 @@ add_library(alice_engine_core
     src/persistent_shell.cpp
     src/execution_deadlines.cpp
     src/execution_monitor.cpp
-    src/native_capabilities.cpp
+    src/native_capability_primitives.cpp
+    src/native_source_edit_primitives.cpp
+    src/native_file_fingerprints.cpp
+    src/native_bash_capability.cpp
+    src/native_file_manipulation_capability.cpp
+    src/native_file_read_capability.cpp
+    src/native_git_capability.cpp
+    src/native_file_search_capability.cpp
     src/capability_composition.cpp
     src/engine_settings.cpp
     src/project_registry.cpp
@@ -717,7 +724,17 @@ endforeach()
 # files inside an isolated storage root. No substitute agentic loop, no directly
 # invoked tools standing in for model-generated invocations, and no manual forcing
 # of subsequent inference states.
-add_executable(engine_agent_loop_test tests/agent_loop_test.cpp)
+add_executable(engine_agent_loop_test
+    tests/agent_loop_test.cpp
+    tests/agent_loop_cycle_checks.cpp
+    tests/agent_loop_bash_checks.cpp
+    tests/agent_loop_routing_checks.cpp
+    tests/agent_loop_file_edit_checks.cpp
+    tests/agent_loop_repetition_checks.cpp
+    tests/agent_loop_rejected_tool_checks.cpp
+    tests/agent_loop_reasoning_budget_checks.cpp
+    tests/agent_loop_presentation_checks.cpp)
+target_include_directories(engine_agent_loop_test PRIVATE tests)
 target_link_libraries(engine_agent_loop_test PRIVATE alice_engine_core)
 
 set(AGENT_LOOP_CHECKS
