@@ -721,7 +721,18 @@ endforeach()
 # files inside an isolated storage root. No substitute agentic loop, no directly
 # invoked tools standing in for model-generated invocations, and no manual forcing
 # of subsequent inference states.
-add_executable(engine_agent_loop_test tests/agent_loop_test.cpp)
+add_executable(engine_agent_loop_test
+    tests/agent_loop_test.cpp
+    tests/agent_loop_core_test.cpp
+    tests/agent_loop_recovery_test.cpp
+    tests/agent_loop_context_test.cpp
+    tests/agent_loop_routing_test.cpp
+    tests/agent_loop_file_edit_test.cpp
+    tests/agent_loop_repetition_test.cpp
+    tests/agent_loop_rejected_test.cpp
+    tests/agent_loop_budget_test.cpp
+    tests/agent_loop_presentation_test.cpp
+    tests/agent_loop_delivery_test.cpp)
 target_link_libraries(engine_agent_loop_test PRIVATE alice_engine_core)
 
 set(AGENT_LOOP_CHECKS
