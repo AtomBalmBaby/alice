@@ -288,6 +288,9 @@ struct SourceReadObservation
     std::int64_t startLine = 0;
     std::int64_t endLine = 0;
     std::string fingerprint;
+    // True when this acquisition is a fresh acquisition committed to WAS by the
+    // replace-fresh process: the current source observation the candidate retains.
+    bool fresh = false;
 };
 
 // The retained line range as the committed presentation states it, in its
@@ -416,6 +419,26 @@ std::int64_t ContextBudget::effectiveInputCeiling() const
     return basis - generationReserveTokens - estimateMarginTokens;
 }
 
+std::int64_t ContextBudget::effectiveContentCeiling() const
+{
+    const std::int64_t ceiling = effectiveInputCeiling();
+
+    if (ceiling <= 0)
+        return 0;
+
+    // Projected consumption is (content + overhead) × scale. Keeping it within
+    // the admission ceiling bounds the selected content accordingly: the
+    // content may reach ceiling / scale − overhead. When no calibration stands
+    // the scale is 1 and the overhead is what the request encodes beside the
+    // selected content.
+    const double scale = admissionCalibrationScale > 0.0 ? admissionCalibrationScale : 1.0;
+
+    const std::int64_t projectedCeiling = static_cast<std::int64_t>(
+        std::floor(static_cast<double>(ceiling) / scale));
+
+    return projectedCeiling - requestOverheadTokens;
+}
+
 // ---------------------------------------------------------------------------
 // TokenEstimator
 // ---------------------------------------------------------------------------
@@ -444,7 +467,7 @@ bool ContextSelectionPolicy::validate(std::string& message) const
     if (!knownRetentionMode(sourceRetentionMode))
     {
         message = "the source retention mode must be one of retain-historical, "
-            "retain-oldest, consolidate-overlapping or replace-superseded";
+            "retain-oldest, consolidate-overlapping, replace-superseded or replace-fresh";
         return false;
     }
     if (promotionPressurePercent < 0 || promotionPressurePercent > 100)
@@ -463,7 +486,8 @@ bool ContextSelectionPolicy::validate(std::string& message) const
 bool ContextSelectionPolicy::knownRetentionMode(const std::string& mode)
 {
     return mode == "retain-historical" || mode == "retain-oldest" ||
-        mode == "consolidate-overlapping" || mode == "replace-superseded";
+        mode == "consolidate-overlapping" || mode == "replace-superseded" ||
+        mode == "replace-fresh";
 }
 
 // A stable identity of this policy. It states the configured policy exactly, so
@@ -903,6 +927,7 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         }
 
         observation.fingerprint = argumentMember(data, "content_hash");
+        observation.fresh = argumentMember(data, "fresh_acquisition") == "true";
         const std::string presentation = committedPresentation(item.payload);
 
         if (observation.fingerprint.empty())
@@ -936,6 +961,18 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         std::sort(pair.second.begin(), pair.second.end(),
                   [](const SourceReadObservation& left, const SourceReadObservation& right)
                   { return left.seq < right.seq; });
+
+    // The greatest committed sequence of a fresh acquisition per canonical
+    // source: the fresh evidence the replace-fresh candidate retains.
+    std::unordered_map<std::string, std::int64_t> freshSeqByPath;
+
+    for (const auto& pair : readResultByInvocationId)
+        if (pair.second.fresh && !pair.second.path.empty())
+        {
+            const auto fresh = freshSeqByPath.find(pair.second.path);
+            if (fresh == freshSeqByPath.end() || fresh->second < pair.second.seq)
+                freshSeqByPath[pair.second.path] = pair.second.seq;
+        }
 
     // The recent interaction window and the current direction.
     const std::int64_t windowSize = policy.recentInteractionRecords;
@@ -1058,69 +1095,92 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
                     readResultByInvocationId.count(item.recordId) != 0
                         ? readResultByInvocationId[item.recordId] : request->second;
 
-                const auto found = readsByPath.find(observation.path);
-
-                if (found != readsByPath.end())
+                // replace-fresh is genuinely distinct from every historical
+                // exclusion strategy: it does not re-select among committed
+                // acquisitions — a fresh acquisition committed to WAS replaces the
+                // historical acquisitions of this source. Every earlier acquisition
+                // is excluded as replaced by the fresh evidence; the fresh
+                // acquisition itself is retained. The modes are mutually exclusive,
+                // so this branch decides instead of the historical chain.
+                if (policy.sourceRetentionMode == "replace-fresh" && !observation.fresh)
                 {
-                    const std::vector<SourceReadObservation>& observations = found->second;
+                    const auto fresh = freshSeqByPath.find(observation.path);
 
-                    // A different observed source version makes the earlier
-                    // acquisition a historical snapshot. It is excluded as
-                    // historical information and is never presented as current
-                    // source; the replacement fingerprint is never disclosed here.
-                    if (policy.excludeHistoricalSourceSnapshots &&
-                        observedDifferentSourceVersion(observations, observation))
+                    if (fresh != freshSeqByPath.end() && fresh->second > observation.seq)
                     {
-                        category = "historical_source_snapshot";
-                        reason = "a later acquisition observed a different source"
-                            " version; this snapshot is historical information and is"
-                            " not current source";
+                        category = "replaced_by_fresh_acquisition";
+                        reason = "a fresh acquisition of this source was committed to"
+                            " WAS and replaces this historical acquisition; the fresh"
+                            " evidence is the current source observation";
                     }
-                    // Overlapping-range consolidation: the smallest set of retained
-                    // ranges whose union covers the same source lines. An
-                    // acquisition fully covered by another retained acquisition of
-                    // the same identity is excluded without duplicate bytes; the
-                    // original records remain unchanged.
-                    else if (policy.excludeConsolidatedSourceRanges &&
-                             policy.sourceRetentionMode == "consolidate-overlapping" &&
-                             coveredByRetainedRange(observations, observation))
+                }
+
+                if (category.empty())
+                {
+                    const auto found = readsByPath.find(observation.path);
+
+                    if (found != readsByPath.end())
                     {
-                        category = "consolidated_source_range";
-                        reason = "another retained acquisition of the same source"
-                            " covers this retained range; it is excluded without"
-                            " duplicate bytes and the original records remain"
-                            " unchanged";
-                    }
-                    // Range-aware supersession, decided by the retention mode.
-                    else if (policy.excludeSupersededFileReads
-                             && policy.sourceRetentionMode == "retain-oldest"
-                             && overlappedByEarlierRange(observations, observation))
-                    {
-                        category = "later_overlapping_source_read";
-                        reason = "an earlier retained acquisition of the same source"
-                            " overlaps this range and is retained instead; the"
-                            " retained snapshot may describe an older source version"
-                            " and is never presented as current";
-                    }
-                    else if (policy.excludeSupersededFileReads
-                             && policy.sourceRetentionMode == "replace-superseded"
-                             && observedDifferentSourceVersion(observations, observation))
-                    {
-                        category = "superseded_source_version";
-                        reason = "a later acquisition observed a later source version"
-                            " of this source; this acquisition is superseded and its"
-                            " replacement fingerprint is never disclosed here";
-                    }
-                    // Range coverage supersession. It applies only under the default
-                    // consolidation mode: the modes are mutually exclusive, so a mode
-                    // that has already decided retains its own acquisition instead.
-                    else if (policy.excludeSupersededFileReads
-                             && policy.sourceRetentionMode == "consolidate-overlapping"
-                             && isSupersededRead(observations, observation))
-                    {
-                        category = "superseded_file_read";
-                        reason = "a later acquisition covering this retained range"
-                            " supersedes it";
+                        const std::vector<SourceReadObservation>& observations = found->second;
+
+                        // A different observed source version makes the earlier
+                        // acquisition a historical snapshot. It is excluded as
+                        // historical information and is never presented as current
+                        // source; the replacement fingerprint is never disclosed here.
+                        if (policy.excludeHistoricalSourceSnapshots &&
+                            observedDifferentSourceVersion(observations, observation))
+                        {
+                            category = "historical_source_snapshot";
+                            reason = "a later acquisition observed a different source"
+                                " version; this snapshot is historical information and is"
+                                " not current source";
+                        }
+                        // Overlapping-range consolidation: the smallest set of retained
+                        // ranges whose union covers the same source lines. An
+                        // acquisition fully covered by another retained acquisition of
+                        // the same identity is excluded without duplicate bytes; the
+                        // original records remain unchanged.
+                        else if (policy.excludeConsolidatedSourceRanges &&
+                                 policy.sourceRetentionMode == "consolidate-overlapping" &&
+                                 coveredByRetainedRange(observations, observation))
+                        {
+                            category = "consolidated_source_range";
+                            reason = "another retained acquisition of the same source"
+                                " covers this retained range; it is excluded without"
+                                " duplicate bytes and the original records remain"
+                                " unchanged";
+                        }
+                        // Range-aware supersession, decided by the retention mode.
+                        else if (policy.excludeSupersededFileReads
+                                 && policy.sourceRetentionMode == "retain-oldest"
+                                 && overlappedByEarlierRange(observations, observation))
+                        {
+                            category = "later_overlapping_source_read";
+                            reason = "an earlier retained acquisition of the same source"
+                                " overlaps this range and is retained instead; the"
+                                " retained snapshot may describe an older source version"
+                                " and is never presented as current";
+                        }
+                        else if (policy.excludeSupersededFileReads
+                                 && policy.sourceRetentionMode == "replace-superseded"
+                                 && observedDifferentSourceVersion(observations, observation))
+                        {
+                            category = "superseded_source_version";
+                            reason = "a later acquisition observed a later source version"
+                                " of this source; this acquisition is superseded and its"
+                                " replacement fingerprint is never disclosed here";
+                        }
+                        // Range coverage supersession. It applies only under the default
+                        // consolidation mode: the modes are mutually exclusive, so a mode
+                        // that has already decided retains its own acquisition instead.
+                        else if (policy.excludeSupersededFileReads
+                                 && policy.sourceRetentionMode == "consolidate-overlapping"
+                                 && isSupersededRead(observations, observation))
+                        {
+                            category = "superseded_file_read";
+                            reason = "a later acquisition covering this retained range"
+                                " supersedes it";
+                        }
                     }
                 }
             }
@@ -1254,8 +1314,15 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         provisional[partner] = false;
     }
 
-    // Fit enforcement: routine budget enforcement, normal operation.
-    const std::int64_t ceiling = budget.effectiveInputCeiling();
+    // Fit enforcement: routine budget enforcement, normal operation. The
+    // admission ceiling is enforced against the projected consumption quantity:
+    // selected content plus the request overhead, calibration-scaled — so the
+    // projected request stays within the ceiling instead of only the selected
+    // content. When no overhead or calibration stands, the content ceiling is
+    // the admission ceiling exactly.
+    const std::int64_t admissionCeiling = budget.effectiveInputCeiling();
+    const bool enforced = admissionCeiling > 0;
+    const std::int64_t ceiling = enforced ? budget.effectiveContentCeiling() : 0;
 
     std::int64_t essentialTotal = 0;
 
@@ -1263,10 +1330,10 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         if (essential[position])
             essentialTotal += items[position].estimatedTokens;
 
-    if (ceiling > 0 && essentialTotal > ceiling)
+    if (enforced && essentialTotal > ceiling)
     {
         result.failure.essentialInformationCannotFit = true;
-        result.failure.message = "essential information alone (" + std::to_string(essentialTotal) + " estimated tokens) exceeds the effective input ceiling (" + std::to_string(ceiling) + " tokens). Raise the configured budget or reduce the essential information; the context is never silently exceeded";
+        result.failure.message = "essential information alone (" + std::to_string(essentialTotal) + " estimated tokens) exceeds the effective content ceiling (" + std::to_string(ceiling) + " tokens) once the request overhead and provider calibration are accounted for. Raise the configured budget or reduce the essential information; the context is never silently exceeded";
         return result;
     }
 
@@ -1286,11 +1353,11 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
     {
         ContextItem& item = items[position];
 
-        if (ceiling > 0 && consumed + item.estimatedTokens > ceiling)
+        if (enforced && consumed + item.estimatedTokens > ceiling)
         {
             item.origin = ItemOrigin::Excluded;
             item.exclusionCategory = "budget_ceiling";
-            item.exclusionReason = "the effective input ceiling is reached; excluded information "
+            item.exclusionReason = "the effective content ceiling is reached (selected content plus request overhead, calibrated); excluded information "
                                    "remains accessible through the database";
             continue;
         }
@@ -1584,7 +1651,9 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
     // accessible through the database and is never silently re-attempted.
     context.setCoveredSeq(greatestSeq);
 
-    const std::int64_t ceiling = budget.effectiveInputCeiling();
+    const std::int64_t admissionCeiling = budget.effectiveInputCeiling();
+    const bool enforced = admissionCeiling > 0;
+    const std::int64_t ceiling = enforced ? budget.effectiveContentCeiling() : 0;
 
     // The essential latest direction must fit; it is never silently exceeded.
     std::int64_t lastUserSeq = -1;
@@ -1607,13 +1676,14 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
              requiredDeliveryIds.count(item.parentId) != 0))
             essentialTotal += item.estimatedTokens;
 
-    if (ceiling > 0 && essentialTotal > ceiling)
+    if (enforced && essentialTotal > ceiling)
     {
         result.failure.essentialInformationCannotFit = true;
         result.failure.message =
             "the essential latest direction (" + std::to_string(essentialTotal) +
-            " estimated tokens) exceeds the effective input ceiling (" +
-            std::to_string(ceiling) + " tokens). Reconstruct or promote a candidate; "
+            " estimated tokens) exceeds the effective content ceiling (" +
+            std::to_string(ceiling) + " tokens) once the request overhead and provider"
+            " calibration are accounted for. Reconstruct or promote a candidate; "
             "the context is never silently exceeded";
         return result;
     }
@@ -1657,11 +1727,11 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
     {
         ContextItem item = appended[position];
 
-        if (ceiling > 0 && consumed + item.estimatedTokens > ceiling)
+        if (enforced && consumed + item.estimatedTokens > ceiling)
         {
             item.origin = ItemOrigin::Excluded;
             item.exclusionCategory = "budget_ceiling";
-            item.exclusionReason = "the effective input ceiling is reached; excluded information "
+            item.exclusionReason = "the effective content ceiling is reached (selected content plus request overhead, calibrated); excluded information "
                                    "remains accessible through the database";
             context.excluded_.push_back(std::move(item));
 
@@ -1888,31 +1958,35 @@ void ContextManager::setSelectionPolicy(const ContextSelectionPolicy& policy)
     policy_ = policy;
 }
 
-void ContextManager::setCandidateSelectionPolicy(const ContextSelectionPolicy& policy)
+void ContextManager::setCandidateSelectionPolicy(const std::string& sessionId,
+                                                const ContextSelectionPolicy& policy)
 {
+    if (sessionId.empty())
+        return;
+
     std::lock_guard<std::mutex> lock(mutex_);
-    candidateSelectionPolicy_ = policy;
-    candidateSelectionPolicyEstablished_ = true;
+    candidateSelectionPolicies_[sessionId] = policy;
 }
 
-ContextSelectionPolicy ContextManager::candidateSelectionPolicy() const
+ContextSelectionPolicy ContextManager::candidateSelectionPolicy(const std::string& sessionId) const
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return candidateSelectionPolicyEstablished_ ? candidateSelectionPolicy_ : policy_;
+    const auto found = candidateSelectionPolicies_.find(sessionId);
+    return found != candidateSelectionPolicies_.end() ? found->second : policy_;
 }
 
-bool ContextManager::candidateSelectionPolicyEstablished() const
+bool ContextManager::candidateSelectionPolicyEstablished(const std::string& sessionId) const
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    return candidateSelectionPolicyEstablished_;
+    return candidateSelectionPolicies_.find(sessionId) != candidateSelectionPolicies_.end();
 }
 
-// The policy a candidate construction applies. Absence of an experimental policy
-// leaves the configured policy standing, and that is stated rather than invented.
-ContextSelectionPolicy ContextManager::policyForCandidateConstruction() const
+// The policy a candidate construction of one session applies. Absence of an
+// experimental policy leaves the configured policy standing, and that is stated
+// rather than invented.
+ContextSelectionPolicy ContextManager::policyForCandidateConstruction(const std::string& sessionId) const
 {
-    std::lock_guard<std::mutex> lock(mutex_);
-    return candidateSelectionPolicyEstablished_ ? candidateSelectionPolicy_ : policy_;
+    return candidateSelectionPolicy(sessionId);
 }
 
 // Whether a committed record kind is model-facing information. Thinking, evidence
@@ -2124,6 +2198,44 @@ bool ContextManager::requestConstruction(const std::string& sessionId,
     return true;
 }
 
+// Requests candidate recalculation under the session's current policy: a
+// candidate construction only, never promotion. When a construction for this
+// session is already in progress the newest requested policy is retained and
+// evaluated when that construction settles, so an operator change is never
+// silently discarded.
+ContextManager::PolicyRecalculation ContextManager::requestPolicyRecalculation(
+    const std::string& sessionId, const ContextBudget& budget)
+{
+    if (storeReadiness_.tryAcquire(scopeName_) == nullptr)
+        return PolicyRecalculation::Refused;
+
+    // A construction for this session already in progress: committed changes
+    // never cause indiscriminate continuous reconstruction, and the requested
+    // policy is retained rather than discarded.
+    if (!requestConstruction(sessionId, budget, false, nullptr,
+                             "context-policy-recalculation"))
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        retainedPolicyRecalculations_.insert(sessionId);
+        return PolicyRecalculation::Retained;
+    }
+
+    return PolicyRecalculation::Requested;
+}
+
+bool ContextManager::policyRecalculationRetained(const std::string& sessionId) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return retainedPolicyRecalculations_.find(sessionId) != retainedPolicyRecalculations_.end();
+}
+
+std::uint64_t ContextManager::pendingConstructionToken(const std::string& sessionId) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto found = pendingConstructions_.find(sessionId);
+    return found != pendingConstructions_.end() ? found->second : 0;
+}
+
 void ContextManager::establishCapacity(const std::string& sessionId, std::int64_t capacityTokens)
 {
     if (capacityTokens <= 0)
@@ -2291,9 +2403,36 @@ void ContextManager::markCandidateStale(SessionContextState& state)
 void ContextManager::reportConstructionSettled(const std::string& sessionId,
                                                std::uint64_t pendingToken)
 {
-    std::lock_guard<std::mutex> lock(mutex_);
+    bool retained = false;
 
-    releasePending(sessionId, pendingToken);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        releasePending(sessionId, pendingToken);
+
+        // The newest requested policy recalculation, when one was retained while
+        // this construction was in progress, is evaluated now it settles.
+        const auto found = retainedPolicyRecalculations_.find(sessionId);
+
+        if (found != retainedPolicyRecalculations_.end())
+        {
+            retainedPolicyRecalculations_.erase(found);
+            retained = true;
+        }
+    }
+
+    if (!retained)
+        return;
+
+    // If another construction is meanwhile in progress or the store is
+    // momentarily unavailable, the request is retained again rather than
+    // discarded: an operator change is never silently dropped.
+    if (!requestConstruction(sessionId, budgetFor(sessionId, std::string()), false,
+                             nullptr, "context-policy-recalculation"))
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        retainedPolicyRecalculations_.insert(sessionId);
+    }
 }
 
 void ContextManager::reportProjectionFailure(const std::string& sessionId,
@@ -2473,6 +2612,33 @@ std::int64_t ContextManager::estimatedRequestOverheadTokens(const std::string& s
     return overhead.toolDefinitionTokens + overhead.commonInstructionTokens;
 }
 
+// The provider calibration scale the admission enforcement applies: the
+// measured prompt tokens over the estimated prompt tokens when a calibration
+// of the same provider and model stands; zero when none stands.
+double ContextManager::admissionCalibrationScale(const std::string& sessionId) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const auto found = sessions_.find(sessionId);
+
+    if (found == sessions_.end() || !found->second.hasMeasurement)
+        return 0.0;
+
+    const MeasuredRequestUsage& measured = found->second.lastMeasurement;
+    const SessionContextState& state = found->second;
+
+    const bool identityRecorded = !measured.provider.empty() || !measured.model.empty();
+    const bool identityMatches =
+        identityRecorded && measured.provider == state.selectedProvider &&
+        measured.model == state.selectedModel;
+
+    if (!identityMatches || measured.estimatedPromptTokens <= 0)
+        return 0.0;
+
+    return static_cast<double>(measured.promptTokens) /
+           static_cast<double>(measured.estimatedPromptTokens);
+}
+
 void ContextManager::recordMeasuredUsage(const std::string& sessionId,
                                          const MeasuredRequestUsage& usage)
 {
@@ -2516,6 +2682,77 @@ void ContextManager::recordCandidateEvaluation(const std::string& sessionId,
 {
     std::lock_guard<std::mutex> lock(mutex_);
     sessions_[sessionId].candidateEvaluation = evaluation;
+}
+
+// Re-evaluates the candidate decision against the newly constructed candidate:
+// a rebuilt candidate never leaves a stale promotion decision standing. Each
+// accessor locks independently, so no lock nests. The evaluation is recorded
+// engine-side; promotion remains a separate decision at the safe boundary.
+void ContextManager::reevaluateCandidateAfterConstruction(const std::string& sessionId)
+{
+    const CandidateEvaluationPolicy policy = candidateEvaluationPolicy();
+    CandidateEvaluationState evaluation = candidateEvaluation(sessionId);
+
+    const std::shared_ptr<InferenceContext> active = activeContext(sessionId);
+    const std::shared_ptr<InferenceContext> candidate = candidateContext(sessionId);
+
+    evaluation.thresholdPercent = policy.evaluationThresholdPercent;
+    evaluation.activeRevision = active != nullptr ? active->revision() : 0;
+    evaluation.evaluatedCandidateRevision = 0;
+
+    if (!policy.enabled)
+    {
+        evaluation.state = "disabled";
+        evaluation.reason = "automatic candidate evaluation is disabled "
+                            "(context.candidateEvaluation.enabled)";
+        recordCandidateEvaluation(sessionId, evaluation);
+        return;
+    }
+
+    const ContextAccounting projectionAccounting = accounting(sessionId, false);
+
+    if (!projectionAccounting.capacityEstablished || projectionAccounting.capacityTokens <= 0)
+    {
+        evaluation.state = "awaiting-capacity";
+        evaluation.reason = "the provider/model capacity is not established";
+        recordCandidateEvaluation(sessionId, evaluation);
+        return;
+    }
+
+    evaluation.utilizationPercent = static_cast<double>(projectionAccounting.projectedTokens) * 100.0 /
+                                    static_cast<double>(projectionAccounting.capacityTokens);
+
+    if (candidate == nullptr || active == nullptr)
+    {
+        evaluation.state = "failed";
+        evaluation.reason = candidate == nullptr
+            ? "the candidate construction settled without a candidate"
+            : "no active context exists to evaluate against";
+        recordCandidateEvaluation(sessionId, evaluation);
+        return;
+    }
+
+    if (evaluation.utilizationPercent < static_cast<double>(policy.evaluationThresholdPercent))
+    {
+        evaluation.state = "below-threshold";
+        evaluation.reason = "utilization is below the evaluation threshold; the candidate "
+                            "mirrors the active context";
+        recordCandidateEvaluation(sessionId, evaluation);
+        return;
+    }
+
+    const CompactionDecision decision = evaluateCompaction(sessionId);
+
+    evaluation.state = "evaluated";
+    ++evaluation.evaluationCount;
+    evaluation.evaluatedCandidateRevision = candidate->revision();
+    evaluation.reason = "candidate revision " + std::to_string(candidate->revision())
+        + " evaluated; promotion is a distinct decision and is not automatic";
+
+    if (!decision.reasoning.empty())
+        evaluation.reason += " — promotion: " + decision.reasoning;
+
+    recordCandidateEvaluation(sessionId, evaluation);
 }
 
 CandidateEvaluationState ContextManager::candidateEvaluation(const std::string& sessionId) const
@@ -2779,11 +3016,14 @@ bool ContextManager::promoteCandidate(const std::string& sessionId, std::string&
         return false;
     }
 
-    const std::int64_t ceiling = state.candidate->budget().effectiveInputCeiling();
+    const std::int64_t admissionCeiling = state.candidate->budget().effectiveInputCeiling();
 
-    if (ceiling > 0 && state.candidate->consumedEstimatedTokens() > ceiling)
+    if (admissionCeiling > 0 &&
+        state.candidate->consumedEstimatedTokens() >
+            state.candidate->budget().effectiveContentCeiling())
     {
-        message = "the candidate does not fit the effective input ceiling";
+        message = "the candidate does not fit the effective input ceiling once the "
+                  "request overhead and provider calibration are accounted for";
         return false;
     }
 
@@ -3309,6 +3549,14 @@ void ContextConstructionExecution::execute()
             if (!buildStartedAt_.time_since_epoch().count())
                 buildStartedAt_ = std::chrono::steady_clock::now();
 
+
+            // The fit enforcement accounts for the request overhead and the
+            // established provider calibration, so the projected consumption —
+            // content plus overhead, calibrated — stays within the admission
+            // ceiling instead of only the selected content.
+            ContextBudget buildBudget = budget_;
+            buildBudget.requestOverheadTokens = manager_.estimatedRequestOverheadTokens(sessionId_);
+            buildBudget.admissionCalibrationScale = manager_.admissionCalibrationScale(sessionId_);
             ContextBuildResult built;
 
             if (reconcileAfterSeq_ >= 0)
@@ -3324,18 +3572,33 @@ void ContextConstructionExecution::execute()
                 }
 
                 built = ContextBuilder::extend(sessionId_, *active,
-                                              history_.outcome->records, budget_,
+                                              history_.outcome->records, buildBudget,
                                               requiredDeliveryIds_,
                                               manager_.policyForConstruction());
             }
             else
             {
+                // replace-fresh: establish the fresh acquisitions through the
+                // engine-owned acquisition boundary — production binds it to the
+                // existing file.read capability — and build over them. The active
+                // projection is untouched; no history is deleted; the fresh
+                // acquisitions are committed to WAS and replace the historical
+                // source acquisitions in this candidate.
+                std::vector<session::SessionRecord> buildRecords = source_.outcome->records;
+
+                if (manager_.policyForCandidateConstruction(sessionId_)
+                        .sourceRetentionMode == "replace-fresh")
+                {
+                    const auto fresh = manager_.establishFreshSources(sessionId_, buildRecords);
+                    buildRecords.insert(buildRecords.end(), fresh.begin(), fresh.end());
+                }
+
                 built = ContextBuilder::build(
-                    sessionId_, source_.outcome->records, source_.outcome->todos,
+                    sessionId_, buildRecords, source_.outcome->todos,
                     source_.outcome->handoffs,
                     promote_ ? manager_.policyForConstruction()
-                             : manager_.policyForCandidateConstruction(),
-                    budget_, !handoffId_.empty(), handoffId_, requiredDeliveryIds_);
+                             : manager_.policyForCandidateConstruction(sessionId_),
+                    buildBudget, !handoffId_.empty(), handoffId_, requiredDeliveryIds_);
             }
 
             const ConstructionPlacement placement =
@@ -3366,6 +3629,14 @@ void ContextConstructionExecution::execute()
                                                               builtRevision_,
                                                               projectionOwner_, pendingToken_,
                                                               cost);
+
+            // A newly landed candidate is re-evaluated against immediately: a
+            // rebuilt candidate never leaves a stale promotion decision
+            // standing.
+            if (built.succeeded &&
+                (placement == ConstructionPlacement::Candidate ||
+                 (placement == ConstructionPlacement::Promote && !becameActive_)))
+                manager_.reevaluateCandidateAfterConstruction(sessionId_);
 
             if (!built.succeeded)
                 failureMessage_ = built.failure.message.empty() ? built.message : built.failure.message;

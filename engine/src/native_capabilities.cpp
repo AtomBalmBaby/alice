@@ -4892,6 +4892,63 @@ protocol::InvocationOutcome NativeFileReadCapability::invoke(const protocol::Inv
     return outcome;
 }
 
+// The engine-owned fresh acquisition for the replace-fresh mode: one synchronous
+// whole-file read through this capability's own bounded read path, so no
+// secondary filesystem reader exists beside it. A refusal is reported with its
+// real reason; nothing is invented about it. The content, its whole-document
+// fingerprint and its truthful completeness are reported exactly as the read
+// produces them.
+bool NativeFileReadCapability::acquire(const std::string& path,
+                                       context::FreshSourceAcquirer::Result& result,
+                                       std::string& message)
+{
+    message.clear();
+
+    // A relative path resolves against the configured base directory; an
+    // absolute path is used exactly as supplied.
+    std::string resolved = path;
+
+    if (!path.empty() && path[0] != '/' && !settings_.baseDirectory.empty())
+        resolved = settings_.baseDirectory + "/" + path;
+
+    std::FILE* file = std::fopen(resolved.c_str(), "rb");
+
+    if (file == nullptr)
+    {
+        const int code = errno;
+
+        message = code == ENOENT ? "no such file: " + path
+                                 : "the file could not be opened: " + path;
+        return false;
+    }
+
+    std::string text;
+    char buffer[8192];
+    std::size_t read;
+    bool truncated = false;
+
+    while ((read = std::fread(buffer, 1, sizeof(buffer), file)) > 0)
+    {
+        if (text.size() >= settings_.maximumReadBytes)
+        {
+            truncated = true;
+            break;
+        }
+
+        text.append(buffer, read);
+    }
+
+    std::fclose(file);
+
+    result.content = text;
+    result.fingerprint = contentFingerprint(text);
+    result.totalLines =
+        static_cast<std::int64_t>(splitSourceDocument(text).lines.size());
+    result.complete = !truncated;
+
+    return true;
+}
+
 // Minimal read-only Git status.
 namespace
 {

@@ -153,9 +153,10 @@ test("the category breakdown is presented from the engine's accounting", () =>
     assert.ok(text.includes("/ 1,000"));
 });
 
-test("candidate SVG is keyboard and pointer accessible and no separate promote button is rendered", () =>
+test("promotion is the explicit Promote candidate button; the charts are presentation only", () =>
 {
-    const contextValue = {
+    const contextValue =
+{
         active: projection(),
         candidate: projection({ kind: "candidate", revision: 4, consumedEstimatedTokens: 400 }),
         candidateStale: false,
@@ -166,18 +167,20 @@ test("candidate SVG is keyboard and pointer accessible and no separate promote b
     const { dom } = harness(contextValue);
     const body = dom.byId("context-body");
 
-    const candidateSvgs = body.querySelectorAll("svg").filter((svg) => svg.getAttribute("role") === "button");
-    assert.equal(candidateSvgs.length, 1);
+    // The charts present; they are not promotion controls.
+    const chartButtons = body.querySelectorAll("svg")
+        .filter((svg) => svg.getAttribute("role") === "button");
+    assert.equal(chartButtons.length, 0,
+        "the charts are presentation, not promotion controls");
 
-    // Promotion remains exclusively the press-and-hold candidate chart control.
-    // The recovery controls are rebuild and optimize, and the optimization
-    // workbench adds one candidate-recalculation control. None of them promotes:
-    // no separate promote button is rendered.
-    const buttons = Array.from(body.querySelectorAll("button"));
-    assert.equal(buttons.length, 3,
-        "rebuild, optimize and the workbench recalculation control remain");
-    assert.ok(buttons.every((button) => !/promote/i.test(button.textContent)),
-        "no button promotes a candidate; promotion is the candidate chart control alone");
+    // Promotion is the explicit Promote candidate button, enabled for a fresh,
+    // established candidate and never implicitly triggered by rendering.
+    const promoteButtons = Array.from(body.querySelectorAll("button"))
+        .filter((button) => /promote/i.test(button.textContent));
+    assert.equal(promoteButtons.length, 1,
+        "promotion is the explicit Promote candidate button");
+    assert.equal(promoteButtons[0].disabled, false,
+        "a fresh, established candidate leaves the promote control enabled");
 });
 
 // ---------------------------------------------------------------------------
@@ -218,10 +221,10 @@ test("the workbench renders the mutually exclusive mode dropdown and the composa
 
     assert.ok(select !== null, "the mutually exclusive source retention mode is a dropdown");
 
-    // The dropdown offers exactly the four documented modes, and no invented mode.
+    // The dropdown offers exactly the five documented modes, and no invented mode.
     const options = Array.from(select.children).filter((child) => child.tagName === "option");
-    assert.equal(options.length, 4,
-        "exactly the four documented retention modes are offered");
+    assert.equal(options.length, 5,
+        "exactly the five documented retention modes are offered");
 
     const checkboxes = body.querySelectorAll("input").filter((input) => input.type === "checkbox");
     assert.equal(checkboxes.length, 7,
@@ -468,4 +471,146 @@ test("the circular charts are drawn in the SVG namespace", () =>
 
     // Both charts share one drawing area, so they stay equal-sized circles.
     assert.equal(svgs[0].getAttribute("viewBox"), svgs[1].getAttribute("viewBox"));
+});
+
+// The charts must never move, disappear or flicker across renders: periodic
+// rendering updates the stable chart elements in place.
+test("periodic rendering updates the charts in place; the chart elements persist", () =>
+{
+    const { dom, app } = harness(establishedPair());
+    const before = donuts(dom);
+
+    app.widgets.context.refresh();
+    app.widgets.context.refresh();
+
+    const after = donuts(dom);
+
+    assert.equal(before.length, 2, "both charts are rendered");
+    assert.equal(after.length, 2, "both charts remain rendered");
+    assert.equal(after[0], before[0], "the chart containers persist across renders");
+    assert.equal(after[1], before[1], "the chart containers persist across renders");
+});
+
+// The control tooltips: every dropdown option and every strategy checkbox
+// explains itself in one or two sentences.
+test("every dropdown option and strategy checkbox carries a short explanatory tooltip", () =>
+{
+    const { dom } = harness(establishedPair());
+    const body = dom.byId("context-body");
+
+    const select = body.querySelector("select");
+    const options = Array.from(select.children).filter((child) => child.tagName === "option");
+
+    assert.equal(options.length, 5, "the five retention modes are offered");
+    for (const option of options)
+        assert.ok(typeof option.title === "string" && option.title.trim().length > 0,
+            "the " + option.value + " option explains itself");
+
+    const grid = body.querySelector(".context-strategy-grid");
+    const labels = grid !== null ? grid.querySelectorAll("label") : [];
+    assert.equal(labels.length, 7, "the seven strategies each have their control");
+    for (const label of labels)
+        assert.ok(typeof label.title === "string" && label.title.trim().length > 0,
+            "the " + label.textContent + " control explains itself");
+});
+
+// The candidate calculation state indicator: stated as the engine reports it.
+test("the calculation state indicator reflects the engine's calculation state", () =>
+{
+    const withEvaluation = (overrides) => harness({
+        active: projection(),
+        candidate: projection({ kind: "candidate", revision: 4, consumedEstimatedTokens: 400 }),
+        candidateStale: false,
+        promotionCount: 0,
+        rebuildCount: 0,
+        lastConstructionFailure: "",
+        candidateEvaluation: {
+            enabled: true, thresholdPercent: 60, state: "evaluated",
+            utilizationPercent: 72, activeRevision: 3, evaluationCount: 1,
+            candidateMirrorsActive: false, potentialReductionTokens: 100,
+            promotionAutomatic: false,
+            ...overrides
+        }
+    });
+
+    const current = withEvaluation({});
+    assert.ok(current.dom.byId("context-body").textContent.includes("candidate calculation: current (20.0% reduction)"),
+        "an evaluated candidate states current with the engine-reported reduction percentage");
+
+    const computing = withEvaluation({ state: "evaluating", reason: "" });
+    assert.ok(computing.dom.byId("context-body").textContent.includes("candidate calculation: computing (utilization 72.0%)"),
+        "an in-progress recalculation states computing with the reported utilization");
+
+    const failed = withEvaluation({ state: "failed", reason: "construction refused" });
+    assert.ok(failed.dom.byId("context-body").textContent.includes("candidate calculation: failed — construction refused"),
+        "a failed evaluation states its real reason");
+
+    const stale = harness({
+        active: projection(), candidate: projection({ kind: "candidate" }),
+        candidateStale: true, promotionCount: 0, rebuildCount: 0, lastConstructionFailure: ""
+    });
+    assert.ok(stale.dom.byId("context-body").textContent.includes("candidate calculation: stale"),
+        "a stale candidate states its truthfully");
+
+    const notEvaluated = harness({
+        active: projection(), candidate: projection({ kind: "candidate", revision: 4 }),
+        candidateStale: false, promotionCount: 0, rebuildCount: 0, lastConstructionFailure: ""
+    });
+    assert.ok(notEvaluated.dom.byId("context-body").textContent.includes("candidate calculation: not evaluated"),
+        "an unevaluated candidate states the absence");
+});
+
+// The CSV context log is engine-owned: the download control posts the
+// engine's session.context.log operation and delivers exactly the log the
+// engine produced; the browser assembles nothing.
+test("the download control requests the engine's CSV context log and delivers it", async () =>
+{
+    const csv = "section,key,value\n" + "\"projection.active\",\"revision\",\"3\"\n" + "\"evaluation\",\"state\",\"evaluated\"";
+    const dom = createDom();
+    dom.panel("context-body");
+    const invocations = [];
+    const contextValue = establishedPair();
+    const app =
+    {
+        state: { selectedSession: "session-a", context: contextValue },
+        requestRender: () =>
+        {
+            if (app.widgets.context !== undefined)
+                app.widgets.context.refresh();
+        },
+        invoke: async (operation, callArguments) =>
+        {
+            invocations.push({ operation, arguments: callArguments });
+            if (operation === "session.context.log")
+                return { content: { csv } };
+            return { content: app.state.context };
+        }
+    };
+    const { initContext } = loadContext(dom);
+    app.widgets = {};
+    app.widgets.context = initContext(app);
+    app.widgets.context.mount();
+    app.widgets.context.refresh();
+
+    const body = dom.byId("context-body");
+
+    const downloadButtons = Array.from(body.querySelectorAll("button"))
+        .filter((button) => button.classList.contains("context-download"));
+    assert.equal(downloadButtons.length, 1, "the context log download control is rendered");
+    assert.ok(downloadButtons[0].querySelector("svg") !== null,
+        "the download control carries its download icon");
+
+    downloadButtons[0].dispatch("click");
+
+    for (let turn = 0; turn < 20; turn++)
+        await Promise.resolve();
+
+    const logCall = invocations.find((entry) => entry.operation === "session.context.log");
+    assert.ok(logCall !== undefined, "the download control requests the engine's context log");
+    assert.equal(logCall.arguments.sessionId, "session-a",
+        "the engine's log is requested for the selected session");
+
+    // The browser assembles no log: it delivers exactly the engine's report.
+    assert.ok(body.textContent.includes("the engine's CSV context log"),
+        "the engine-owned log retrieval is presented truthfully");
 });

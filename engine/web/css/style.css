@@ -387,6 +387,107 @@ button.issued
         grid-template-columns: 1fr;
     }
 }
+/*
+ * The context workbench layout: the operational surface — charts, savings line,
+ * source retention dropdown, strategy checkboxes and the Promote candidate
+ * button — is mounted once and always visible, so everything necessary to
+ * operate the workbench fits on screen simultaneously. All diagnostic
+ * information stays available in collapsed sections underneath.
+ */
+
+.context-workbench
+{
+    margin-top: 10px;
+    border-top: 1px solid var(--panel-border);
+    padding-top: 8px;
+}
+
+/* The independently composable strategies in a compact two-column grid. */
+
+.context-strategy-grid
+{
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 2px 16px;
+}
+
+.context-strategy-grid label
+{
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin: 4px 0;
+    color: var(--text);
+    font-size: 13px;
+}
+
+.context-strategy-grid input[type="checkbox"]
+{
+    width: auto;
+    margin: 0;
+}
+
+/* The explicit promotion control: a distinct safe-boundary decision. */
+
+.context-promote
+{
+    display: block;
+    width: 100%;
+    margin: 10px 0 0 0;
+    padding: 10px 12px;
+    font-weight: 600;
+    background: #2f7d5b;
+    border-color: #2f7d5b;
+    color: #fff;
+}
+
+.context-promote:hover
+{
+    background: #379069;
+}
+
+.context-promote:disabled
+{
+    opacity: 0.5;
+    cursor: default;
+}
+
+/* Collapsed diagnostic sections: available, but never crowding the
+   operational surface. */
+
+.context-accounting,
+.context-effectiveness,
+.context-recovery
+{
+    margin-top: 10px;
+    border-top: 1px solid var(--panel-border);
+    padding-top: 8px;
+}
+
+.context-accounting > summary,
+.context-effectiveness > summary,
+.context-recovery > summary
+{
+    cursor: pointer;
+    font-weight: 600;
+    color: var(--text-dim);
+    user-select: none;
+}
+
+/* The operational surface and the collapsed sections stay compact so the
+   whole workbench fits on screen at once. */
+
+.context-content
+{
+    display: flex;
+    flex-direction: column;
+}
+
+.context-donut svg
+{
+    max-width: 180px;
+}
+
 
 .error-text
 {
@@ -1174,4 +1275,76 @@ th
     {
         animation: none;
     }
+}
+
+/*
+ * The candidate calculation state indicator: stated as the engine reports it.
+ * current is green, computing is amber and pulses while a recalculation is in
+ * progress, failed is red, stale is dim, idle is neutral. The engine reports no
+ * calculation progress percentage, so none is drawn; the pulse states that
+ * computation is underway without inventing a figure.
+ */
+
+.context-compute-state
+{
+    margin-top: 4px;
+    font-size: 12px;
+    font-weight: 600;
+    font-variant-numeric: tabular-nums;
+    text-align: center;
+}
+
+.context-compute-state.current
+{
+    color: var(--tool-result);
+}
+
+.context-compute-state.computing
+{
+    color: var(--tool-call);
+    animation: compute-pulse 1.2s ease-in-out infinite;
+}
+
+.context-compute-state.failed
+{
+    color: var(--error);
+}
+
+.context-compute-state.stale,
+.context-compute-state.idle
+{
+    color: var(--text-dim);
+}
+
+@keyframes compute-pulse
+{
+    0%, 100% { opacity: 0.55; }
+    50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce)
+{
+    .context-compute-state.computing
+    {
+        animation: none;
+    }
+}
+
+/* The context log download control: an icon button below the promote control. */
+
+.context-download
+{
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    margin: 8px 0 0 0;
+}
+
+.context-download-icon
+{
+    width: 16px;
+    height: 16px;
+    flex: 0 0 auto;
 }

@@ -103,8 +103,11 @@ test("below the threshold the candidate mirrors the active context with zero red
     assert.ok(text.includes("Candidate context (mirrors active)"));
     assert.ok(text.includes("Potential reduction: 0 tokens / 0.0%"));
     assert.ok(text.includes("candidate evaluation below-threshold (threshold 60%, utilization 50.0%)"));
-    // The mirrored view is not a promotion control.
-    assert.ok(!text.includes("Promote"));
+    // The mirrored view is not promotable: the Promote candidate control is
+    // disabled for it, and promotion never happens implicitly.
+    const promote = dom.byId("context-body").querySelector(".context-promote");
+    assert.ok(promote !== null, "the promote control is rendered");
+    assert.equal(promote.disabled, true, "the mirrored candidate is never promotable");
 });
 
 test("an evaluated candidate reports the engine's reduction, never a browser computation", () =>

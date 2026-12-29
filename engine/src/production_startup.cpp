@@ -584,6 +584,11 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     if (inferenceCapability)
         inferenceCapability->setContextManager(contextManager.get());
 
+    // The engine-owned fresh acquisition boundary for the replace-fresh mode is
+    // bound to the existing file.read capability's own bounded read path; no
+    // secondary filesystem reader exists beside it.
+    contextManager->setFreshSourceAcquirer(fileReadCapability.get());
+
     // Automatic candidate evaluation (alice.json context.candidateEvaluation).
     {
         context::CandidateEvaluationPolicy evaluationPolicy;

@@ -1,40 +1,61 @@
 // context.js — native engine context projection dashboard.
 //
+// The operational surface is mounted once and always visible: the two equal-sized
+// circular donut charts (active and candidate), the savings line, the source
+// retention strategy dropdown, the independently composable strategy checkboxes
+// and the Promote candidate button. Every diagnostic section — detailed
+// accounting, strategy effectiveness and recovery — stays available in collapsed
+// sections underneath, so everything necessary to operate the workbench fits on
+// screen simultaneously.
+//
+// The chart elements are created once at mount and updated in place on every
+// render: periodic rendering never recreates, moves or removes them, so the
+// charts never flicker. The engine's own accounting is presented; the browser
+// computes no composition and never invents a measurement.
+//
 // This widget only presents settled session.context state and posts existing
-// session.rebuild, session.promote and session.optimize operations.
+// session.rebuild, session.promote and session.optimize operations. Every
+// checkbox or dropdown change automatically requests candidate recalculation;
+// the active projection is untouched until the operator promotes, and the
+// existing candidate remains visible while a recalculation is in progress.
 //
-// The visualization is two equal-sized circular donut charts — the active context
-// and the candidate context — drawn from the engine's own accounting. Each category
-// keeps one consistent colour across both charts and the legend, unused capacity is
-// dark grey, and each centre states the occupied tokens over the total capacity and
-// the utilization percentage. The candidate centre is the animated press-and-hold
-// promotion control; there is no separate promotion button.
-//
-// Physical context capacity, occupied tokens and the effective admission budget are
-// three distinct reported quantities and are never conflated. Where the engine
-// established no capacity, absence is stated: no measurement is fabricated and no
-// chart proportion is invented.
-//
-// When the engine establishes a provider calibration, the displayed occupancy
-// and the category breakdown are the engine's proportionally normalized
-// projection of the provider measurement of the same provider and model.
-// Calibrated category counts are estimates of the distribution and are
-// labelled as such; they are never presented as individual provider
-// measurements, and the browser performs no independent accounting.
+// Physical context capacity, occupied tokens and the effective admission budget
+// are three distinct reported quantities and are never conflated. Where the
+// engine established no capacity, absence is stated: no measurement is fabricated
+// and no chart proportion is invented.
 
 function initContext(app)
 {
     const body = document.getElementById("context-body");
 
     let error = "";
-    let contentContainer = null;
     let errorContainer = null;
     let promotionStatus = "idle";
-    let promotionProgress = 0;
-    let promotionTimer = null;
-    let promotionRequested = false;
     let promotionBaseline = 0;
-    let workbenchContainer = null;
+    // The session the loaded context belongs to, so a session change resets
+    // browser-local experimental selections and re-synchronizes the controls
+    // from the engine's authoritative report.
+    let loadedSession = null;
+
+    // The stable skeleton, created once at mount: the charts, the savings line,
+    // the operational controls and the three collapsed diagnostic sections.
+    // Rendering updates these elements in place; it never replaces them.
+    let activeChart = null;
+    let candidateChart = null;
+    let reductionLine = null;
+    let computeStateLine = null;
+    let retentionSelect = null;
+    let strategyChecks = [];
+    let promoteButton = null;
+    let workbenchStatusContainer = null;
+    let workbenchStatus = "";
+    let accountingContainer = null;
+    let effectivenessContainer = null;
+
+    // Whether the constructed candidate is currently promotable: it exists, is
+    // fresh, has an established capacity and is not mirroring the active
+    // context. The Promote candidate button is disabled otherwise.
+    let promoteAvailable = false;
 
     // One fixed mapping from the engine's accounting category to its presented
     // colour. A category keeps the same colour in both charts and in the legend,
@@ -165,61 +186,24 @@ function initContext(app)
         app.requestRender("context");
     }
 
-    function resetPromotionHold()
-    {
-        if (promotionTimer !== null)
-        {
-            clearInterval(promotionTimer);
-            promotionTimer = null;
-        }
-        promotionProgress = 0;
-        promotionRequested = false;
-        if (promotionStatus !== "pending")
-            setPromotionStatus("idle");
-    }
-
-    function beginPromotionHold(candidate, stale)
-    {
-        if (candidate === null || candidate === undefined || stale || promotionRequested
-            || promotionStatus === "pending")
-            return;
-        promotionRequested = true;
-        promotionBaseline = app.state.context?.promotionCount ?? 0;
-        promotionProgress = 0;
-        setPromotionStatus("holding");
-        const started = Date.now();
-        promotionTimer = setInterval(() =>
-        {
-            promotionProgress = Math.min(1, (Date.now() - started) / 2000);
-            app.requestRender("context");
-            if (promotionProgress >= 1 && promotionTimer !== null)
-            {
-                clearInterval(promotionTimer);
-                promotionTimer = null;
-                setPromotionStatus("pending");
-                promoteCandidate();
-            }
-        }, 16);
-    }
-
+    // Promotion is the explicit Promote candidate button: a distinct, separate
+    // safe-boundary decision that never happens implicitly.
     async function promoteCandidate()
     {
-        if (!promotionRequested)
-            return;
+        promotionBaseline = app.state.context?.promotionCount ?? 0;
+        setPromotionStatus("pending");
+
         try
         {
             await app.invoke("session.promote", { sessionId: app.state.selectedSession });
             await load();
             const promoted = (app.state.context?.promotionCount ?? 0) > promotionBaseline;
             setPromotionStatus(promoted ? "confirmed" : "pending");
-            promotionRequested = false;
         }
         catch (invocationError)
         {
             error = invocationError.message;
-            promotionRequested = false;
             setPromotionStatus("rejected");
-            app.requestRender("context");
         }
     }
 
@@ -232,6 +216,17 @@ function initContext(app)
             const result = await app.invoke("session.context", { sessionId: app.state.selectedSession });
             app.state.context = result.content;
             error = "";
+
+            // A session change: browser-local experimental selections are not
+            // authoritative for another session. The new session's engine report
+            // stands, and the controls re-synchronize from it.
+            if (loadedSession !== null && loadedSession !== app.state.selectedSession)
+            {
+                candidateRetentionMode = null;
+                candidateStrategies = null;
+                workbenchStatus = "";
+            }
+            loadedSession = app.state.selectedSession;
         }
         catch (invocationError)
         {
@@ -248,6 +243,7 @@ function initContext(app)
             app.requestRender("context");
             return;
         }
+        let invocationFailure = null;
         try
         {
             await app.invoke(operation, { sessionId: app.state.selectedSession });
@@ -255,9 +251,16 @@ function initContext(app)
         }
         catch (invocationError)
         {
-            error = invocationError.message;
+            invocationFailure = invocationError.message;
         }
+        // The reload never clears an invocation error prematurely: the failure
+        // stands until a successful operation supersedes it.
         await load();
+        if (invocationFailure !== null)
+        {
+            error = invocationFailure;
+            app.requestRender("context");
+        }
     }
 
     // The mutually exclusive source retention modes, in the order the engine
@@ -266,7 +269,8 @@ function initContext(app)
         "consolidate-overlapping",
         "replace-superseded",
         "retain-oldest",
-        "retain-historical"
+        "retain-historical",
+        "replace-fresh"
     ];
 
     // The independently composable exclusion strategies.
@@ -279,6 +283,28 @@ function initContext(app)
         { key: "excludeHistoricalSourceSnapshots", label: "Historical source snapshots" },
         { key: "excludeConsolidatedSourceRanges", label: "Overlapping-range consolidation" }
     ];
+    // A short explanatory tooltip for each source retention mode, so every
+    // dropdown option explains itself.
+    const RETENTION_MODE_TOOLTIPS =
+    {
+        "consolidate-overlapping": "Retains the smallest set of retained ranges whose union covers the same source lines; an acquisition fully covered by another is excluded without duplicate bytes.",
+        "replace-superseded": "Retains only acquisitions observing the latest observed source version of a source; earlier-version acquisitions are excluded as historical snapshots.",
+        "retain-oldest": "Retains the oldest acquisition of each source and excludes later overlapping acquisitions; the retained snapshot may describe an older version and is labelled historical.",
+        "retain-historical": "Retains every historical acquisition exactly as committed and applies no supersession exclusion; every retained acquisition is labelled historical.",
+        "replace-fresh": "Acquires each eligible source file fresh through the existing file.read capability and replaces the historical source acquisitions in the candidate with that fresh evidence. An established acquisition is reused while its fingerprint remains current."
+    };
+
+    // A short explanatory tooltip for each exclusion strategy.
+    const STRATEGY_TOOLTIPS =
+    {
+        excludeSupersededFileReads: "Excludes a source read whose retained range is superseded by a later read of the same source, aware of the read ranges.",
+        excludeRedundantToolResults: "Excludes a tool result whose content duplicates an already-retained result.",
+        excludeRepeatedDirectoryListings: "Excludes a directory listing repeated from an already-retained listing of the same directory.",
+        excludeObsoleteDiagnostics: "Excludes diagnostics that no longer correspond to the current state of their source.",
+        excludeSettledHistoricalReasoning: "Excludes reasoning from settled interactions whose conclusions are already retained.",
+        excludeHistoricalSourceSnapshots: "Excludes source snapshots describing an older source version than the retained current one.",
+        excludeConsolidatedSourceRanges: "Excludes an acquisition whose retained range is fully covered by another retained acquisition of the same source."
+    };
 
     // The experimental candidate controls the operator has chosen. They apply to an
     // independently constructed candidate only: they never alter the active
@@ -287,10 +313,6 @@ function initContext(app)
     // never invented as a setting.
     let candidateRetentionMode = null;
     let candidateStrategies = null;
-    let retentionSelect = null;
-    let strategyChecks = [];
-    let workbenchStatusContainer = null;
-    let workbenchStatus = "";
 
     async function applyCandidatePolicy(recalculate)
     {
@@ -310,42 +332,113 @@ function initContext(app)
             for (const strategy of COMPOSABLE_STRATEGIES)
                 arguments[strategy.key] = candidateStrategies[strategy.key];
 
+        let invocationFailure = null;
+
         try
         {
             const result = await app.invoke("session.context.policy", arguments);
             error = "";
-            workbenchStatus = result.content?.recalculationAccepted === true
-                ? "candidate recalculation requested under the experimental policy; the active "
-                  + "projection is untouched and no promotion was performed"
-                : (result.content?.recalculationRefusal ??
-                   "the experimental policy was set; recalculation was not requested");
+
+            if (result.content?.recalculationAccepted === true)
+                workbenchStatus = "candidate recalculation requested under the experimental "
+                    + "policy; the engine is constructing a new candidate. The active "
+                    + "projection is untouched and no promotion was performed";
+            else if (result.content?.recalculationRetained === true)
+                workbenchStatus = typeof result.content?.recalculationRefusal === "string"
+                    ? result.content.recalculationRefusal
+                    : "a candidate construction is already in progress; the requested "
+                      + "policy is retained and will be evaluated when it settles";
+            else if (typeof result.content?.recalculationRefusal === "string")
+                workbenchStatus = result.content.recalculationRefusal;
+            else
+                workbenchStatus = "the experimental policy was set; recalculation was not requested";
         }
         catch (invocationError)
         {
-            error = invocationError.message;
+            invocationFailure = invocationError.message;
             workbenchStatus = "";
         }
 
+        // The reload presents the authoritative state but never clears an
+        // invocation error prematurely: the failure stands until a successful
+        // operation supersedes it.
         await load();
+
+        if (invocationFailure !== null)
+        {
+            error = invocationFailure;
+            app.requestRender("context");
+            return;
+        }
+
+        // The requested, evaluating and refused states are stated as the engine
+        // reports them after the reload.
+        const evaluation = app.state.context?.candidateEvaluation ?? null;
+
+        if (evaluation !== null && evaluation.state === "evaluating")
+            workbenchStatus += "; the engine reports candidate evaluation in progress";
+        else if (evaluation !== null && evaluation.state === "failed")
+            workbenchStatus += "; the engine reports candidate evaluation failed";
+
+        app.requestRender("context");
     }
 
-    function mountWorkbench()
+    // One chart: a stable container holding a heading and one SVG element. The
+    // container and SVG are created once; rendering replaces only the drawn
+    // content inside them, so the chart never moves, disappears or flickers.
+    function makeChart(datasetChart)
     {
-        const panel = document.createElement("details");
-        panel.className = "context-workbench";
-        const summary = document.createElement("summary");
-        summary.textContent = "Context optimization workbench (experimental candidate)";
-        panel.appendChild(summary);
+        const chart = document.createElement("div");
+        chart.className = "context-donut";
+        chart.dataset.chart = datasetChart;
+        const heading = document.createElement("div");
+        heading.className = "context-donut-title";
+        chart.appendChild(heading);
+
+        // The chart is an SVG element in the SVG namespace: an ordinary HTML
+        // element named svg has no intrinsic size and paints nothing, which is
+        // how the charts were absent while the accounting was present.
+        const svg = svgElement("svg",
+            { viewBox: "0 0 220 220", role: "img" });
+        chart.appendChild(svg);
+
+        return { chart, heading, svg };
+    }
+
+    function mount()
+    {
+        const content = document.createElement("div");
+        content.className = "context-content";
+
+        // The operational surface: charts, savings line and controls. Mounted
+        // once, always visible, updated in place on every render.
+        const charts = document.createElement("div");
+        charts.className = "context-donuts";
+        activeChart = makeChart("active");
+        candidateChart = makeChart("candidate");
+        charts.appendChild(activeChart.chart);
+        charts.appendChild(candidateChart.chart);
+        content.appendChild(charts);
+
+        reductionLine = document.createElement("div");
+        reductionLine.className = "context-reduction";
+        content.appendChild(reductionLine);
+        // The candidate calculation state indicator: stated as the engine
+        // reports it, updated in place with the rest of the operational surface.
+        computeStateLine = document.createElement("div");
+        computeStateLine.className = "context-compute-state";
+        content.appendChild(computeStateLine);
+
+        const workbench = document.createElement("section");
+        workbench.className = "context-workbench";
 
         const note = document.createElement("div");
         note.className = "hint";
         note.textContent = "Experimental settings apply to an independently constructed candidate only. They never alter the active projection and never implicitly promote it. Promotion remains the separate safe-boundary control. All accounting and policy evaluation stay engine-owned; this surface is a control and presentation surface only. No forced summarization is performed.";
-        panel.appendChild(note);
+        workbench.appendChild(note);
 
-        const modeRow = document.createElement("div");
-        modeRow.className = "row";
         const modeLabel = document.createElement("label");
-        modeLabel.textContent = "Source retention mode (mutually exclusive): ";
+        modeLabel.textContent = "Source retention strategy: ";
         retentionSelect = document.createElement("select");
 
         for (const mode of RETENTION_MODES)
@@ -353,68 +446,112 @@ function initContext(app)
             const option = document.createElement("option");
             option.value = mode;
             option.textContent = mode;
+            option.title = RETENTION_MODE_TOOLTIPS[mode] ?? "";
             retentionSelect.appendChild(option);
         }
 
+        // Every dropdown change automatically recalculates the candidate.
         retentionSelect.addEventListener("change", () =>
         {
             candidateRetentionMode = retentionSelect.value;
-            applyCandidatePolicy(false);
+            applyCandidatePolicy(true);
         });
 
         modeLabel.appendChild(retentionSelect);
-        modeRow.appendChild(modeLabel);
-        panel.appendChild(modeRow);
+        workbench.appendChild(modeLabel);
 
+        const grid = document.createElement("div");
+        grid.className = "context-strategy-grid";
         strategyChecks = [];
 
         for (const strategy of COMPOSABLE_STRATEGIES)
         {
-            const row = document.createElement("div");
-            row.className = "row";
+            const label = document.createElement("label");
             const check = document.createElement("input");
             check.type = "checkbox";
+            // Every checkbox change automatically recalculates the candidate.
             check.addEventListener("change", () =>
             {
                 candidateStrategies = candidateStrategies ?? {};
                 candidateStrategies[strategy.key] = check.checked;
-                applyCandidatePolicy(false);
+                applyCandidatePolicy(true);
             });
-            const label = document.createElement("label");
             label.textContent = strategy.label;
+            label.title = STRATEGY_TOOLTIPS[strategy.key] ?? "";
             label.appendChild(check);
-            row.appendChild(label);
-            panel.appendChild(row);
+            grid.appendChild(label);
             strategyChecks.push({ key: strategy.key, check });
         }
 
-        const recalculateButton = document.createElement("button");
-        recalculateButton.textContent = "Recalculate candidate under these settings";
-        recalculateButton.addEventListener("click", () => applyCandidatePolicy(true));
-        panel.appendChild(recalculateButton);
+        workbench.appendChild(grid);
+
+        promoteButton = document.createElement("button");
+        promoteButton.className = "context-promote";
+        promoteButton.textContent = "Promote candidate";
+        promoteButton.addEventListener("click", () =>
+        {
+            if (promoteButton.disabled || promotionStatus === "pending")
+                return;
+            promoteCandidate();
+        });
+        workbench.appendChild(promoteButton);
+        // The context log download: an icon button delivering the CSV log of
+        // everything the engine reports, especially the information the
+        // current candidate decision uses.
+        const downloadButton = document.createElement("button");
+        downloadButton.className = "context-download";
+        downloadButton.title = "Download a CSV context log of the engine's reported context, especially the information the current candidate decision uses.";
+
+        // The download icon: a downward arrow into a tray, drawn inline so the
+        // button carries the icon without any icon dependency.
+        const icon = svgElement("svg",
+            { viewBox: "0 0 24 24", class: "context-download-icon", "aria-hidden": "true" });
+        addSvgElement(icon, "path",
+            { d: "M12 4 V16", fill: "none", stroke: "currentColor",
+              "stroke-width": "2", "stroke-linecap": "round" });
+        addSvgElement(icon, "path",
+            { d: "M7 11 L12 16 L17 11", fill: "none", stroke: "currentColor",
+              "stroke-width": "2", "stroke-linecap": "round", "stroke-linejoin": "round" });
+        addSvgElement(icon, "path",
+            { d: "M4 20 H20", fill: "none", stroke: "currentColor",
+              "stroke-width": "2", "stroke-linecap": "round" });
+        downloadButton.appendChild(icon);
+        downloadButton.appendChild(document.createTextNode("Context log (CSV)"));
+        downloadButton.addEventListener("click", () => downloadContextLog());
+        workbench.appendChild(downloadButton);
 
         workbenchStatusContainer = document.createElement("div");
         workbenchStatusContainer.className = "hint";
-        panel.appendChild(workbenchStatusContainer);
+        workbench.appendChild(workbenchStatusContainer);
 
-        workbenchContainer = document.createElement("div");
-        panel.appendChild(workbenchContainer);
+        content.appendChild(workbench);
+        body.appendChild(content);
 
-        body.appendChild(panel);
-    }
-    function mount()
-    {
-        contentContainer = document.createElement("div");
-        body.appendChild(contentContainer);
+        // All diagnostic information stays available in collapsed sections
+        // underneath, so the operational surface always fits on screen.
+        const accounting = document.createElement("details");
+        accounting.className = "context-accounting";
+        const accountingSummary = document.createElement("summary");
+        accountingSummary.textContent = "Detailed accounting";
+        accounting.appendChild(accountingSummary);
+        accountingContainer = document.createElement("div");
+        accounting.appendChild(accountingContainer);
+        body.appendChild(accounting);
 
-        // The engine establishes, reconciles and evaluates the context
-        // automatically. Manual reconstruction and evaluation remain only as
-        // explicit recovery and diagnostic operations.
+        const effectiveness = document.createElement("details");
+        effectiveness.className = "context-effectiveness";
+        const effectivenessSummary = document.createElement("summary");
+        effectivenessSummary.textContent = "Strategy effectiveness";
+        effectiveness.appendChild(effectivenessSummary);
+        effectivenessContainer = document.createElement("div");
+        effectiveness.appendChild(effectivenessContainer);
+        body.appendChild(effectiveness);
+
         const recovery = document.createElement("details");
         recovery.className = "context-recovery";
-        const summary = document.createElement("summary");
-        summary.textContent = "Recovery and diagnostics";
-        recovery.appendChild(summary);
+        const recoverySummary = document.createElement("summary");
+        recoverySummary.textContent = "Recovery and diagnostics";
+        recovery.appendChild(recoverySummary);
         const controls = document.createElement("div");
         controls.className = "row";
         for (const item of
@@ -428,7 +565,7 @@ function initContext(app)
         }
         recovery.appendChild(controls);
         body.appendChild(recovery);
-        mountWorkbench();
+
         errorContainer = document.createElement("div");
         body.appendChild(errorContainer);
     }
@@ -441,35 +578,27 @@ function initContext(app)
         return textElement;
     }
 
-    // One circular donut for one projection. The physical ring is drawn as unused
-    // capacity in dark grey; every accounted category is drawn as its own coloured
-    // arc proportional to the established physical capacity, so the arcs never
+    // Redraw one stable chart in place. The container and SVG persist; only the
+    // drawn content inside is replaced, so the chart never moves, disappears or
+    // flickers across renders. The physical ring is drawn as unused capacity in
+    // dark grey; every accounted category is drawn as its own coloured arc
+    // proportional to the established physical capacity, so the arcs never
     // exceed the ring. The centre states occupied tokens over the total capacity
     // and the utilization percentage.
-    function drawDonut(label, summaryValue, candidate, stale)
+    function drawChart(chart, label, summaryValue, candidate, stale)
     {
-        const chart = document.createElement("div");
-        chart.className = "context-donut";
-        chart.dataset.chart = candidate ? "candidate" : "active";
-        const heading = document.createElement("div");
-        heading.className = "context-donut-title";
-        heading.textContent = label;
-        chart.appendChild(heading);
+        chart.heading.textContent = label;
+        chart.svg.setAttribute("aria-label", label + " context chart");
 
-        // The chart is an SVG element in the SVG namespace: an ordinary HTML
-        // element named svg has no intrinsic size and paints nothing, which is
-        // how the charts were absent while the accounting was present.
-        const svg = svgElement("svg",
-            { viewBox: "0 0 220 220", role: "img",
-              "aria-label": label + " context chart" });
-        chart.appendChild(svg);
+        // Replace only the drawn content; the SVG element itself persists.
+        chart.svg.textContent = "";
 
         const data = capacityFor(summaryValue);
         const circumference = 2 * Math.PI * RING_RADIUS;
 
-        // The ring itself: unused capacity in dark grey. It is always drawn, so the
-        // two charts are always visibly present as equal-sized circles.
-        addSvgElement(svg, "circle",
+        // The ring itself: unused capacity in dark grey. It is always drawn, so
+        // the two charts are always visibly present as equal-sized circles.
+        addSvgElement(chart.svg, "circle",
             { cx: "110", cy: "110", r: String(RING_RADIUS), fill: "none",
               stroke: UNUSED_CAPACITY_COLOUR, "stroke-width": String(RING_WIDTH) });
 
@@ -492,7 +621,7 @@ function initContext(app)
                 if (length <= 0)
                     continue;
 
-                const arc = addSvgElement(svg, "circle",
+                const arc = addSvgElement(chart.svg, "circle",
                     { cx: "110", cy: "110", r: String(RING_RADIUS), fill: "none",
                       stroke: categoryColour(name), "stroke-width": String(RING_WIDTH),
                       "stroke-dasharray": length + " " + (circumference - length),
@@ -515,7 +644,7 @@ function initContext(app)
 
                 if (reservedLength > 0)
                 {
-                    const reservedArc = addSvgElement(svg, "circle",
+                    const reservedArc = addSvgElement(chart.svg, "circle",
                         { cx: "110", cy: "110", r: String(RING_RADIUS), fill: "none",
                           stroke: UNUSED_CAPACITY_COLOUR, "stroke-width": String(RING_WIDTH),
                           "stroke-dasharray": reservedLength + " " + (circumference - reservedLength),
@@ -529,25 +658,25 @@ function initContext(app)
 
             const occupiedPercent = data.consumed / data.capacity * 100;
 
-            addCenterText(svg, 91, formatTokens(data.consumed), "context-center-value");
-            addCenterText(svg, 108, "/ " + formatTokens(data.capacity), "context-center-total");
-            addCenterText(svg, 125, occupiedPercent.toFixed(1) + "%", "context-center-percent");
+            addCenterText(chart.svg, 91, formatTokens(data.consumed), "context-center-value");
+            addCenterText(chart.svg, 108, "/ " + formatTokens(data.capacity), "context-center-total");
+            addCenterText(chart.svg, 125, occupiedPercent.toFixed(1) + "%", "context-center-percent");
         }
         else
         {
             // No established physical capacity: the absence is stated. No occupied
             // proportion, no utilization percentage and no capacity are invented.
-            addCenterText(svg, 100, "Capacity", "context-center-value");
-            addCenterText(svg, 117, "not established", "context-center-total");
+            addCenterText(chart.svg, 100, "Capacity", "context-center-value");
+            addCenterText(chart.svg, 117, "not established", "context-center-total");
         }
 
         if (candidate)
         {
-            const unavailable = summaryValue === null || summaryValue === undefined || stale || data === null;
+            const unavailable = summaryValue === null || summaryValue === undefined
+                || stale || data === null;
             let centreLabel = unavailable ? (stale ? "Stale" : "Unavailable") : "Promote";
             if (!unavailable)
             {
-                if (promotionStatus === "holding") centreLabel = "Hold";
                 if (promotionStatus === "pending") centreLabel = "Pending";
                 if (promotionStatus === "rejected") centreLabel = "Rejected";
                 if (promotionStatus === "confirmed") centreLabel = "Promoted";
@@ -555,48 +684,15 @@ function initContext(app)
 
             if (!unavailable)
             {
-                addSvgElement(svg, "circle",
+                addSvgElement(chart.svg, "circle",
                     { cx: "110", cy: "110", r: "49", fill: "none",
                       stroke: "var(--panel-border)", "stroke-width": "3" });
-                addSvgElement(svg, "circle",
+                addSvgElement(chart.svg, "circle",
                     { cx: "110", cy: "110", r: "49", fill: "none", stroke: "#ffb86c",
-                      "stroke-width": "4",
-                      "stroke-dasharray": (2 * Math.PI * 49 * promotionProgress) + " " + (2 * Math.PI * 49),
-                      transform: "rotate(-90 110 110)" });
+                      "stroke-width": "4", transform: "rotate(-90 110 110)" });
             }
-            addCenterText(svg, 147, centreLabel, "context-center-promote");
-
-            if (!unavailable)
-            {
-                svg.setAttribute("tabindex", "0");
-                svg.setAttribute("role", "button");
-                svg.setAttribute("aria-label", "Hold candidate context to promote");
-                svg.addEventListener("pointerdown", () => beginPromotionHold(summaryValue, stale));
-                svg.addEventListener("pointerup", resetPromotionHold);
-                svg.addEventListener("pointerleave", resetPromotionHold);
-                svg.addEventListener("keydown", (event) =>
-                {
-                    if (event.key === " " || event.key === "Enter")
-                    {
-                        event.preventDefault();
-                        beginPromotionHold(summaryValue, stale);
-                    }
-                });
-                svg.addEventListener("keyup", (event) =>
-                {
-                    if (event.key === " " || event.key === "Enter")
-                    {
-                        event.preventDefault();
-                        resetPromotionHold();
-                    }
-                });
-            }
-            else
-            {
-                svg.setAttribute("aria-disabled", "true");
-            }
+            addCenterText(chart.svg, 147, centreLabel, "context-center-promote");
         }
-        contentContainer.appendChild(chart);
     }
 
     // The legend: every accounted category with its own colour, so the chart's
@@ -648,32 +744,204 @@ function initContext(app)
         return legend;
     }
 
-    // The workbench presentation: active and candidate policy identities, per-strategy
-    // exclusion statistics and token savings, the truthful candidate freshness and
-    // the measured construction cost. Every figure is the engine's report; the
-    // browser computes no accounting. Savings are estimates and are reported per
-    // strategy, so a combination is never double-counted.
-    function renderWorkbench(context)
+    // The collapsed diagnostic sections: the engine's detailed accounting and
+    // the strategy effectiveness reporting. Every figure is the engine's report;
+    // the browser computes no accounting.
+    function renderDiagnostics(context)
     {
-        if (workbenchContainer === null)
-            return;
+        accountingContainer.textContent = "";
+        effectivenessContainer.textContent = "";
 
-        workbenchContainer.textContent = "";
+        if (app.state.selectedSession === "")
+        {
+            const hint = document.createElement("div");
+            hint.className = "hint";
+            hint.textContent = "No session is selected.";
+            accountingContainer.appendChild(hint);
+            return;
+        }
+
+        if (context === null || context === undefined)
+        {
+            const hint = document.createElement("div");
+            hint.className = "hint";
+            hint.textContent = "Context information has not been loaded yet.";
+            accountingContainer.appendChild(hint);
+            return;
+        }
 
         // Candidate freshness is the engine's own report and is stated regardless
-        // of whether a selection policy was reported: an unreported policy is
-        // absence, and it never conceals the freshness this projection actually has.
+        // of whether a selection policy was reported.
         const freshness = document.createElement("div");
         freshness.className = "hint";
+        const reported = finiteNumber(context.candidateEvaluation?.potentialReductionTokens);
         freshness.textContent = "candidate freshness: "
             + (context.candidateStale === true
                 ? "stale — it does not incorporate information committed since its construction"
                 : "fresh")
-            + " | potential reduction "
-            + formatTokens(finiteNumber(context.candidateEvaluation?.potentialReductionTokens) ?? 0)
-            + " estimated tokens";
-        workbenchContainer.appendChild(freshness);
+            + (reported === null
+                ? " | potential reduction: not reported"
+                : (reported < 0
+                    ? " | projected context increase: " + formatTokens(-reported)
+                      + " estimated tokens"
+                    : " | potential reduction " + formatTokens(reported)
+                      + " estimated tokens"));
+        accountingContainer.appendChild(freshness);
 
+        const activeCapacity = capacityFor(context.active);
+        const candidateCapacity = capacityFor(context.candidate);
+        const evaluation = context.candidateEvaluation ?? null;
+        const mirrors = evaluation !== null && evaluation.candidateMirrorsActive === true;
+
+        // The engine's automatic lifecycle, stated as the engine holds it. During
+        // a recalculation the existing candidate remains displayed; this states
+        // that it is being updated and is replaced atomically only when a newer
+        // valid candidate becomes available.
+        const lifecycle = context.contextLifecycle ?? null;
+        const readiness = context.providerReadiness ?? null;
+        const status = document.createElement("div");
+        status.className = "context-lifecycle";
+        const parts = [];
+        if (readiness !== null)
+            parts.push("provider " + (readiness.provider || "(not selected)")
+                + (readiness.model ? " / " + readiness.model : "")
+                + ": " + (readiness.ready === true ? "ready" : (readiness.discovery ?? "unknown"))
+                + (readiness.message ? " — " + readiness.message : ""));
+        if (lifecycle !== null)
+            parts.push("context " + lifecycle.phase + (lifecycle.reason ? " — " + lifecycle.reason : ""));
+        else if (evaluation !== null)
+            parts.push("context lifecycle: the session's agent loop is not established");
+        if (evaluation !== null)
+            parts.push("candidate evaluation " + evaluation.state
+                + (evaluation.enabled === true
+                    ? " (threshold " + evaluation.thresholdPercent + "%, utilization "
+                      + (finiteNumber(evaluation.utilizationPercent) ?? 0).toFixed(1) + "%)"
+                    : "")
+                + (evaluation.reason ? " — " + evaluation.reason : ""));
+        if (evaluation !== null && evaluation.state === "evaluating" && !mirrors)
+            parts.push("the displayed candidate is being updated; recalculation is in progress"
+                + "; the retained candidate is replaced atomically when a newer valid"
+                + " candidate becomes available, and advancing the active revision does not"
+                + " discard it");
+        for (const part of parts)
+        {
+            const line = document.createElement("div");
+            line.className = "hint";
+            line.textContent = part;
+            status.appendChild(line);
+        }
+        accountingContainer.appendChild(status);
+
+        // The three quantities are stated separately and never conflated:
+        // occupied tokens, the effective admission budget, and the provider's
+        // physical context capacity.
+        const quantities = document.createElement("div");
+        quantities.className = "context-quantities";
+
+        const occupied = activeCapacity !== null ? activeCapacity.consumed
+            : finiteNumber(context.active?.accounting?.occupiedTokens);
+        const capacity = finiteNumber(context.active?.accounting?.capacityTokens)
+            ?? finiteNumber(context.active?.capacityTokens);
+        const admission = finiteNumber(context.active?.accounting?.effectiveAdmissionTokens)
+            ?? finiteNumber(context.active?.effectiveAdmissionTokens);
+
+        quantities.appendChild(document.createTextNode(
+            "occupied " + (occupied === null ? "not reported" : formatTokens(occupied))
+            + (activeCapacity !== null && activeCapacity.calibrated ? " (provider-calibrated)" : "")
+            + " · admission budget "
+            + (admission !== null && admission > 0 ? formatTokens(admission) : "not established")
+            + " · physical capacity "
+            + (capacity !== null && capacity > 0 ? formatTokens(capacity) : "not established")));
+
+        accountingContainer.appendChild(quantities);
+
+        // The chart legend is the engine's accounting, not browser math.
+        const activeAccounting = context.active?.accounting ?? null;
+        const categories = activeAccounting !== null
+            && activeAccounting.calibrationEstablished === true
+            && Array.isArray(activeAccounting.calibratedCategoryBreakdown)
+            ? activeAccounting.calibratedCategoryBreakdown
+            : (activeAccounting?.categoryBreakdown ?? []);
+
+        if (Array.isArray(categories) && categories.length > 0)
+            accountingContainer.appendChild(drawLegend(categories, activeCapacity));
+        else
+        {
+            const breakdown = document.createElement("div");
+            breakdown.className = "hint";
+            breakdown.textContent =
+                "Category breakdown unavailable: no established active context projection.";
+            accountingContainer.appendChild(breakdown);
+        }
+
+        // Measured versus estimated: the provider-reported prompt tokens of
+        // the last completed request are authoritative for its projection;
+        // growth since is an estimate and is labelled as one.
+        const accounting = context.active?.accounting ?? null;
+        const estimate = document.createElement("div");
+        estimate.className = "hint";
+        if (accounting !== null && accounting.basis !== undefined)
+        {
+            const measurement = accounting.measurement ?? null;
+            let text = "accounting basis: " + accounting.basis
+                + " · projected " + formatTokens(finiteNumber(accounting.projectedTokens) ?? 0) + " tokens";
+            if (measurement !== null)
+                text += " · last measured prompt " + formatTokens(measurement.promptTokens)
+                    + " (revision " + measurement.contextRevision + ", estimated "
+                    + formatTokens(measurement.estimatedPromptTokens) + ")"
+                    + (measurement.cachedTokens !== null && measurement.cachedTokens !== undefined
+                        ? " · cached " + formatTokens(measurement.cachedTokens) : "")
+                    + (accounting.measurementApplies === true ? "" : " · measurement does not apply to this projection");
+            if (accounting.basis === "measured+estimated")
+                text += " · growth since the measurement is estimated ("
+                    + formatTokens(finiteNumber(accounting.estimatedDeltaTokens) ?? 0) + " tokens"
+                    + (accounting.calibrationEstablished === true
+                        ? ", calibrated " + formatTokens(finiteNumber(accounting.calibratedDeltaTokens) ?? 0)
+                        : "")
+                    + ")";
+            if (accounting.calibrationEstablished === true)
+            {
+                const provider = typeof accounting.calibrationProvider === "string"
+                    ? accounting.calibrationProvider : "";
+                const model = typeof accounting.calibrationModel === "string"
+                    ? accounting.calibrationModel : "";
+                const regime = provider !== "" || model !== ""
+                    ? " (" + (provider !== "" ? provider : "provider unknown")
+                    + (model !== "" ? " / " + model : "") + ")" : "";
+                text += " · provider-calibrated display: scale "
+                    + (finiteNumber(accounting.calibrationScale) ?? 0).toFixed(4) + regime
+                    + " · calibrated category counts are distribution estimates,"
+                    + " never measured token counts";
+            }
+            estimate.textContent = text;
+        }
+        else
+        {
+            const estimated = accounting?.countingIsEstimate === true;
+            estimate.textContent =
+                (estimated ? "Estimated token counts are labelled as estimates. "
+                           : "Token counts are engine reported. ")
+                + "Context composition comes from the engine's accounting; the browser does not compute it.";
+        }
+        accountingContainer.appendChild(estimate);
+
+        const line = document.createElement("div");
+        line.className = "hint";
+        line.textContent = "promotions: " + (context.promotionCount ?? 0)
+            + " · rebuilds: " + (context.rebuildCount ?? 0)
+            + (context.candidateStale === true ? " · candidate stale" : "");
+        accountingContainer.appendChild(line);
+
+        if (context.lastConstructionFailure !== undefined && context.lastConstructionFailure !== "")
+        {
+            const failure = document.createElement("div");
+            failure.className = "error-text";
+            failure.textContent = "last construction failure: " + context.lastConstructionFailure;
+            accountingContainer.appendChild(failure);
+        }
+
+        // Strategy effectiveness: policy identities, per-strategy exclusion
+        // statistics and the measured construction cost.
         const policies = context.selectionPolicy ?? null;
 
         if (policies === null)
@@ -682,19 +950,9 @@ function initContext(app)
             hint.className = "hint";
             hint.textContent =
                 "Selection policy has not been reported by the engine for this session.";
-            workbenchContainer.appendChild(hint);
+            effectivenessContainer.appendChild(hint);
             return;
         }
-
-        // The controls reflect the engine's reported candidate policy, so the
-        // surface never claims a setting the engine does not hold.
-        if (retentionSelect !== null && typeof policies.candidateSourceRetentionMode === "string")
-            retentionSelect.value = policies.candidateSourceRetentionMode;
-
-        if (strategyChecks !== null && candidateStrategies !== null)
-            for (const entry of strategyChecks)
-                if (candidateStrategies[entry.key] !== undefined)
-                    entry.check.checked = candidateStrategies[entry.key];
 
         const identities = document.createElement("div");
         identities.className = "hint";
@@ -704,7 +962,7 @@ function initContext(app)
             + " | configured: " + (policies.configuredPolicyIdentity || "(not reported)")
             + " | experimental candidate policy: "
             + (policies.experimentalCandidatePolicyEstablished === true ? "established" : "not established");
-        workbenchContainer.appendChild(identities);
+        effectivenessContainer.appendChild(identities);
 
         const modeLine = document.createElement("div");
         modeLine.className = "hint";
@@ -712,21 +970,13 @@ function initContext(app)
             + (policies.sourceRetentionMode || "(not reported)")
             + " | promotion pressure " + (policies.promotionPressurePercent ?? "not reported")
             + "% | churn bound " + (policies.promotionChurnBound ?? "not reported");
-        workbenchContainer.appendChild(modeLine);
+        effectivenessContainer.appendChild(modeLine);
 
-        workbenchContainer.appendChild(exclusionTable("Active", policies.activeExclusions));
-        workbenchContainer.appendChild(exclusionTable("Candidate", policies.candidateExclusions));
+        effectivenessContainer.appendChild(exclusionTable("Active", policies.activeExclusions));
+        effectivenessContainer.appendChild(exclusionTable("Candidate", policies.candidateExclusions));
 
-        workbenchContainer.appendChild(costLine("Active", policies.activeConstructionCost));
-        workbenchContainer.appendChild(costLine("Candidate", policies.candidateConstructionCost));
-
-        if (workbenchStatus !== "")
-        {
-            const status = document.createElement("div");
-            status.className = "hint";
-            status.textContent = workbenchStatus;
-            workbenchContainer.appendChild(status);
-        }
+        effectivenessContainer.appendChild(costLine("Active", policies.activeConstructionCost));
+        effectivenessContainer.appendChild(costLine("Candidate", policies.candidateConstructionCost));
     }
 
     // One strategy's exclusion accounting: records excluded and estimated token
@@ -790,227 +1040,211 @@ function initContext(app)
         return container;
     }
 
-    function refresh()
+    // The candidate calculation state, stated as the engine reports it: the
+    // engine reports no calculation progress percentage, so none is invented —
+    // the reported state stands and the engine's reported percentages
+    // accompany it. "current" states the constructed candidate is the one the
+    // decision rests on; "computing" states a recalculation is in progress and
+    // the retained candidate stays displayed.
+    function computeStateText(context, evaluation, mirrors)
     {
-        contentContainer.textContent = "";
-        const context = app.state.context;
+        if (context === null || context === undefined)
+            return "candidate calculation: not loaded";
+
+        if (context.candidateStale === true)
+            return "candidate calculation: stale — it does not incorporate information committed since its construction";
+
+        if (evaluation === null)
+            return "candidate calculation: not evaluated";
+
+        const utilization = finiteNumber(evaluation.utilizationPercent);
+
+        if (evaluation.state === "evaluating")
+            return "candidate calculation: computing"
+                + (utilization !== null ? " (utilization " + utilization.toFixed(1) + "%)" : "")
+                + " — the retained candidate stays displayed until the new candidate settles";
+
+        if (evaluation.state === "failed")
+            return "candidate calculation: failed"
+                + (typeof evaluation.reason === "string" && evaluation.reason !== "" ? " — " + evaluation.reason : "");
+
+        if (mirrors || evaluation.state === "below-threshold")
+            return "candidate calculation: current (mirrors active, below the evaluation threshold)";
+
+        const activeCapacity = capacityFor(context.active);
+        const reduction = finiteNumber(evaluation.potentialReductionTokens);
+
+        if (reduction !== null && activeCapacity !== null && activeCapacity.consumed > 0)
+            return "candidate calculation: current ("
+                + (Math.abs(reduction) / activeCapacity.consumed * 100).toFixed(1)
+                + "% " + (reduction < 0 ? "increase" : "reduction") + ")";
+
+        return "candidate calculation: current";
+    }
+
+    // The download: the engine owns the CSV context log. The widget posts the
+    // engine's session.context.log operation and delivers exactly the log the
+    // engine produced — the browser computes no accounting and assembles no log.
+    async function downloadContextLog()
+    {
         if (app.state.selectedSession === "")
         {
-            const hint = document.createElement("div");
-            hint.className = "hint";
-            hint.textContent = "No session is selected.";
-            contentContainer.appendChild(hint);
+            error = "select a session first";
+            app.requestRender("context");
+            return;
         }
-        else if (context === null || context === undefined)
+
+        let csv = "";
+
+        try
         {
-            const hint = document.createElement("div");
-            hint.className = "hint";
-            hint.textContent = "Context information has not been loaded yet.";
-            contentContainer.appendChild(hint);
+            const result = await app.invoke("session.context.log",
+                                           { sessionId: app.state.selectedSession });
+            csv = typeof result.content?.csv === "string" ? result.content.csv : "";
+            error = "";
+        }
+        catch (invocationError)
+        {
+            error = invocationError.message;
+            app.requestRender("context");
+            return;
+        }
+
+        if (typeof Blob === "function" && typeof URL !== "undefined"
+            && typeof URL.createObjectURL === "function"
+            && document.body !== undefined)
+        {
+            const blob = new Blob([csv], { type: "text/csv" });
+            const url = URL.createObjectURL(blob);
+            const anchor = document.createElement("a");
+            anchor.href = url;
+            anchor.download = "context-log-" + (app.state.selectedSession || "session") + ".csv";
+            anchor.appendChild(document.createTextNode("download"));
+            document.body.appendChild(anchor);
+            anchor.click();
+            anchor.remove();
+
+            if (typeof URL.revokeObjectURL === "function")
+                URL.revokeObjectURL(url);
+
+            workbenchStatus = "the engine's CSV context log was delivered as a file download";
         }
         else
         {
-            const charts = document.createElement("div");
-            charts.className = "context-donuts";
-            contentContainer.appendChild(charts);
-            const oldContainer = contentContainer;
-            contentContainer = charts;
-            const evaluation = context.candidateEvaluation ?? null;
-            const mirrors = evaluation !== null && evaluation.candidateMirrorsActive === true;
-
-            drawDonut("Active context", context.active, false, false);
-
-            // Until the engine evaluates a candidate (below the evaluation
-            // threshold, or while one is not yet evaluated), the candidate view
-            // mirrors the active context and reports no potential reduction.
-            if (mirrors)
-            {
-                drawDonut("Candidate context (mirrors active)", context.active, false, false);
-                const mirrored = charts.lastElementChild;
-                if (mirrored !== null)
-                    mirrored.dataset.chart = "candidate";
-            }
-            else
-                drawDonut("Candidate context", context.candidate, true, context.candidateStale === true);
-            contentContainer = oldContainer;
-
-            const activeCapacity = capacityFor(context.active);
-            const candidateCapacity = capacityFor(context.candidate);
-
-            if (evaluation === null && context.active && context.candidate
-                && activeCapacity !== null && candidateCapacity !== null)
-            {
-                // An engine that reports no candidate evaluation: the reduction
-                // is the difference of the two reported projections.
-                const reduction = document.createElement("div");
-                reduction.className = "context-reduction";
-                const tokenReduction = Math.max(0, activeCapacity.consumed - candidateCapacity.consumed);
-                const percentReduction = activeCapacity.consumed > 0
-                    ? tokenReduction / activeCapacity.consumed * 100 : 0;
-                reduction.textContent = "Potential reduction: " + formatTokens(tokenReduction)
-                    + " tokens / " + percentReduction.toFixed(1) + "%";
-                contentContainer.appendChild(reduction);
-            }
-            else if (context.active && evaluation !== null)
-            {
-                // The engine reports the potential reduction; the browser does
-                // not compute it.
-                const reduction = document.createElement("div");
-                reduction.className = "context-reduction";
-                const tokenReduction = Math.max(0, finiteNumber(evaluation.potentialReductionTokens) ?? 0);
-                const percentReduction = activeCapacity !== null && activeCapacity.consumed > 0
-                    ? tokenReduction / activeCapacity.consumed * 100 : 0;
-                reduction.textContent = "Potential reduction: " + formatTokens(tokenReduction)
-                    + " tokens / " + percentReduction.toFixed(1) + "%";
-                contentContainer.appendChild(reduction);
-            }
-
-            // The engine's automatic lifecycle, stated as the engine holds it.
-            const lifecycle = context.contextLifecycle ?? null;
-            const readiness = context.providerReadiness ?? null;
-            const status = document.createElement("div");
-            status.className = "context-lifecycle";
-            const parts = [];
-            if (readiness !== null)
-                parts.push("provider " + (readiness.provider || "(not selected)")
-                    + (readiness.model ? " / " + readiness.model : "")
-                    + ": " + (readiness.ready === true ? "ready" : (readiness.discovery ?? "unknown"))
-                    + (readiness.message ? " — " + readiness.message : ""));
-            if (lifecycle !== null)
-                parts.push("context " + lifecycle.phase + (lifecycle.reason ? " — " + lifecycle.reason : ""));
-            else if (evaluation !== null)
-                parts.push("context lifecycle: the session's agent loop is not established");
-            if (evaluation !== null)
-                parts.push("candidate evaluation " + evaluation.state
-                    + (evaluation.enabled === true
-                        ? " (threshold " + evaluation.thresholdPercent + "%, utilization "
-                          + (finiteNumber(evaluation.utilizationPercent) ?? 0).toFixed(1) + "%)"
-                        : "")
-                    + (evaluation.reason ? " — " + evaluation.reason : ""));
-            if (evaluation !== null && evaluation.state === "evaluating" && !mirrors)
-                parts.push("the displayed candidate is being updated; recalculation is in progress"
-                    + "; the retained candidate is replaced atomically when a newer valid"
-                    + " candidate becomes available, and advancing the active revision does not"
-                    + " discard it");
-            for (const part of parts)
-            {
-                const line = document.createElement("div");
-                line.className = "hint";
-                line.textContent = part;
-                status.appendChild(line);
-            }
-            contentContainer.appendChild(status);
-
-            // The three quantities are stated separately and never conflated:
-            // occupied tokens, the effective admission budget, and the provider's
-            // physical context capacity.
-            const quantities = document.createElement("div");
-            quantities.className = "context-quantities";
-
-            const occupied = activeCapacity !== null ? activeCapacity.consumed
-                : finiteNumber(context.active?.accounting?.occupiedTokens);
-            const capacity = finiteNumber(context.active?.accounting?.capacityTokens)
-                ?? finiteNumber(context.active?.capacityTokens);
-            const admission = finiteNumber(context.active?.accounting?.effectiveAdmissionTokens)
-                ?? finiteNumber(context.active?.effectiveAdmissionTokens);
-
-            quantities.appendChild(document.createTextNode(
-                "occupied " + (occupied === null ? "not reported" : formatTokens(occupied))
-                + (activeCapacity !== null && activeCapacity.calibrated ? " (provider-calibrated)" : "")
-                + " · admission budget "
-                + (admission !== null && admission > 0 ? formatTokens(admission) : "not established")
-                + " · physical capacity "
-                + (capacity !== null && capacity > 0 ? formatTokens(capacity) : "not established")));
-
-            contentContainer.appendChild(quantities);
-
-            // The chart legend is the engine's accounting, not browser math.
-            const activeAccounting = context.active?.accounting ?? null;
-            const categories = activeAccounting !== null
-                && activeAccounting.calibrationEstablished === true
-                && Array.isArray(activeAccounting.calibratedCategoryBreakdown)
-                ? activeAccounting.calibratedCategoryBreakdown
-                : (activeAccounting?.categoryBreakdown ?? []);
-
-            if (Array.isArray(categories) && categories.length > 0)
-                contentContainer.appendChild(drawLegend(categories, activeCapacity));
-            else
-            {
-                const breakdown = document.createElement("div");
-                breakdown.className = "hint";
-                breakdown.textContent =
-                    "Category breakdown unavailable: no established active context projection.";
-                contentContainer.appendChild(breakdown);
-            }
-
-            // Measured versus estimated: the provider-reported prompt tokens of
-            // the last completed request are authoritative for its projection;
-            // growth since is an estimate and is labelled as one.
-            const accounting = context.active?.accounting ?? null;
-            const estimate = document.createElement("div");
-            estimate.className = "hint";
-            if (accounting !== null && accounting.basis !== undefined)
-            {
-                const measurement = accounting.measurement ?? null;
-                let text = "accounting basis: " + accounting.basis
-                    + " · projected " + formatTokens(finiteNumber(accounting.projectedTokens) ?? 0) + " tokens";
-                if (measurement !== null)
-                    text += " · last measured prompt " + formatTokens(measurement.promptTokens)
-                        + " (revision " + measurement.contextRevision + ", estimated "
-                        + formatTokens(measurement.estimatedPromptTokens) + ")"
-                        + (measurement.cachedTokens !== null && measurement.cachedTokens !== undefined
-                            ? " · cached " + formatTokens(measurement.cachedTokens) : "")
-                        + (accounting.measurementApplies === true ? "" : " · measurement does not apply to this projection");
-                if (accounting.basis === "measured+estimated")
-                    text += " · growth since the measurement is estimated ("
-                        + formatTokens(finiteNumber(accounting.estimatedDeltaTokens) ?? 0) + " tokens"
-                        + (accounting.calibrationEstablished === true
-                            ? ", calibrated " + formatTokens(finiteNumber(accounting.calibratedDeltaTokens) ?? 0)
-                            : "")
-                        + ")";
-                if (accounting.calibrationEstablished === true)
-                {
-                    const provider = typeof accounting.calibrationProvider === "string"
-                        ? accounting.calibrationProvider : "";
-                    const model = typeof accounting.calibrationModel === "string"
-                        ? accounting.calibrationModel : "";
-                    const regime = provider !== "" || model !== ""
-                        ? " (" + (provider !== "" ? provider : "provider unknown")
-                            + (model !== "" ? " / " + model : "") + ")"
-                        : "";
-                    text += " · provider-calibrated display: scale "
-                        + (finiteNumber(accounting.calibrationScale) ?? 0).toFixed(4) + regime
-                        + " · calibrated category counts are distribution estimates,"
-                        + " never measured token counts";
-                }
-                estimate.textContent = text;
-            }
-            else
-            {
-                const estimated = accounting?.countingIsEstimate === true;
-                estimate.textContent =
-                    (estimated ? "Estimated token counts are labelled as estimates. "
-                               : "Token counts are engine reported. ")
-                    + "Context composition comes from the engine's accounting; the browser does not compute it.";
-            }
-            contentContainer.appendChild(estimate);
-
-            const line = document.createElement("div");
-            line.className = "hint";
-            line.textContent = "promotions: " + (context.promotionCount ?? 0)
-                + " · rebuilds: " + (context.rebuildCount ?? 0)
-                + (context.candidateStale === true ? " · candidate stale" : "");
-            contentContainer.appendChild(line);
-            renderWorkbench(context);
-
-            if (context.lastConstructionFailure !== undefined && context.lastConstructionFailure !== "")
-            {
-                const failure = document.createElement("div");
-                failure.className = "error-text";
-                failure.textContent = "last construction failure: " + context.lastConstructionFailure;
-                contentContainer.appendChild(failure);
-            }
+            workbenchStatus = "the engine's CSV context log was retrieved; this surface cannot deliver a file download";
         }
+
+        app.requestRender("context");
+    }
+
+    function refresh()
+    {
+        const context = app.state.context ?? null;
+        const evaluation = context?.candidateEvaluation ?? null;
+        const mirrors = evaluation !== null && evaluation.candidateMirrorsActive === true;
+        // The candidate calculation state indicator: stated as the engine
+        // reports it. No calculation progress percentage is invented; the
+        // reported state and the engine's reported percentages accompany it.
+        computeStateLine.textContent = computeStateText(context, evaluation, mirrors);
+
+        const stateClass = context === null ? "idle"
+            : context.candidateStale === true ? "stale"
+            : evaluation === null ? "idle"
+            : evaluation.state === "evaluating" ? "computing"
+            : evaluation.state === "failed" ? "failed"
+            : "current";
+        computeStateLine.className = "context-compute-state " + stateClass;
+
+        // The charts are drawn in place into their stable elements. The active
+        // chart always renders; the candidate chart renders the constructed
+        // candidate, which remains visible during a recalculation, or mirrors
+        // the active context below the evaluation threshold.
+        drawChart(activeChart, "Active context", context?.active ?? null, false, false);
+
+        promoteAvailable = false;
+
+        if (mirrors)
+        {
+            // The mirrored candidate is not a promotable candidate: the promote
+            // control is unavailable for it.
+            drawChart(candidateChart, "Candidate context (mirrors active)",
+                      context?.active ?? null, false, false);
+        }
+        else
+        {
+            drawChart(candidateChart, "Candidate context", context?.candidate ?? null,
+                      true, context?.candidateStale === true);
+
+            promoteAvailable = context !== null
+                && context.candidate !== null && context.candidate !== undefined
+                && context.candidateStale !== true
+                && capacityFor(context.candidate) !== null
+                && app.state.selectedSession !== "";
+        }
+
+        // The savings line: the engine-reported reduction when it reports one,
+        // otherwise the difference of the two reported projections. A negative
+        // difference is a projected context increase, stated as such; the
+        // increase is never concealed as zero reduction.
+        const activeCapacity = capacityFor(context?.active ?? null);
+        const candidateCapacity = capacityFor(context?.candidate ?? null);
+
+        if (evaluation === null && context?.active && context?.candidate
+            && activeCapacity !== null && candidateCapacity !== null)
+        {
+            const delta = activeCapacity.consumed - candidateCapacity.consumed;
+            const tokens = Math.abs(delta);
+            const percent = activeCapacity.consumed > 0
+                ? tokens / activeCapacity.consumed * 100 : 0;
+            reductionLine.textContent = (delta < 0 ? "Projected context increase: "
+                                                  : "Potential reduction: ")
+                + formatTokens(tokens) + " tokens / " + percent.toFixed(1) + "%";
+        }
+        else if (context?.active && evaluation !== null)
+        {
+            const reported = finiteNumber(evaluation.potentialReductionTokens) ?? 0;
+            const tokens = Math.abs(reported);
+            const percent = activeCapacity !== null && activeCapacity.consumed > 0
+                ? tokens / activeCapacity.consumed * 100 : 0;
+            reductionLine.textContent = (reported < 0 ? "Projected context increase: "
+                                                  : "Potential reduction: ")
+                + formatTokens(tokens) + " tokens / " + percent.toFixed(1) + "%";
+        }
+        else
+        {
+            reductionLine.textContent = "";
+        }
+
+        // The controls reflect the engine's authoritative candidate settings, so
+        // the surface never claims a setting the engine does not hold. An
+        // unreported setting is left as presented rather than invented.
+        const policies = context?.selectionPolicy ?? null;
+
+        if (policies !== null && typeof policies.candidateSourceRetentionMode === "string")
+            retentionSelect.value = policies.candidateSourceRetentionMode;
+        // The dropdown's tooltip states the mode currently selected.
+        const selectedOption = Array.from(retentionSelect.children)
+            .find((option) => option.value === retentionSelect.value);
+        retentionSelect.title = selectedOption?.title ?? "";
+
+        if (policies !== null)
+            for (const entry of strategyChecks)
+            {
+                const reported = policies["candidate"
+                    + entry.key.charAt(0).toUpperCase() + entry.key.slice(1)];
+
+                if (typeof reported === "boolean")
+                    entry.check.checked = reported;
+            }
+
+        // The Promote candidate button is enabled only for a promotable, fresh,
+        // non-mirrored candidate: promotion is a distinct operator decision at
+        // the safe boundary and never happens implicitly.
+        promoteButton.disabled = !promoteAvailable || promotionStatus === "pending";
+
+        workbenchStatusContainer.textContent = workbenchStatus;
+
+        renderDiagnostics(context);
 
         if (error !== "")
         {

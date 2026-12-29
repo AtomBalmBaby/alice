@@ -81,6 +81,24 @@ struct ContextBudget
     // Zero means nothing was established and no enforcement is possible; that
     // is reported, never silently accommodated.
     std::int64_t effectiveInputCeiling() const;
+
+    // The request overhead the projection does not carry: model-facing tool
+    // definitions and the common instruction the request encodes beside the
+    // selected content. Zero when none was estimated.
+    std::int64_t requestOverheadTokens = 0;
+
+    // The provider calibration scale applied to the estimate when calibration
+    // is established: measured prompt tokens over estimated prompt tokens.
+    // Zero when no calibration stands.
+    double admissionCalibrationScale = 0.0;
+
+    // The ceiling selected content may reach: the admission ceiling less the
+    // request overhead, divided by the calibration scale when calibration is
+    // established, so projected consumption — content plus overhead, calibrated
+    // — stays within the admission ceiling. This is the quantity the
+    // construction's fit enforcement applies; the admission ceiling itself is
+    // reported separately and never conflated with it.
+    std::int64_t effectiveContentCeiling() const;
 };
 
 // ---------------------------------------------------------------------------
@@ -191,6 +209,17 @@ struct ContextSelectionPolicy
     //   a canonical identity and exclude earlier-version acquisitions as
     //   historical snapshots. It never resolves the current source itself:
     //   source resolution remains an explicit, authorized model request.
+    // replace-fresh:
+    //   Genuinely distinct from every historical exclusion strategy: it does not
+    //   re-select among committed acquisitions — it acquires each eligible source
+    //   file fresh through the existing file.read capability, commits that fresh
+    //   acquisition to WAS with its current fingerprint, and replaces the
+    //   historical source acquisitions in the candidate with that fresh evidence.
+    //   Historical observations explicitly required by the mission are preserved,
+    //   all history remains available in WAS, the active projection is untouched
+    //   until promotion, and an established fresh acquisition is reused while its
+    //   fingerprint remains current. No summarization, no inference, no history
+    //   deletion, and no secondary filesystem reader beside the capability.
     std::string sourceRetentionMode = "consolidate-overlapping";
 
     // Promotion pressure: the utilization percentage of the effective ceiling at
@@ -519,6 +548,44 @@ public:
 };
 
 // ---------------------------------------------------------------------------
+// The engine-owned fresh source acquisition boundary.
+//
+// One whole-file acquisition of one canonical source, with its current
+// fingerprint and truthful completeness. Production binds this boundary to the
+// existing file.read capability — its own bounded read path — so no secondary
+// filesystem reader exists beside it. An acquisition that cannot be made is
+// reported truthfully; nothing is invented about it.
+// ---------------------------------------------------------------------------
+
+class FreshSourceAcquirer
+{
+public:
+    virtual ~FreshSourceAcquirer() = default;
+
+    struct Result
+    {
+        std::string content;
+        std::string fingerprint;
+        std::int64_t totalLines = 0;
+        bool complete = false;
+    };
+
+    // Acquire one source file whole: its content, current fingerprint and
+    // completeness. A refusal is reported with its real reason.
+    virtual bool acquire(const std::string& path, Result& result, std::string& message) = 0;
+};
+
+// One established fresh acquisition of one canonical source, committed to WAS.
+struct FreshSourceAcquisition
+{
+    std::string path;
+    std::string fingerprint;
+    std::string invocationId;
+    std::string resultId;
+    std::int64_t seq = 0;
+};
+
+// ---------------------------------------------------------------------------
 // Truthful context accounting. Measured values, estimates and unavailable
 // information are distinguished; model-facing tool definitions and the common
 // instruction are included when the catalog is available.
@@ -651,6 +718,10 @@ struct CandidateEvaluationState
     std::int64_t activeRevision = 0;
     std::int64_t evaluationCount = 0;
     std::int64_t inputSeq = 0;
+    // The candidate revision this evaluation actually rests on. Zero when the
+    // evaluation rests on no candidate: a decision never stands against a
+    // candidate revision it was not evaluated against.
+    std::int64_t evaluatedCandidateRevision = 0;
     std::string reason;
 };
 
@@ -771,18 +842,55 @@ ContextSelectionPolicy policyForConstruction() const;
     // configuration; the browser is a control and presentation surface only.
     void setSelectionPolicy(const ContextSelectionPolicy& policy);
 
-    // The experimental candidate selection policy. It applies only to independently
-    // constructed candidates, never to the active projection: changing an
-    // experimental candidate setting does not alter the active projection and does
-    // not implicitly promote a candidate. Absence of an experimental policy leaves
-    // the configured policy standing, which is stated rather than invented.
-    void setCandidateSelectionPolicy(const ContextSelectionPolicy& policy);
-    ContextSelectionPolicy candidateSelectionPolicy() const;
-    bool candidateSelectionPolicyEstablished() const;
+    // The experimental candidate selection policy of one session. It applies only
+    // to that session's independently constructed candidates, never to the active
+    // projection, and never to another session's candidate: changing an
+    // experimental candidate setting does not alter the active projection, does
+    // not implicitly promote a candidate, and reaches only the intended session.
+    // Absence of an experimental policy leaves the configured policy standing,
+    // which is stated rather than invented.
+    void setCandidateSelectionPolicy(const std::string& sessionId,
+                                     const ContextSelectionPolicy& policy);
+    ContextSelectionPolicy candidateSelectionPolicy(const std::string& sessionId) const;
+    bool candidateSelectionPolicyEstablished(const std::string& sessionId) const;
 
-    // The policy a candidate construction actually applies: the established
-    // experimental policy, or the configured policy when none is established.
-    ContextSelectionPolicy policyForCandidateConstruction() const;
+    // The policy a candidate construction of one session actually applies: the
+    // established experimental policy, or the configured policy when none is
+    // established.
+    ContextSelectionPolicy policyForCandidateConstruction(const std::string& sessionId) const;
+
+    // --- Policy-driven candidate recalculation ---------------------------------
+
+    // The outcome of requesting candidate recalculation under the session's
+    // current policy. Recalculation constructs a candidate only: the active
+    // projection is untouched and no promotion is performed.
+    enum class PolicyRecalculation
+    {
+        // A candidate construction was requested now.
+        Requested,
+
+        // A candidate construction for this session is already in progress: the
+        // newest requested policy is retained and evaluated when that
+        // construction settles. An operator change is never silently discarded.
+        Retained,
+
+        // The recalculation could not be requested at all: the backing store is
+        // not ready. The refusal is reported, never silently accommodated.
+        Refused
+    };
+
+    PolicyRecalculation requestPolicyRecalculation(const std::string& sessionId,
+                                                  const ContextBudget& budget);
+
+    // Whether a policy recalculation is retained for this session, awaiting the
+    // settlement of its in-progress construction.
+    bool policyRecalculationRetained(const std::string& sessionId) const;
+
+    // Re-evaluates the candidate decision against the newly constructed
+    // candidate: a rebuilt candidate never leaves a stale promotion decision
+    // standing. Called when a construction lands a candidate; the evaluation
+    // is recorded engine-side and promotion remains a separate decision.
+    void reevaluateCandidateAfterConstruction(const std::string& sessionId);
 
     // --- On-demand operations, callable from any context -------------------
 
@@ -849,6 +957,10 @@ ContextSelectionPolicy policyForConstruction() const;
     // Whether a context construction for this session is already in progress.
     bool constructionPending(const std::string& sessionId) const;
 
+    // The token of this session's in-progress construction guard, or zero when
+    // none is in progress. Guard-ownership observation only.
+    std::uint64_t pendingConstructionToken(const std::string& sessionId) const;
+
     // Truthful accounting for one projection of this session, including
     // model-facing tool definitions and the common instruction when the
     // catalog is available. Estimates are identified as estimates;
@@ -893,6 +1005,28 @@ ContextSelectionPolicy policyForConstruction() const;
     // The engine's estimate of everything a request carries besides the
     // context items: tool definitions and the common instruction.
     std::int64_t estimatedRequestOverheadTokens(const std::string& sessionId) const;
+    // The provider calibration scale the admission enforcement applies: the
+    // measured prompt tokens over the estimated prompt tokens when a calibration
+    // of the same provider and model stands; zero when none stands.
+    double admissionCalibrationScale(const std::string& sessionId) const;
+    // --- Fresh source acquisition (replace-fresh) ---------------------------
+    //
+    // The engine-owned fresh acquisition boundary: production binds it to the
+    // existing file.read capability. Absence of an acquirer is reported, never
+    // accommodated with a secondary reader.
+    void setFreshSourceAcquirer(FreshSourceAcquirer* acquirer);
+
+    // Establish the fresh acquisitions the replace-fresh candidate uses: for
+    // each unique canonical source represented in the retrieved records, reuse
+    // the established acquisition while its fingerprint remains current, and
+    // reacquire and commit a fresh acquisition to WAS only when necessary. The
+    // active projection is untouched; no history is deleted. It returns the
+    // committed fresh records so the candidate construction builds over them.
+    std::vector<session::SessionRecord> establishFreshSources(const std::string& sessionId,
+                                                               const std::vector<session::SessionRecord>& records);
+
+    // The established fresh acquisitions of one session, as committed.
+    std::vector<FreshSourceAcquisition> freshSources(const std::string& sessionId) const;
 
     // Observable accounting for diagnostics. Counts, never contents.
     std::size_t observedNotificationCount() const;
@@ -978,15 +1112,29 @@ private:
     std::unordered_map<std::string, std::unordered_set<std::string>>
         requiredDeliveryIds_;
 
+    // The engine-owned fresh acquisition boundary, bound in production to the
+    // existing file.read capability. Null reports absence; no secondary reader.
+    FreshSourceAcquirer* freshAcquirer_ = nullptr;
+
+    // Session -> the established fresh acquisitions of its canonical sources,
+    // as committed to WAS. An established acquisition is reused while its
+    // fingerprint remains current; only reacquisition when necessary replaces it.
+    std::unordered_map<std::string, std::vector<FreshSourceAcquisition>> freshAcquisitions_;
+
     std::size_t observedNotificationCount_ = 0;
     std::size_t promotionCount_ = 0;
     std::size_t constructionCount_ = 0;
 
     CandidateEvaluationPolicy candidateEvaluationPolicy_;
-    // The experimental candidate policy, and whether one was actually established.
-    // Absence stays absence: no experimental policy is invented in its place.
-    ContextSelectionPolicy candidateSelectionPolicy_;
-    bool candidateSelectionPolicyEstablished_ = false;
+    // Each session's experimental candidate policy, and whether one was actually
+    // established for that session. Absence stays absence: no experimental policy
+    // is invented in its place, and one session's experimental setting never
+    // reaches another session's candidate.
+    std::unordered_map<std::string, ContextSelectionPolicy> candidateSelectionPolicies_;
+    // Sessions whose newest requested policy recalculation is retained while a
+    // candidate construction is already in progress, evaluated when that
+    // construction settles so an operator change is never silently discarded.
+    std::unordered_set<std::string> retainedPolicyRecalculations_;
 };
 
 // ---------------------------------------------------------------------------

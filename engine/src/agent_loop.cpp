@@ -2470,23 +2470,31 @@ void AgentLoop::evaluateCandidateAutomatically(
 
         if (candidate != nullptr && candidate->revision() > evaluationCandidateBaseline_)
         {
-            // The decision is recorded for the operator; evaluation never
-            // promotes. Promotion stays at the existing safe boundaries.
-            const context::CompactionDecision decision =
-                contextManager_->evaluateCompaction(sessionId_);
+            // The manager re-evaluates the decision engine-side when the
+            // candidate lands; the loop evaluates only when the decision has
+            // not already been evaluated against this candidate revision, so
+            // an evaluation is never double-counted.
+            if (evaluation.evaluatedCandidateRevision != candidate->revision())
+            {
+                // The decision is recorded for the operator; evaluation never
+                // promotes. Promotion stays at the existing safe boundaries.
+                const context::CompactionDecision decision =
+                    contextManager_->evaluateCompaction(sessionId_);
 
-            evaluation.state = "evaluated";
-            ++evaluation.evaluationCount;
-            // Evaluation and promotion are distinct decisions: the candidate is
-            // computed and reported independently of whether promotion is
-            // advantageous. Preserving the provider's existing prompt cache is a
-            // valid reason not to promote a candidate; it is not a valid reason
-            // not to calculate one.
-            evaluation.reason = "candidate revision " + std::to_string(candidate->revision()) +
-                                " evaluated; promotion is a distinct decision and is not automatic";
+                evaluation.state = "evaluated";
+                ++evaluation.evaluationCount;
+                evaluation.evaluatedCandidateRevision = candidate->revision();
+                // Evaluation and promotion are distinct decisions: the candidate is
+                // computed and reported independently of whether promotion is
+                // advantageous. Preserving the provider's existing prompt cache is a
+                // valid reason not to promote a candidate; it is not a valid reason
+                // not to calculate one.
+                evaluation.reason = "candidate revision " + std::to_string(candidate->revision()) +
+                                    " evaluated; promotion is a distinct decision and is not automatic";
 
-            if (!decision.reasoning.empty())
-                evaluation.reason += " — promotion: " + decision.reasoning;
+                if (!decision.reasoning.empty())
+                    evaluation.reason += " — promotion: " + decision.reasoning;
+            }
         }
         else
         {

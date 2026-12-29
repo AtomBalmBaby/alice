@@ -44,6 +44,7 @@
 #include <string_view>
 #include <unordered_map>
 #include <vector>
+#include "alice/engine/session_context.h"
 #include <filesystem>
 #include <regex>
 #include <utility>
@@ -897,7 +898,8 @@ private:
 // execution and returns: the terminal response arrives later from that
 // execution, correlated to the identity that produced it. The capability
 // performs no blocking work inside the invocation itself.
-class NativeFileReadCapability final : public protocol::CapabilityImplementation
+class NativeFileReadCapability final : public protocol::CapabilityImplementation,
+                                       public context::FreshSourceAcquirer
 {
 public:
     NativeFileReadCapability(StateMachineList& machines, FileReadSettings settings);
@@ -906,6 +908,13 @@ public:
 
     protocol::InvocationOutcome invoke(const protocol::InvocationRequest& request,
                                         protocol::ProtocolError& error) override;
+
+    // The engine-owned fresh acquisition boundary for the replace-fresh mode:
+    // one synchronous whole-file read through this capability's own bounded read
+    // path, so no secondary filesystem reader exists beside it. A refusal is
+    // reported with its real reason; nothing is invented about it.
+    bool acquire(const std::string& path, context::FreshSourceAcquirer::Result& result,
+                 std::string& message);
 
     // Accounting for verification only. Counts, never contents.
     std::size_t invocationCount() const;

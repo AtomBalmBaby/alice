@@ -13,6 +13,7 @@
 
 #include <atomic>
 #include <chrono>
+#include <map>
 #include <sstream>
 
 namespace alice::engine::capabilities
@@ -541,6 +542,454 @@ context::ContextBudget budgetFromArguments(const protocol::Value& arguments)
         budget.capacityTokens = capacity;
 
     return budget;
+}
+
+// ---------------------------------------------------------------------------
+// The engine-owned CSV context log: every reported fact about one session's
+// context, especially the information the current candidate decision uses.
+// The engine owns the log; the interface only delivers it. Every figure is the
+// engine's own report; absence is reported as absence and nothing is computed
+// that the engine does not report.
+// ---------------------------------------------------------------------------
+
+// One CSV field: quoted, with inner quotes doubled. Absence is an empty field.
+std::string csvField(const std::string& value)
+{
+    std::string quoted = "\"";
+
+    for (char character : value)
+    {
+        if (character == '"')
+            quoted += "\"";
+        quoted += character;
+    }
+
+    return quoted + "\"";
+}
+
+void pushCsvRow(std::vector<std::string>& rows, const std::string& section,
+                const std::string& key, const std::string& value)
+{
+    rows.push_back(csvField(section) + "," + csvField(key) + "," + csvField(value));
+}
+
+std::string csvInteger(std::int64_t value)
+{
+    return std::to_string(value);
+}
+
+std::string csvBoolean(bool value)
+{
+    return value ? "true" : "false";
+}
+
+std::string csvNumber(double value)
+{
+    std::ostringstream rendered;
+    rendered << value;
+    return rendered.str();
+}
+
+// The log's accounting section: basis, measurement, calibration and the
+// category breakdown the charts present. Calibrated counts are distribution
+// estimates and are labelled as such; they are never claimed as measurements.
+void pushAccountingCsvRows(std::vector<std::string>& rows, const std::string& section,
+                          const context::ContextAccounting& accounting)
+{
+    pushCsvRow(rows, section, "basis", accounting.basis);
+    pushCsvRow(rows, section, "projected_tokens", csvInteger(accounting.projectedTokens));
+    pushCsvRow(rows, section, "occupied_tokens", csvInteger(accounting.occupiedTokens));
+    pushCsvRow(rows, section, "capacity_tokens", accounting.capacityEstablished
+               ? csvInteger(accounting.capacityTokens) : "");
+    pushCsvRow(rows, section, "effective_admission_tokens", csvInteger(accounting.effectiveAdmissionTokens));
+    pushCsvRow(rows, section, "counting_is_estimate", csvBoolean(accounting.countingIsEstimate));
+    pushCsvRow(rows, section, "measurement_available", csvBoolean(accounting.measurementAvailable));
+    pushCsvRow(rows, section, "measurement_applies", csvBoolean(accounting.measurementApplies));
+    pushCsvRow(rows, section, "calibration_established", csvBoolean(accounting.calibrationEstablished));
+    pushCsvRow(rows, section, "calibration_scale", csvNumber(accounting.calibrationScale));
+    pushCsvRow(rows, section, "calibration_provider", accounting.calibrationProvider);
+    pushCsvRow(rows, section, "calibration_model", accounting.calibrationModel);
+    pushCsvRow(rows, section, "calibrated_delta_tokens", csvInteger(accounting.calibratedDeltaTokens));
+
+    if (accounting.measurementAvailable)
+    {
+        pushCsvRow(rows, section + ".measurement", "request_id", accounting.measuredRequestId);
+        pushCsvRow(rows, section + ".measurement", "context_revision",
+                   csvInteger(accounting.measuredContextRevision));
+        pushCsvRow(rows, section + ".measurement", "prompt_tokens",
+                   csvInteger(accounting.measuredPromptTokens));
+        pushCsvRow(rows, section + ".measurement", "cached_tokens",
+                   accounting.measuredCachedTokens >= 0
+                   ? csvInteger(accounting.measuredCachedTokens) : "");
+        pushCsvRow(rows, section + ".measurement", "provider", accounting.measuredProvider);
+        pushCsvRow(rows, section + ".measurement", "model", accounting.measuredModel);
+        pushCsvRow(rows, section + ".measurement", "estimated_prompt_tokens",
+                   csvInteger(accounting.estimatedAtMeasurementTokens));
+        pushCsvRow(rows, section + ".measurement", "estimated_delta_tokens",
+                   csvInteger(accounting.estimatedDeltaTokens));
+    }
+
+    const std::vector<context::ContextCategoryAccounting>& categories =
+        accounting.calibrationEstablished && !accounting.calibratedCategories.empty()
+            ? accounting.calibratedCategories : accounting.categories;
+
+    for (const context::ContextCategoryAccounting& category : categories)
+        pushCsvRow(rows, "category." + section, category.category,
+                   "tokens=" + csvInteger(category.tokens) + "; records="
+                   + csvInteger(category.records) + "; percentage="
+                   + csvNumber(category.percentage)
+                   + (accounting.calibrationEstablished ? "; calibrated estimate" : ""));
+}
+
+// The log's policy section: the configured and candidate policies exactly as the
+// engine holds them, so the log carries the decision's policy truthfully.
+void pushPolicyCsvRows(std::vector<std::string>& rows, const std::string& sessionId,
+                       const context::ContextManager& manager)
+{
+    const context::ContextSelectionPolicy configured = manager.policyForConstruction();
+    const context::ContextSelectionPolicy candidatePolicy =
+        manager.candidateSelectionPolicy(sessionId);
+
+    pushCsvRow(rows, "policy", "configured_policy_identity", configured.identity());
+    pushCsvRow(rows, "policy", "candidate_policy_identity", candidatePolicy.identity());
+    pushCsvRow(rows, "policy", "experimental_candidate_policy_established",
+               csvBoolean(manager.candidateSelectionPolicyEstablished(sessionId)));
+    pushCsvRow(rows, "policy", "source_retention_mode", configured.sourceRetentionMode);
+    pushCsvRow(rows, "policy.candidate", "source_retention_mode",
+               candidatePolicy.sourceRetentionMode);
+    pushCsvRow(rows, "policy", "recent_interaction_records",
+               csvInteger(configured.recentInteractionRecords));
+    pushCsvRow(rows, "policy", "promotion_pressure_percent",
+               csvInteger(configured.promotionPressurePercent));
+    pushCsvRow(rows, "policy", "promotion_churn_bound",
+               csvInteger(configured.promotionChurnBound));
+
+    struct PolicyFlag { bool context::ContextSelectionPolicy::* member; const char* name; };
+
+    static const PolicyFlag flags[] =
+    {
+        { &context::ContextSelectionPolicy::excludeSupersededFileReads, "exclude_superseded_file_reads" },
+        { &context::ContextSelectionPolicy::excludeRedundantToolResults, "exclude_redundant_tool_results" },
+        { &context::ContextSelectionPolicy::excludeRepeatedDirectoryListings, "exclude_repeated_directory_listings" },
+        { &context::ContextSelectionPolicy::excludeObsoleteDiagnostics, "exclude_obsolete_diagnostics" },
+        { &context::ContextSelectionPolicy::excludeSettledHistoricalReasoning, "exclude_settled_historical_reasoning" },
+        { &context::ContextSelectionPolicy::excludeHistoricalSourceSnapshots, "exclude_historical_source_snapshots" },
+        { &context::ContextSelectionPolicy::excludeConsolidatedSourceRanges, "exclude_consolidated_source_ranges" }
+    };
+
+    for (const PolicyFlag& flag : flags)
+    {
+        pushCsvRow(rows, "policy", flag.name, csvBoolean(configured.*flag.member));
+        pushCsvRow(rows, "policy.candidate", flag.name,
+                   csvBoolean(candidatePolicy.*flag.member));
+    }
+}
+
+// The log's construction-cost section: the measured phases kept separate. A
+// phase that did not occur is reported as unmeasured, never estimated.
+void pushConstructionCsvRows(std::vector<std::string>& rows, const std::string& section,
+                             const std::shared_ptr<const context::InferenceContext>& projection)
+{
+    if (projection == nullptr)
+    {
+        pushCsvRow(rows, section, "established", "false");
+        return;
+    }
+
+    const context::ConstructionCost& cost = projection->constructionCost();
+
+    pushCsvRow(rows, section, "established", csvBoolean(cost.totalMeasured));
+
+    const auto phase = [&rows, section](const std::string& name, bool measured, std::int64_t millis)
+    {
+        pushCsvRow(rows, section, name, measured ? csvInteger(millis) : "unmeasured");
+    };
+
+    phase("scheduling", cost.scheduleMeasured, cost.scheduleMs);
+    phase("retrieval", cost.retrievalMeasured, cost.retrievalMs);
+    phase("construction", cost.buildMeasured, cost.buildMs);
+    phase("persistence", cost.persistenceMeasured, cost.persistenceMs);
+    phase("total", cost.totalMeasured, cost.totalMs);
+    pushCsvRow(rows, section, "compaction_ms", csvInteger(cost.compactionMs()));
+}
+
+// One wide CSV row: every field quoted and comma-joined. The item-level audit
+// carries many columns per row rather than the log's section,key,value shape.
+void pushWideCsvRow(std::vector<std::string>& rows, const std::vector<std::string>& fields)
+{
+    std::string row;
+
+    for (std::size_t position = 0; position < fields.size(); ++position)
+    {
+        if (position != 0)
+            row += ",";
+        row += csvField(fields[position]);
+    }
+
+    rows.push_back(row);
+}
+
+// The engine-owned item-level audit of the two constructed projections. It reads
+// the FINAL built active and candidate contexts exactly as constructed — their
+// retained and excluded items — never a reconstruction of what the selection
+// algorithm should have produced. Per item it reports record identity, the
+// existing correlation identities, resource identity, the observed fingerprint,
+// the covered line range, the estimated token cost, the inclusion status and the
+// applicable selection strategy. Per-resource retained token totals are
+// established for both projections. Absence stays absence; nothing is invented.
+std::string contextItemsCsv(const context::ContextManager& manager,
+                            const std::string& sessionId)
+{
+    std::vector<std::string> rows;
+
+    pushWideCsvRow(rows, {
+        "row_type", "projection", "inclusion_status", "recordId", "seq",
+        "kind", "role", "parentId", "requestId", "sourcePath",
+        "sourceFingerprint", "rangeEstablished", "rangeStartLine",
+        "rangeEndLine", "estimatedTokens", "exclusionCategory",
+        "exclusionReason", "retainedItemCount"});
+
+    const auto projectionAudit = [&rows]
+        (const std::string& projection,
+         const std::shared_ptr<context::InferenceContext>& ctx)
+    {
+        if (ctx == nullptr)
+            return;
+
+        std::map<std::string, std::pair<std::int64_t, std::int64_t>> retainedByResource;
+
+        for (const context::ContextItem& item : ctx->items())
+        {
+            pushWideCsvRow(rows, {
+                "item", projection, "retained", item.recordId, csvInteger(item.seq),
+                item.kind, item.role, item.parentId, item.requestId, item.sourcePath,
+                item.sourceFingerprint,
+                item.sourceRangeEstablished ? "true" : "false",
+                item.sourceRangeEstablished ? csvInteger(item.sourceRangeStartLine) : "",
+                item.sourceRangeEstablished ? csvInteger(item.sourceRangeEndLine) : "",
+                csvInteger(item.estimatedTokens), "", "", ""});
+
+            if (!item.sourcePath.empty())
+            {
+                std::pair<std::int64_t, std::int64_t>& totals = retainedByResource[item.sourcePath];
+                totals.first += item.estimatedTokens;
+                totals.second += 1;
+            }
+        }
+
+        for (const context::ContextItem& item : ctx->excluded())
+        {
+            pushWideCsvRow(rows, {
+                "item", projection, "excluded", item.recordId, csvInteger(item.seq),
+                item.kind, item.role, item.parentId, item.requestId, item.sourcePath,
+                item.sourceFingerprint,
+                item.sourceRangeEstablished ? "true" : "false",
+                item.sourceRangeEstablished ? csvInteger(item.sourceRangeStartLine) : "",
+                item.sourceRangeEstablished ? csvInteger(item.sourceRangeEndLine) : "",
+                csvInteger(item.estimatedTokens), item.exclusionCategory,
+                item.exclusionReason, ""});
+        }
+
+        for (const auto& entry : retainedByResource)
+        {
+            pushWideCsvRow(rows, {
+                "resource", projection, "retained-total", "", "", "", "", "", "",
+                entry.first, "", "", "", "",
+                csvInteger(entry.second.first), "", "",
+                csvInteger(entry.second.second)});
+        }
+    };
+
+    projectionAudit("active", manager.activeContext(sessionId));
+    projectionAudit("candidate", manager.candidateContext(sessionId));
+
+    std::string csv;
+
+    for (const std::string& row : rows)
+    {
+        if (!csv.empty())
+            csv += "\n";
+        csv += row;
+    }
+
+    return csv;
+}
+
+// The engine-owned CSV context log for one session: one section,key,value row
+// per reported fact, covering the projections, accounting, evaluation, policy,
+// exclusions, construction cost, lifecycle, provider selection and counts —
+// especially the information the current candidate decision uses.
+std::string contextLogCsv(const context::ContextManager& manager,
+                          const std::string& sessionId,
+                          const agent::AgentStatus* status)
+{
+    std::vector<std::string> rows;
+    rows.push_back("section,key,value");
+
+    pushCsvRow(rows, "log", "generated_at", csvInteger(currentEpochMillis()));
+    pushCsvRow(rows, "log", "session", sessionId);
+
+    const std::shared_ptr<context::InferenceContext> active =
+        manager.activeContext(sessionId);
+    const std::shared_ptr<context::InferenceContext> candidate =
+        manager.candidateContext(sessionId);
+    const context::ContextAccounting activeAccounting = manager.accounting(sessionId, false);
+    const context::ContextAccounting candidateAccounting = manager.accounting(sessionId, true);
+    const context::SessionContextState* contextState = manager.sessionState(sessionId);
+
+    pushCsvRow(rows, "log", "context_state",
+               active != nullptr ? "loaded" : "not loaded");
+
+    // The two projections: the quantities the candidate decision uses.
+    const auto projectionRows = [&rows]
+        (const std::string& section,
+         const std::shared_ptr<context::InferenceContext>& projection,
+         const context::ContextAccounting& accounting)
+    {
+        pushCsvRow(rows, section, "present", projection != nullptr ? "yes" : "no");
+
+        if (projection == nullptr)
+            return;
+
+        pushCsvRow(rows, section, "revision", csvInteger(projection->revision()));
+        pushCsvRow(rows, section, "kind", projection->kind());
+        pushCsvRow(rows, section, "consumed_tokens",
+                   csvInteger(projection->consumedEstimatedTokens()));
+        pushCsvRow(rows, section, "capacity_tokens", accounting.capacityEstablished
+                   ? csvInteger(accounting.capacityTokens) : "");
+        pushCsvRow(rows, section, "admission_budget",
+                   csvInteger(projection->budget().effectiveInputCeiling()));
+        pushCsvRow(rows, section, "remaining_capacity_tokens",
+                   csvInteger(accounting.remainingCapacityTokens));
+        pushCsvRow(rows, section, "generation_reserve_tokens",
+                   csvInteger(accounting.generationReserveTokens));
+        pushCsvRow(rows, section, "estimate_margin_tokens",
+                   csvInteger(accounting.estimateMarginTokens));
+        pushCsvRow(rows, section, "item_count",
+                   csvInteger(static_cast<std::int64_t>(projection->items().size())));
+        pushCsvRow(rows, section, "excluded_count",
+                   csvInteger(static_cast<std::int64_t>(projection->excluded().size())));
+        pushCsvRow(rows, section, "token_estimated",
+                   csvBoolean(projection->tokenEstimated()));
+        pushCsvRow(rows, section, "covered_seq", csvInteger(projection->coveredSeq()));
+        pushCsvRow(rows, section, "policy_identity", projection->policyIdentity());
+        pushCsvRow(rows, section, "constructed_at_ms",
+                   projection->builtAt() == std::chrono::system_clock::time_point{} ? ""
+                   : csvInteger(static_cast<std::int64_t>(std::chrono::duration_cast<std::chrono::milliseconds>
+                       (projection->builtAt().time_since_epoch()).count())));
+    };
+
+    projectionRows("projection.active", active, activeAccounting);
+    projectionRows("projection.candidate", candidate, candidateAccounting);
+
+    if (contextState != nullptr)
+    {
+        pushCsvRow(rows, "log", "candidate_stale", csvBoolean(contextState->candidateStale));
+        pushCsvRow(rows, "counts", "promotion_count", csvInteger(contextState->promotionCount));
+        pushCsvRow(rows, "counts", "rebuild_count", csvInteger(contextState->rebuildCount));
+        pushCsvRow(rows, "failure", "last_construction_failure",
+                   contextState->lastConstructionFailure);
+        pushCsvRow(rows, "failure", "last_projection_failure",
+                   contextState->lastProjectionFailure);
+
+        if (contextState->hasLastDecision)
+        {
+            pushCsvRow(rows, "decision", "promote",
+                       csvBoolean(contextState->lastDecision.promote));
+            pushCsvRow(rows, "decision", "reasoning",
+                       contextState->lastDecision.reasoning);
+
+            for (const context::CompactionFactor& factor : contextState->lastDecision.factors)
+                pushCsvRow(rows, "decision.factor", factor.name, factor.value);
+        }
+    }
+
+    // The candidate evaluation: the state the current decision rests on.
+    const context::CandidateEvaluationPolicy evaluationPolicy =
+        manager.candidateEvaluationPolicy();
+    const context::CandidateEvaluationState evaluation = manager.candidateEvaluation(sessionId);
+
+    pushCsvRow(rows, "evaluation", "enabled", csvBoolean(evaluationPolicy.enabled));
+    pushCsvRow(rows, "evaluation", "threshold_percent",
+               csvInteger(evaluationPolicy.evaluationThresholdPercent));
+    pushCsvRow(rows, "evaluation", "state", evaluation.state);
+    pushCsvRow(rows, "evaluation", "reason", evaluation.reason);
+    pushCsvRow(rows, "evaluation", "utilization_percent",
+               csvNumber(evaluation.utilizationPercent));
+    pushCsvRow(rows, "evaluation", "evaluation_count",
+               csvInteger(evaluation.evaluationCount));
+    pushCsvRow(rows, "evaluation", "active_revision",
+               csvInteger(evaluation.activeRevision));
+    pushCsvRow(rows, "evaluation", "promotion_automatic", "false");
+
+    // The potential reduction is the engine's own difference of the two
+    // displayed occupancies, computed exactly as the reported evaluation is.
+    const bool candidatePresent = candidate != nullptr && active != nullptr;
+    const bool belowThreshold = evaluation.state == "below-threshold";
+    const bool evaluatedCandidate = candidatePresent && !belowThreshold;
+
+    pushCsvRow(rows, "evaluation", "candidate_mirrors_active",
+               csvBoolean(!evaluatedCandidate));
+
+    std::int64_t reductionTokens = 0;
+
+    if (evaluatedCandidate)
+        reductionTokens = activeAccounting.calibrationEstablished
+            && candidateAccounting.calibrationEstablished
+            ? activeAccounting.projectedTokens - candidateAccounting.projectedTokens
+            : active->consumedEstimatedTokens() - candidate->consumedEstimatedTokens();
+
+    pushCsvRow(rows, "evaluation", "potential_reduction_tokens",
+               csvInteger(reductionTokens));
+
+    // The accounting the charts and accounting sections present.
+    pushAccountingCsvRows(rows, "accounting", activeAccounting);
+
+    // The selection policy the decision rests on.
+    pushPolicyCsvRows(rows, sessionId, manager);
+
+    // Per-strategy exclusion accounting of both projections.
+    for (const context::ExclusionStatistics& statistics : activeAccounting.exclusions)
+        pushCsvRow(rows, "exclusion.active", statistics.strategy,
+                   "excluded_records=" + csvInteger(statistics.excludedRecords)
+                   + "; saved_estimated_tokens=" + csvInteger(statistics.excludedEstimatedTokens)
+                   + "; applied=" + csvBoolean(statistics.applied));
+
+    for (const context::ExclusionStatistics& statistics : candidateAccounting.exclusions)
+        pushCsvRow(rows, "exclusion.candidate", statistics.strategy,
+                   "excluded_records=" + csvInteger(statistics.excludedRecords)
+                   + "; saved_estimated_tokens=" + csvInteger(statistics.excludedEstimatedTokens)
+                   + "; applied=" + csvBoolean(statistics.applied));
+
+    // The measured construction cost of both projections.
+    pushConstructionCsvRows(rows, "construction.active", active);
+    pushConstructionCsvRows(rows, "construction.candidate", candidate);
+
+    // The session's automatic lifecycle and provider selection, when its loop
+    // is established. Absence stays absence.
+    if (status != nullptr)
+    {
+        pushCsvRow(rows, "lifecycle", "phase", status->contextLifecycle.phase);
+        pushCsvRow(rows, "lifecycle", "reason", status->contextLifecycle.reason);
+        pushCsvRow(rows, "lifecycle", "automatic_construction_count",
+                   csvInteger(status->contextLifecycle.automaticConstructionCount));
+        pushCsvRow(rows, "lifecycle", "automatic_evaluation_count",
+                   csvInteger(status->contextLifecycle.automaticEvaluationCount));
+        pushCsvRow(rows, "lifecycle", "restoration_phase", status->restoration.phase);
+        pushCsvRow(rows, "provider_selection", "provider", status->providerSelection.provider);
+        pushCsvRow(rows, "provider_selection", "model", status->providerSelection.model);
+    }
+
+    std::string csv;
+
+    for (const std::string& row : rows)
+    {
+        if (!csv.empty())
+            csv += "\n";
+        csv += row;
+    }
+
+    return csv;
 }
 
 }
@@ -2206,6 +2655,28 @@ const protocol::CapabilityDeclaration& NativeSessionCapability::declaration() co
             }));
 
         declaration.operations.push_back(operation(
+            "context.log", "Export a CSV context log: every reported fact about the session's "
+                           "context — projections, accounting, evaluation, selection policy, "
+                           "exclusions, construction cost, lifecycle and provider selection — "
+                           "especially the information the current candidate decision uses. "
+                           "The engine owns the log; the interface only delivers it. Absence is "
+                           "reported as absence and no figure is computed",
+            "session_context_log",
+            { parameter("sessionId", "string", "The target session. Defaults to the session you are executing in; supply an explicit identity only for an intentional cross-session export.", false, false) }));
+        declaration.operations.push_back(operation(
+            "context.items", "Export the item-level contents of the constructed active and "
+                           "candidate projections — every retained and excluded item exactly as "
+                           "constructed, with record identity, correlation identities, resource "
+                           "identity, observed fingerprint, covered line range, estimated token "
+                           "cost, inclusion status and the applicable selection strategy — plus "
+                           "per-resource retained token totals for both projections. The engine "
+                           "owns the audit; it represents the final projection, never a "
+                           "reconstruction of what selection should have produced",
+            "session_context_items",
+            { parameter("sessionId", "string", "The target session. Defaults to the session you are executing in; supply an explicit identity only for an intentional cross-session export.", false, false) }));
+
+
+        declaration.operations.push_back(operation(
             "rebuild", "Reconstruct a working context from authoritative records under the "
                        "effective budget. This is routine operation, not exceptional recovery.",
             "session_context_build",
@@ -3395,14 +3866,32 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
             policies.setMember("promotionPressurePercent", protocol::Value::integer(configured.promotionPressurePercent));
             policies.setMember("promotionChurnBound", protocol::Value::integer(configured.promotionChurnBound));
             policies.setMember("experimentalCandidatePolicyEstablished",
-                             protocol::Value::boolean(contextManager_->candidateSelectionPolicyEstablished()));
+                             protocol::Value::boolean(contextManager_->candidateSelectionPolicyEstablished(sessionId)));
 
             const context::ContextSelectionPolicy candidatePolicy =
-                contextManager_->candidateSelectionPolicy();
+                contextManager_->candidateSelectionPolicy(sessionId);
             policies.setMember("candidateSourceRetentionMode",
                              protocol::Value::text(candidatePolicy.sourceRetentionMode));
             policies.setMember("candidatePolicyIdentity",
                              protocol::Value::text(candidatePolicy.identity()));
+            // The candidate settings themselves, so the controls present the
+            // authoritative engine settings rather than browser-local values.
+            // Absence of an experimental policy leaves the configured policy
+            // standing, which these report exactly.
+            policies.setMember("candidateExcludeSupersededFileReads",
+                             protocol::Value::boolean(candidatePolicy.excludeSupersededFileReads));
+            policies.setMember("candidateExcludeRedundantToolResults",
+                             protocol::Value::boolean(candidatePolicy.excludeRedundantToolResults));
+            policies.setMember("candidateExcludeRepeatedDirectoryListings",
+                             protocol::Value::boolean(candidatePolicy.excludeRepeatedDirectoryListings));
+            policies.setMember("candidateExcludeObsoleteDiagnostics",
+                             protocol::Value::boolean(candidatePolicy.excludeObsoleteDiagnostics));
+            policies.setMember("candidateExcludeSettledHistoricalReasoning",
+                             protocol::Value::boolean(candidatePolicy.excludeSettledHistoricalReasoning));
+            policies.setMember("candidateExcludeHistoricalSourceSnapshots",
+                             protocol::Value::boolean(candidatePolicy.excludeHistoricalSourceSnapshots));
+            policies.setMember("candidateExcludeConsolidatedSourceRanges",
+                             protocol::Value::boolean(candidatePolicy.excludeConsolidatedSourceRanges));
 
             const context::ContextAccounting activeAccounting =
                 contextManager_->accounting(sessionId, false);
@@ -3476,7 +3965,7 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
         // A setting is read against the established experimental policy, or against
         // the configured policy when none is established: absence is reported as
         // absence and never invented as a setting.
-        context::ContextSelectionPolicy policy = contextManager_->candidateSelectionPolicy();
+        context::ContextSelectionPolicy policy = contextManager_->candidateSelectionPolicy(sessionId);
         bool settingPresent = false;
 
         if (request.arguments.member("sourceRetentionMode") != nullptr)
@@ -3579,12 +4068,16 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
                               policyMessage, false, false);
             }
 
-            contextManager_->setCandidateSelectionPolicy(policy);
+            contextManager_->setCandidateSelectionPolicy(sessionId, policy);
         }
 
-        // Automatic candidate recalculation when the policy changes. It constructs a
+        // Automatic candidate recalculation when requested. It constructs a
         // candidate only: the active projection is untouched and no promotion is
-        // performed. The safe-boundary promotion control is a separate decision.
+        // performed, and recalculation is requested independently of whether any
+        // setting changed. The safe-boundary promotion control is a separate
+        // decision. A construction already in progress retains the newest
+        // requested policy and evaluates it when that construction settles: an
+        // operator change is never silently discarded.
         bool recalculationRequested = false;
 
         if (const protocol::Value* member = request.arguments.member("recalculate"))
@@ -3594,17 +4087,32 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
 
         value.setMember("recalculationRequested", protocol::Value::boolean(recalculationRequested));
 
-        if (settingPresent && recalculationRequested)
+        if (recalculationRequested)
         {
             const context::ContextBudget budget = contextManager_->budgetFor(sessionId, std::string());
-            const bool requested = contextManager_->requestConstruction(sessionId, budget, false,
-                                                                      nullptr, "context-policy-recalculation");
-            value.setMember("recalculationRequested", protocol::Value::boolean(requested));
-            value.setMember("recalculationAccepted", protocol::Value::boolean(requested));
 
-            if (!requested)
+            switch (contextManager_->requestPolicyRecalculation(sessionId, budget))
+            {
+            case context::ContextManager::PolicyRecalculation::Requested:
+                value.setMember("recalculationAccepted", protocol::Value::boolean(true));
+                break;
+
+            case context::ContextManager::PolicyRecalculation::Retained:
+                value.setMember("recalculationAccepted", protocol::Value::boolean(false));
+                value.setMember("recalculationRetained", protocol::Value::boolean(true));
                 value.setMember("recalculationRefusal", protocol::Value::text(
-                    "a candidate construction for this session is already in progress"));
+                    "a candidate construction for this session is already in progress; "
+                    "the requested policy is retained and will be evaluated when that "
+                    "construction settles"));
+                break;
+
+            case context::ContextManager::PolicyRecalculation::Refused:
+                value.setMember("recalculationAccepted", protocol::Value::boolean(false));
+                value.setMember("recalculationRefusal", protocol::Value::text(
+                    "candidate recalculation could not be requested: the backing store "
+                    "is not ready"));
+                break;
+            }
         }
 
         value.setMember("activePolicyIdentity", protocol::Value::text(
@@ -3616,7 +4124,7 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
         value.setMember("sourceRetentionMode", protocol::Value::text(policy.sourceRetentionMode));
         value.setMember("experimentalCandidatePolicyEstablished",
                          protocol::Value::boolean(settingPresent ||
-                             contextManager_->candidateSelectionPolicyEstablished()));
+                             contextManager_->candidateSelectionPolicyEstablished(sessionId)));
         value.setMember("activeProjectionAltered", protocol::Value::boolean(false));
         value.setMember("promoted", protocol::Value::boolean(false));
 
@@ -3624,6 +4132,96 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
 
         return outcome;
     }
+    // The engine-owned CSV context log: every reported fact about one session's
+    // context, especially the information the current candidate decision uses.
+    // The engine owns the log; the interface only delivers it.
+    if (suffix == "context.log")
+    {
+        std::string sessionId = stringArgument(request.arguments, "sessionId", std::string());
+
+        if (sessionId.empty())
+            sessionId = request.sessionId;
+
+        if (sessionId.empty())
+        {
+            ++refusedExecutionCount_;
+            return refuse(error, protocol::ProtocolFailure::InvalidArgument,
+                          "a session identity is required and no originating session was established",
+                          false, false);
+        }
+
+        if (contextManager_ == nullptr)
+        {
+            ++refusedExecutionCount_;
+            return refuse(error, protocol::ProtocolFailure::Internal,
+                          "context management is not established", false, true);
+        }
+
+        // The session's lifecycle and provider selection, when its loop is
+        // established. Absence stays absence.
+        std::optional<agent::AgentStatus> status;
+
+        if (const std::shared_ptr<agent::AgentLoop> loop = tryAgentLoop(sessionId))
+            status = loop->status();
+
+        const std::string csv = contextLogCsv(*contextManager_, sessionId,
+                                              status.has_value() ? &*status : nullptr);
+
+        protocol::InvocationOutcome outcome;
+
+        outcome.succeeded = true;
+        outcome.resultType = "session_context_log";
+
+        protocol::Value value = protocol::Value::object();
+        value.setMember("sessionId", protocol::Value::text(sessionId));
+        value.setMember("generatedAtMs", protocol::Value::integer(currentEpochMillis()));
+        value.setMember("csv", protocol::Value::text(csv));
+
+        outcome.result = std::move(value);
+
+        return outcome;
+    }
+    // The engine-owned item-level audit of the constructed projections: the
+    // final built active and candidate contexts, exactly as constructed.
+    if (suffix == "context.items")
+    {
+        std::string sessionId = stringArgument(request.arguments, "sessionId", std::string());
+
+        if (sessionId.empty())
+            sessionId = request.sessionId;
+
+        if (sessionId.empty())
+        {
+            ++refusedExecutionCount_;
+            return refuse(error, protocol::ProtocolFailure::InvalidArgument,
+                          "a session identity is required and no originating session was established",
+                          false, false);
+        }
+
+        if (contextManager_ == nullptr)
+        {
+            ++refusedExecutionCount_;
+            return refuse(error, protocol::ProtocolFailure::Internal,
+                          "context management is not established", false, true);
+        }
+
+        const std::string csv = contextItemsCsv(*contextManager_, sessionId);
+
+        protocol::InvocationOutcome outcome;
+
+        outcome.succeeded = true;
+        outcome.resultType = "session_context_items";
+
+        protocol::Value value = protocol::Value::object();
+        value.setMember("sessionId", protocol::Value::text(sessionId));
+        value.setMember("generatedAtMs", protocol::Value::integer(currentEpochMillis()));
+        value.setMember("csv", protocol::Value::text(csv));
+
+        outcome.result = std::move(value);
+
+        return outcome;
+    }
+
 
     if (suffix == "promote")
     {

@@ -145,6 +145,7 @@ add_library(alice_engine_core
     src/inference_capabilities.cpp
     src/session.cpp
     src/session_context.cpp
+    src/context_fresh_sources.cpp
     src/session_capabilities.cpp
     src/agent_loop.cpp
     src/agent_restoration.cpp
@@ -900,7 +901,17 @@ set(POLICY_INTERFACE_CHECKS
     policy-interface-reports-exclusions-and-construction-cost
     policy-interface-setting-candidate-does-not-alter-active
     policy-interface-recalculation-without-promotion
-    policy-interface-refuses-invalid-retention-mode)
+    policy-interface-recalculation-without-setting-change
+    policy-interface-retained-recalculation-evaluated-at-settle
+    policy-interface-experimental-policy-is-session-scoped
+    policy-interface-construction-during-active-inference
+    policy-interface-refuses-invalid-retention-mode
+    policy-interface-strategy-toggles-change-candidate-size
+    policy-interface-context-log-csv
+    policy-interface-context-items-csv
+    policy-interface-admission-ceiling-projected-consumption
+    policy-interface-candidate-rebuild-reevaluates-decision
+    policy-interface-replace-fresh)
 
 foreach(check IN LISTS POLICY_INTERFACE_CHECKS)
     add_test(NAME ${check} COMMAND engine_policy_interface_test ${check})
