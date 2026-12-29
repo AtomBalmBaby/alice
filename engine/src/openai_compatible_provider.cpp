@@ -372,8 +372,10 @@ OpenAiSession::OpenAiSession(const ProviderSessionConfig& config,
     if (!config_.apiKey.empty())
         request.headers.push_back({"Authorization", "Bearer " + config_.apiKey});
 
-    if (settings_.totalTimeout.count() > 0)
-        request.totalTimeout = settings_.totalTimeout;
+    // The configured inference timeout applies directly: zero (the default)
+    // means unlimited inference duration, so a healthy request is never cut
+    // short by an invented bound; a positive value bounds the transfer.
+    request.totalTimeout = settings_.totalTimeout;
 
     transfer_ = std::make_unique<http::HttpStreamTransfer>(settings_.maximumBufferedStreamBytes);
 
@@ -568,28 +570,58 @@ void OpenAiSession::interpretPayload(const std::string& payload, std::vector<Inf
         return;
     }
 
-    // Provider-reported usage counters.
+    // Provider-reported usage counters, merged with any prefill timings the
+    // provider reports alongside them. Absence stays absence (-1).
     const protocol::Value* usage = root.member("usage");
+    const protocol::Value* timings = root.member("timings");
+    bool usageChanged = false;
+
+    if (timings != nullptr && timings->isObject())
+    {
+        std::int64_t value = 0;
+
+        if (integerMember(*timings, "cache_n", value))
+            usage_.cachedTokens = value;
+
+        if (integerMember(*timings, "prompt_n", value))
+            usage_.prefillTokens = value;
+
+        if (integerMember(*timings, "prompt_ms", value))
+            usage_.prefillMs = value;
+
+        usageChanged = true;
+    }
 
     if (usage != nullptr && usage->isObject())
     {
-        InferenceEvent event;
-
-        event.kind = InferenceEventKind::Usage;
-        event.usage.reported = true;
+        usage_.reported = true;
 
         std::int64_t value = 0;
 
         if (integerMember(*usage, "prompt_tokens", value))
-            event.usage.promptTokens = value;
+            usage_.promptTokens = value;
 
         if (integerMember(*usage, "completion_tokens", value))
-            event.usage.completionTokens = value;
+            usage_.completionTokens = value;
 
         if (integerMember(*usage, "total_tokens", value))
-            event.usage.totalTokens = value;
+            usage_.totalTokens = value;
 
-        usage_ = event.usage;
+        const protocol::Value* details = usage->member("prompt_tokens_details");
+
+        if (details != nullptr && details->isObject() &&
+            integerMember(*details, "cached_tokens", value))
+            usage_.cachedTokens = value;
+
+        usageChanged = true;
+    }
+
+    if (usageChanged)
+    {
+        InferenceEvent event;
+
+        event.kind = InferenceEventKind::Usage;
+        event.usage = usage_;
         events.push_back(event);
     }
 

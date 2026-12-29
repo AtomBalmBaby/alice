@@ -15,8 +15,11 @@
 #include "alice/engine/provider_configuration.h"
 
 #include <chrono>
+#include <algorithm>
+#include <iterator>
 
 #include "alice/engine/json.h"
+#include "alice/engine/engine_instance.h"
 
 namespace alice::engine::agent
 {
@@ -110,6 +113,18 @@ void readNodeBoolean(const json::Node& node, bool& output)
 // Process-wide discriminator for loop instance identity tags.
 std::atomic<std::uint64_t> AgentLoop::instanceCounter{ 0 };
 
+namespace
+{
+
+std::string heldRecoveryReason(std::size_t count)
+{
+    return std::to_string(count) + " outstanding tool invocation" +
+           (count == 1 ? std::string() : std::string("s")) +
+           " recovered from the committed records; held until the restored session runs";
+}
+
+}
+
 AgentLoop::AgentLoop(ThreadedRegistry& workers,
                      AgentLoopSettings settings,
                      std::string sessionId,
@@ -148,6 +163,46 @@ AgentLoop::AgentLoop(ThreadedRegistry& workers,
 
     instanceTag_ = "loop-" + std::to_string(millis) + "-"
                  + std::to_string(instanceCounter.fetch_add(1) + 1);
+
+    if (store_ == nullptr)
+    {
+        deliveryDispositionsLoaded_ = true;
+    }
+    else
+    {
+        dispositionLoadOwner_ = "agent-delivery-dispositions-" + sessionId_ + "-"
+                               + std::to_string(instanceCounter.load());
+        dispositionLoad_ = store_->getSessionMetadata(
+            sessionId_, "agent_tool_result_delivery_dispositions", dispositionLoadOwner_);
+
+        if (!dispositionLoad_.submitted())
+        {
+            deliveryDispositionsLoaded_ = true;
+            deliveryDispositionsPersisted_ = false;
+            deliveryDispositionPersistenceError_ =
+                "the durable delivery dispositions could not be observed: "
+                + dispositionLoad_.failureMessage;
+            blockingReason_ = deliveryDispositionPersistenceError_;
+        }
+    }
+
+    // Engine-owned restoration: the durable lifecycle state, the provider
+    // selection and any restart continuation authorization are read back
+    // before this loop arranges any delivery.
+    if (store_ == nullptr)
+    {
+        restorationSettled_.store(true);
+        restoration_.phase = "settled";
+        restoration_.appliedState = lifecycleRunning;
+        restoration_.reason = "no session store: nothing is restored";
+        lifecycleLoad_.done = selectionLoad_.done = authorizationLoad_.done = true;
+    }
+    else
+    {
+        submitMetadataLoad(lifecycleLoad_, lifecycleMetadataKey);
+        submitMetadataLoad(selectionLoad_, providerSelectionMetadataKey);
+        submitMetadataLoad(authorizationLoad_, restartAuthorizationMetadataKey);
+    }
 }
 
 AgentLoop::~AgentLoop() = default;
@@ -193,11 +248,15 @@ std::string AgentLoop::describeState(StateValue value) const
 void AgentLoop::pause()
 {
     paused_.store(true);
+    operatorLifecycleOverride_.store(true);
+    lifecycleDirty_.store(true);
 }
 
 void AgentLoop::resume()
 {
     paused_.store(false);
+    operatorLifecycleOverride_.store(true);
+    lifecycleDirty_.store(true);
 }
 
 void AgentLoop::stop()
@@ -208,6 +267,11 @@ void AgentLoop::stop()
 bool AgentLoop::initialScanComplete() const
 {
     return initialScanDone_.load();
+}
+
+bool AgentLoop::restorationComplete() const
+{
+    return restorationSettled_.load();
 }
 
 void AgentLoop::setToolRepetitionGuard(workers::ToolRepetitionGuard* guard)
@@ -264,6 +328,22 @@ void AgentLoop::requestCancellation()
         worker->requestCancellation();
 }
 
+void AgentLoop::applyConfiguredDefault()
+{
+   if (settings_.defaultProviderSelection.empty())
+       return;
+
+   std::lock_guard<std::mutex> lock(mutex_);
+   if (!selectedProvider_.empty())
+       return;
+
+   selectedProvider_ = settings_.defaultProviderSelection;
+   if (!settings_.defaultModelSelection.empty())
+       selectedModel_ = settings_.defaultModelSelection;
+   selectionSource_ = "configured-default";
+   selectionDirty_ = true;
+}
+
 bool AgentLoop::submitUserMessage(const std::string& content,
                                   const std::string& provider,
                                   const std::string& model,
@@ -282,10 +362,25 @@ bool AgentLoop::submitUserMessage(const std::string& content,
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
-        if (!provider.empty())
-            selectedProvider_ = provider;
-        if (!model.empty())
-            selectedModel_ = model;
+        if (provider.empty() && selectedProvider_.empty())
+        {
+            failureMessage = "no provider is selected for this session; select a provider explicitly";
+            return false;
+        }
+
+        // An operator selection is the session's selection from now on; it is
+        // persisted so restoration never needs the operator to reselect it.
+        if ((!provider.empty() && provider != selectedProvider_) ||
+            (!model.empty() && model != selectedModel_))
+        {
+            if (!provider.empty())
+                selectedProvider_ = provider;
+            if (!model.empty())
+                selectedModel_ = model;
+
+            selectionSource_ = "operator";
+            selectionDirty_ = true;
+        }
 
         // The identity carries this instance's own tag, so a recreated loop
         // never re-emits an operator record identity the authoritative history
@@ -357,6 +452,9 @@ bool AgentLoop::sendPendingResult(const std::string& invocationId)
         deliveredResults_.count(invocationId) == 0)
         deliveryNeeded_ = true;
 
+    deliveryDispositionSetByOperator_ = true;
+    persistDeliveryDispositions();
+
     return true;
 }
 
@@ -379,6 +477,9 @@ bool AgentLoop::withholdPendingResult(const std::string& invocationId)
     const auto callId = invocationCallIds_.find(invocationId);
     if (callId != invocationCallIds_.end() && !callId->second.empty())
         excludedCallIds_.insert(callId->second);
+
+    deliveryDispositionSetByOperator_ = true;
+    persistDeliveryDispositions();
 
     return true;
 }
@@ -423,6 +524,9 @@ bool AgentLoop::deletePendingResult(const std::string& invocationId)
     if (!remainingEligibleResult)
         deliveryNeeded_ = false;
 
+    deliveryDispositionSetByOperator_ = true;
+    persistDeliveryDispositions();
+
     return true;
 }
 
@@ -444,6 +548,194 @@ void AgentLoop::deleteAllPendingResults()
     }
 
     deliveryNeeded_ = false;
+    deliveryDispositionSetByOperator_ = true;
+    persistDeliveryDispositions();
+}
+
+void AgentLoop::observeDeliveryDispositionMetadata()
+{
+    if (store_ == nullptr)
+        return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (dispositionLoad_.submitted())
+    {
+        database::CompletedOperation completion;
+
+        if (store_->scope()->takeCompletedFor(dispositionLoadOwner_, completion))
+        {
+            if (completion.status != database::OperationStatus::Succeeded ||
+                dispositionLoad_.outcome == nullptr || !dispositionLoad_.outcome->succeeded)
+            {
+                deliveryDispositionsLoaded_ = true;
+                deliveryDispositionsPersisted_ = false;
+                deliveryDispositionPersistenceError_ =
+                    "the durable delivery dispositions could not be observed: "
+                    + (dispositionLoad_.outcome != nullptr &&
+                       !dispositionLoad_.outcome->message.empty()
+                           ? dispositionLoad_.outcome->message
+                           : completion.message);
+                blockingReason_ = deliveryDispositionPersistenceError_;
+            }
+            else
+            {
+                std::unordered_map<std::string, PendingDisposition> restored;
+                json::Document document;
+                std::string parseMessage;
+
+                if (dispositionLoad_.outcome->found &&
+                    !json::Document::parse(dispositionLoad_.outcome->value,
+                                           document, parseMessage))
+                {
+                    deliveryDispositionsPersisted_ = false;
+                    deliveryDispositionPersistenceError_ =
+                        "the durable delivery dispositions are malformed: " + parseMessage;
+                    blockingReason_ = deliveryDispositionPersistenceError_;
+                }
+                else if (dispositionLoad_.outcome->found)
+                {
+                    for (const std::string& key : document.root().keys())
+                    {
+                        std::string value;
+                        const json::Node* member = document.root().member(key);
+
+                        if (member == nullptr || !member->asString(value, parseMessage))
+                            continue;
+
+                        if (value == "send")
+                            restored[key] = PendingDisposition::Send;
+                        else if (value == "withhold")
+                            restored[key] = PendingDisposition::Withhold;
+                        else if (value == "delete")
+                            restored[key] = PendingDisposition::Delete;
+                    }
+                }
+
+                for (const auto& entry : pendingDispositions_)
+                    restored[entry.first] = entry.second;
+
+                pendingDispositions_ = std::move(restored);
+                deliveryDispositionsLoaded_ = true;
+            }
+
+            dispositionLoad_ = session::Submitted<session::SessionMetadataOutcome>{};
+
+            for (const auto& entry : pendingDispositions_)
+            {
+                const auto call = invocationCallIds_.find(entry.first);
+                if (call == invocationCallIds_.end() || call->second.empty())
+                    continue;
+
+                if (entry.second == PendingDisposition::Withhold ||
+                    entry.second == PendingDisposition::Delete)
+                    excludedCallIds_.insert(call->second);
+                else
+                    excludedCallIds_.erase(call->second);
+
+                if (entry.second == PendingDisposition::Delete &&
+                    knownResultInvocations_.count(entry.first) != 0)
+                    deliveredResults_.insert(entry.first);
+            }
+
+            if (deliveryDispositionSetByOperator_)
+            {
+                dispositionPersistenceDirty_ = true;
+                if (!dispositionPersistence_.submitted())
+                    persistDeliveryDispositions();
+            }
+        }
+    }
+
+    if (!dispositionPersistence_.submitted())
+        return;
+
+    database::CompletedOperation completion;
+
+    if (!store_->scope()->takeCompletedFor(dispositionPersistenceOwner_, completion))
+        return;
+
+    const bool persisted =
+        completion.status == database::OperationStatus::Succeeded &&
+        dispositionPersistence_.outcome != nullptr &&
+        dispositionPersistence_.outcome->succeeded;
+
+    dispositionPersistence_ = session::Submitted<session::SessionMetadataOutcome>{};
+    deliveryDispositionsPersisted_ = persisted;
+
+    if (!persisted)
+    {
+        deliveryDispositionPersistenceError_ =
+            "the operator delivery disposition could not be persisted: "
+            + (dispositionPersistence_.outcome != nullptr &&
+               !dispositionPersistence_.outcome->message.empty()
+                   ? dispositionPersistence_.outcome->message
+                   : completion.message);
+        blockingReason_ = deliveryDispositionPersistenceError_;
+    }
+    else
+    {
+        deliveryDispositionPersistenceError_.clear();
+    }
+
+    if (dispositionPersistenceDirty_)
+    {
+        dispositionPersistenceDirty_ = false;
+        persistDeliveryDispositions();
+    }
+}
+
+void AgentLoop::persistDeliveryDispositions()
+{
+    // The caller holds mutex_: the durable snapshot and the in-memory operator
+    // decision are changed atomically with respect to status readers.
+    if (store_ == nullptr || !deliveryDispositionsLoaded_)
+        return;
+
+    if (dispositionPersistence_.submitted())
+    {
+        dispositionPersistenceDirty_ = true;
+        return;
+    }
+
+    protocol::Value value = protocol::Value::object();
+
+    for (const auto& entry : pendingDispositions_)
+    {
+        const char* name = nullptr;
+        switch (entry.second)
+        {
+            case PendingDisposition::Send:
+                name = "send";
+                break;
+            case PendingDisposition::Withhold:
+                name = "withhold";
+                break;
+            case PendingDisposition::Delete:
+                name = "delete";
+                break;
+            case PendingDisposition::Undecided:
+                break;
+        }
+
+        if (name != nullptr)
+            value.setMember(entry.first, protocol::Value::text(name));
+    }
+
+    dispositionPersistenceOwner_ = "agent-delivery-persist-" + sessionId_ + "-"
+                                 + std::to_string(++dispositionPersistenceSubmitCount_);
+    dispositionPersistence_ = store_->setSessionMetadata(
+        sessionId_, "agent_tool_result_delivery_dispositions",
+        value.serialize(), dispositionPersistenceOwner_);
+
+    if (!dispositionPersistence_.submitted())
+    {
+        deliveryDispositionsPersisted_ = false;
+        deliveryDispositionPersistenceError_ =
+            "the operator delivery disposition could not be persisted: "
+            + dispositionPersistence_.failureMessage;
+        blockingReason_ = deliveryDispositionPersistenceError_;
+    }
 }
 
 AgentStatus AgentLoop::status() const
@@ -456,6 +748,30 @@ AgentStatus AgentLoop::status() const
     status.paused = paused_.load();
     status.stopped = stopped_.load();
     status.interventionReason = interventionReason_;
+    status.blockingReason = blockingReason_;
+    status.restoration = restoration_;
+    status.restoration.lifecyclePersisted = lifecycleWrite_.lastSucceeded;
+    if (!lifecycleWrite_.lastSucceeded && !lifecycleWrite_.error.empty())
+        status.restoration.error = "the lifecycle state could not be persisted: " +
+                                   lifecycleWrite_.error;
+    status.providerSelection.provider = selectedProvider_;
+    status.providerSelection.model = selectedModel_;
+    status.providerSelection.source = selectionSource_;
+    status.providerSelection.loaded = selectionLoad_.done;
+    status.providerSelection.persisted = selectionWrite_.lastSucceeded;
+    status.providerSelection.error = !selectionWrite_.lastSucceeded
+        ? "the provider selection could not be persisted: " + selectionWrite_.error
+        : selectionLoad_.error;
+    status.contextLifecycle = contextLifecycle_;
+    status.blockingContextFailure = blockingContextFailure_;
+    status.observedSeq = blockingObservedSeq_;
+    status.coveredSeq = blockingCoveredSeq_;
+    status.activeContextRevision = blockingContextRevision_;
+    status.blockedDeliveryIds = blockedDeliveryIds_;
+    status.deliveryDispositionsLoaded = deliveryDispositionsLoaded_;
+    status.deliveryDispositionsPersisted = deliveryDispositionsPersisted_;
+    status.deliveryDispositionPersistenceError =
+        deliveryDispositionPersistenceError_;
     status.deliveredRequestCount = deliveredRequestIds_.size();
     status.lastDeliveredContextRevision = lastDeliveredContextRevision_;
     if (!arrangedRequestIds_.empty())
@@ -626,6 +942,7 @@ bool AgentLoop::settleOrphanedInvocation(const std::string& invocationId,
 AgentLoop::HistoryObservation AgentLoop::observeHistory()
 {
     std::string failureMessage;
+    observeDeliveryDispositionMetadata();
 
     if (store_ == nullptr)
     {
@@ -640,10 +957,15 @@ AgentLoop::HistoryObservation AgentLoop::observeHistory()
     // An outstanding observation is checked for its completion on every
     // opportunity first: the completion is consumed by this instance alone,
     // and the polling interval only governs when a fresh observation is
-    // submitted while one is still outstanding.
+    // submitted after the previous one settled.
     if (history_.submitted())
     {
         database::CompletedOperation record;
+
+        // Outstanding is established before the completion is taken: an
+        // operation that is neither outstanding nor retained afterwards
+        // had its completion dropped at the retained-record bound.
+        const bool outstanding = store_->scope()->isOutstanding(history_.handle);
 
         if (store_->scope()->takeCompletedFor(historyOwner_, record))
         {
@@ -655,17 +977,33 @@ AgentLoop::HistoryObservation AgentLoop::observeHistory()
                 return HistoryObservation::Failed;
             }
 
+            const bool finalInitialPage =
+                !initialScanDone_.load() && history_.outcome->records.size() < 256;
+
             processObservedRecords(history_.outcome->records);
             history_.outcome = nullptr;
 
-            // The first completed observation of the authoritative history is
-            // the initial scan; directions and invocations committed while the
-            // loop is running are newly available actionable information from
-            // here on.
-            initialScanDone_.store(true);
+            // The initial scan covers the complete bounded fetch sequence.
+            // Recovery candidates are not executable until a short final page
+            // proves that no immediately adjacent result page remains.
+            if (finalInitialPage)
+            {
+                initialScanDone_.store(true);
+
+                if (settings_.establishedByRestoration)
+                    holdRecoveredInvocations();
+                else
+                    admitRecoveredInvocations();
+            }
 
             return HistoryObservation::Observed;
         }
+
+        // A slow observation is awaited, never abandoned and resubmitted:
+        // abandoning queued work under load multiplies it until no
+        // observation completes for its submitter.
+        if (outstanding)
+            return HistoryObservation::Pending;
 
         if (elapsed < settings_.pollingInterval)
             return HistoryObservation::Pending;
@@ -704,6 +1042,17 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
             continue;
 
         processedRecordIds_.insert(record.id);
+
+        // History this loop instance did not itself commit establishes that
+        // the session existed before the loop: a restoration, not a new session.
+        if (record.id.find(instanceTag_) == std::string::npos)
+            priorHistory_ = true;
+
+        // The newest model-input position: what context construction and
+        // automatic evaluation actually depend on.
+        if (record.kind != session::recordThinking && record.kind != session::recordEvent &&
+            record.seq > contextInputSeq_)
+            contextInputSeq_ = record.seq;
 
         if (record.kind == session::recordUserMessage ||
             record.kind == session::recordMissionInstruction)
@@ -796,14 +1145,31 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
             invocationOutstandingAtMillis_[record.id] =
                 record.originAtMs > 0 ? static_cast<std::int64_t>(record.originAtMs) : 0;
 
-            // An invocation is collected here and admitted after the whole
-            // observation, so one already settled is never re-executed merely
-            // because its result was committed in the same batch.
-            outstandingInvocations.push_back(candidate);
+            // Retain the candidate until the complete initial historical scan
+            // is known. A result in the next bounded fetch page must retire it
+            // before it can become executable recovery work.
+            recoveryCandidates_[record.id] = candidate;
+
+            if (initialScanDone_)
+                outstandingInvocations.push_back(candidate);
         }
         else if (record.kind == session::recordToolResult && !record.parentId.empty())
         {
             knownResultInvocations_.insert(record.parentId);
+            recoveryCandidates_.erase(record.parentId);
+
+            const std::size_t heldBefore = heldRecoveryCandidates_.size();
+
+            if (heldRecoveryCandidates_.erase(record.parentId) != 0)
+            {
+                restoration_.heldRecoveredInvocations = heldRecoveryCandidates_.size();
+
+                // The held report follows the invocations still held; once a
+                // committed result settles the last one, nothing is held.
+                if (interventionReason_ == heldRecoveryReason(heldBefore))
+                    interventionReason_ = heldRecoveryCandidates_.empty()
+                        ? std::string() : heldRecoveryReason(heldRecoveryCandidates_.size());
+            }
 
             // Its result is committed: the outstanding information is retired, so
             // nothing stale is reported about an invocation that has settled.
@@ -879,6 +1245,10 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
                 // carried; a failed outcome retires the request standing and
                 // leaves every obligation it carried outstanding for the next
                 // eligible delivery boundary.
+                if (const json::Node* measurement = root.member("measurement");
+                    succeeded && measurement != nullptr)
+                    recordMeasurement(record, *measurement);
+
                 const json::Node* delivered = root.member("deliveredToolResultIds");
 
                 if (succeeded && delivered != nullptr && delivered->isArray())
@@ -914,22 +1284,70 @@ void AgentLoop::processObservedRecords(const std::vector<session::SessionRecord>
         }
     }
 
-    // An invocation whose result is not committed is outstanding work and is
-    // admitted for execution. Recreation therefore resumes it without a
-    // repeated operator instruction, and settled work stays history.
+    if (initialScanDone_)
+        for (const InvocationCandidate& candidate : outstandingInvocations)
+            if (knownResultInvocations_.count(candidate.recordId) == 0)
+                pendingInvocations_.push_back(candidate);
+}
+
+void AgentLoop::admitRecoveredInvocations()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
     std::size_t recoveredCount = 0;
 
-    for (const InvocationCandidate& candidate : outstandingInvocations)
-        if (knownResultInvocations_.count(candidate.recordId) == 0)
+    for (const auto& entry : recoveryCandidates_)
+        if (knownResultInvocations_.count(entry.first) == 0)
         {
-            pendingInvocations_.push_back(candidate);
+            pendingInvocations_.push_back(entry.second);
             ++recoveredCount;
         }
 
+    recoveryCandidates_.clear();
 
     if (recoveredCount > 0)
         interventionReason_ = std::to_string(recoveredCount) +
-            " outstanding tool invocations recovered from the committed records";
+            " outstanding tool invocation"
+            + (recoveredCount == 1 ? std::string() : std::string("s"))
+            + " recovered from the committed records";
+    else
+        interventionReason_.clear();
+}
+
+// A loop established by engine startup restoration does not execute
+// recovered invocations before its restoration decides that it runs: a
+// session restored paused awaits the operator, and nothing it left
+// outstanding is re-executed without them.
+void AgentLoop::holdRecoveredInvocations()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    heldRecoveryCandidates_ = std::move(recoveryCandidates_);
+    recoveryCandidates_.clear();
+    recoveryHeld_ = !heldRecoveryCandidates_.empty();
+    restoration_.heldRecoveredInvocations = heldRecoveryCandidates_.size();
+
+    if (recoveryHeld_)
+        interventionReason_ = heldRecoveryReason(heldRecoveryCandidates_.size());
+}
+
+void AgentLoop::releaseHeldRecoveredInvocations()
+{
+    if (!recoveryHeld_ || !restorationSettled_.load() || paused_.load())
+        return;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (interventionReason_ == heldRecoveryReason(heldRecoveryCandidates_.size()))
+            interventionReason_.clear();
+
+        recoveryHeld_ = false;
+        restoration_.heldRecoveredInvocations = 0;
+        recoveryCandidates_ = std::move(heldRecoveryCandidates_);
+        heldRecoveryCandidates_.clear();
+    }
+
+    admitRecoveredInvocations();
 }
 
 void AgentLoop::dispatchNext()
@@ -960,6 +1378,23 @@ bool AgentLoop::deliveryReady() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
 
+    if (!deliveryDispositionsLoaded_ ||
+        !deliveryDispositionPersistenceError_.empty())
+        return false;
+
+    // The Context Manager's projection covers the whole committed history, but
+    // the exclusions of withheld and deleted results are known only for the
+    // records this loop has observed. No request is arranged before the
+    // initial authoritative scan completes.
+    if (!initialScanDone_.load())
+        return false;
+
+    // Nothing is delivered before the restored lifecycle and provider
+    // selection are established: a restored session never runs on a default
+    // the operator did not choose.
+    if (!restorationSettled_.load())
+        return false;
+
     // One outstanding inference request per session: while an arranged request
     // is queued, executing or settling, no further request is constructed.
     // The next request waits for that settlement, and every eligible
@@ -988,6 +1423,107 @@ bool AgentLoop::deliveryReady() const
     return true;
 }
 
+std::string AgentLoop::deliveryReconstructionSignature(
+    const std::shared_ptr<context::InferenceContext>& active,
+    const std::vector<std::string>& missingResultIds) const
+{
+    std::string signature = "observed=" + std::to_string(observedSeq_)
+        + ";covered=" + std::to_string(active == nullptr ? 0 : active->coveredSeq())
+        + ";revision=" + std::to_string(active == nullptr ? 0 : active->revision())
+        + ";missing=";
+
+    for (const std::string& id : missingResultIds)
+        signature += "|" + id;
+
+    return signature;
+}
+
+std::vector<std::string> AgentLoop::eligibleUndeliveredResultIds() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    std::vector<std::string> ids;
+
+    for (const std::string& invocationId : knownResultInvocations_)
+    {
+        if (deliveredResults_.count(invocationId) != 0)
+            continue;
+
+        const auto disposition = pendingDispositions_.find(invocationId);
+        if (disposition != pendingDispositions_.end() &&
+            (disposition->second == PendingDisposition::Withhold ||
+             disposition->second == PendingDisposition::Delete))
+            continue;
+
+        ids.push_back(invocationId);
+    }
+
+    std::sort(ids.begin(), ids.end());
+    return ids;
+}
+
+void AgentLoop::publishDeliveryBlock(
+    const std::string& reason,
+    const std::vector<std::string>& missingResultIds,
+    const std::shared_ptr<context::InferenceContext>& active)
+{
+    std::string contextFailure;
+    const context::SessionContextState* contextState =
+        contextManager_ != nullptr ? contextManager_->sessionState(sessionId_) : nullptr;
+    if (contextState != nullptr)
+        contextFailure = contextState->lastConstructionFailure;
+
+    const std::string signature =
+        deliveryReconstructionSignature(active, missingResultIds);
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        blockingReason_ = reason;
+        blockingContextFailure_ = contextFailure;
+        blockingObservedSeq_ = observedSeq_;
+        blockingCoveredSeq_ = active == nullptr ? 0 : active->coveredSeq();
+        blockingContextRevision_ = active == nullptr ? 0 : active->revision();
+        blockedDeliveryIds_ = missingResultIds;
+        blockedSignature_ = signature;
+        interventionReason_ = reason;
+    }
+
+    if (nowTracker_ != nullptr)
+    {
+        protocol::Value payload = protocol::Value::object();
+        payload.setMember("reason", protocol::Value::text(reason));
+        payload.setMember("observedSeq", protocol::Value::integer(observedSeq_));
+        payload.setMember("coveredSeq",
+                          protocol::Value::integer(active == nullptr ? 0 : active->coveredSeq()));
+        payload.setMember("contextRevision",
+                          protocol::Value::integer(active == nullptr ? 0 : active->revision()));
+        payload.setMember("contextFailure", protocol::Value::text(contextFailure));
+
+        protocol::Value ids = protocol::Value::array(std::vector<protocol::Value>());
+        for (const std::string& id : missingResultIds)
+            ids.push(protocol::Value::text(id));
+        payload.setMember("blockedDeliveryIds", std::move(ids));
+
+        nowTracker_->observeIntervention(
+            sessionId_, "agent-delivery-block-" + sessionId_,
+            "delivery-blocked", "engine", reason, payload.serialize());
+    }
+}
+
+void AgentLoop::clearDeliveryBlock()
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (!blockingReason_.empty())
+        interventionReason_.clear();
+    blockingReason_.clear();
+    blockingContextFailure_.clear();
+    blockingObservedSeq_ = 0;
+    blockingCoveredSeq_ = 0;
+    blockingContextRevision_ = 0;
+    blockedDeliveryIds_.clear();
+    blockedSignature_.clear();
+    attemptedDeliveryReconstruction_.clear();
+}
+
 void AgentLoop::arrangeDelivery()
 {
     if (outgoing_ == nullptr)
@@ -1009,15 +1545,34 @@ void AgentLoop::arrangeDelivery()
     }
 
     std::shared_ptr<context::InferenceContext> active = contextManager_->activeContext(sessionId_);
+    std::vector<std::string> requiredResultIds = eligibleUndeliveredResultIds();
+    contextManager_->requireDeliveryResults(sessionId_, requiredResultIds);
 
     if (active == nullptr)
     {
         // Establish the active context automatically through the context
         // manager, including the first request of a newly created session. The
         // delivery remains needed until the construction settles.
-        const context::ContextBudget budget = contextManager_->budgetFor(sessionId_, selectedModel_);
+        const context::ContextBudget budget = contextManager_->budgetFor(sessionId_, selectedProvider_, selectedModel_);
 
-        contextManager_->requestConstruction(sessionId_, budget, true, nullptr, "");
+        const std::string signature =
+            deliveryReconstructionSignature(active, requiredResultIds);
+        const context::SessionContextState* state = contextManager_->sessionState(sessionId_);
+
+        if (state != nullptr && !state->lastConstructionFailure.empty() &&
+            attemptedDeliveryReconstruction_ == signature)
+        {
+            publishDeliveryBlock(
+                "delivery is blocked because the active context cannot be reconstructed",
+                requiredResultIds, active);
+            return;
+        }
+
+        if (!contextManager_->constructionPending(sessionId_))
+        {
+            attemptedDeliveryReconstruction_ = signature;
+            contextManager_->requestConstruction(sessionId_, budget, true, nullptr, "");
+        }
 
         return;
     }
@@ -1029,8 +1584,35 @@ void AgentLoop::arrangeDelivery()
         // existing prefix and stable ordering are preserved for cache
         // retention; the entire context is not reconstructed on every
         // inference request.
-        const context::ContextBudget budget = contextManager_->budgetFor(sessionId_, selectedModel_);
+        const context::ContextBudget budget = contextManager_->budgetFor(sessionId_, selectedProvider_, selectedModel_);
 
+        const std::string base =
+            deliveryReconstructionSignature(active, requiredResultIds);
+        const std::string reconcileSignature = base + ";mode=reconcile";
+        const std::string candidateSignature = base + ";mode=candidate";
+        const context::SessionContextState* state = contextManager_->sessionState(sessionId_);
+        const bool failed = state != nullptr && !state->lastConstructionFailure.empty();
+
+        if (contextManager_->constructionPending(sessionId_))
+            return;
+
+        if (failed && attemptedDeliveryReconstruction_ == reconcileSignature)
+        {
+            attemptedDeliveryReconstruction_ = candidateSignature;
+            contextManager_->requestConstruction(sessionId_, budget, false, nullptr, "");
+            return;
+        }
+
+        if (failed && attemptedDeliveryReconstruction_ == candidateSignature)
+        {
+            publishDeliveryBlock(
+                "delivery is blocked because authoritative information since the active "
+                "context cannot be reconciled or reconstructed within the admission budget",
+                requiredResultIds, active);
+            return;
+        }
+
+        attemptedDeliveryReconstruction_ = reconcileSignature;
         contextManager_->requestReconciliation(sessionId_, budget, nullptr, "");
 
         return;
@@ -1044,9 +1626,29 @@ void AgentLoop::arrangeDelivery()
     if (ceiling > 0 && active->remainingHeadroom() <= 0 &&
         contextManager_->candidateContext(sessionId_) == nullptr)
     {
-        const context::ContextBudget budget = contextManager_->budgetFor(sessionId_, selectedModel_);
+        const context::ContextBudget budget = contextManager_->budgetFor(sessionId_, selectedProvider_, selectedModel_);
+        const std::string signature =
+            deliveryReconstructionSignature(active, requiredResultIds)
+            + ";mode=ceiling-pressure";
+        const context::SessionContextState* state =
+            contextManager_->sessionState(sessionId_);
 
-        contextManager_->requestConstruction(sessionId_, budget, false, nullptr, "");
+        if (!contextManager_->constructionPending(sessionId_))
+        {
+            if (state != nullptr && !state->lastConstructionFailure.empty() &&
+                attemptedDeliveryReconstruction_ == signature)
+            {
+                publishDeliveryBlock(
+                    "delivery is blocked because context pressure requires reconstruction "
+                    "and the identical reconstruction already failed",
+                    requiredResultIds, active);
+                return;
+            }
+
+            attemptedDeliveryReconstruction_ = signature;
+            contextManager_->requestConstruction(
+                sessionId_, budget, false, nullptr, "");
+        }
     }
 
     const context::SessionContextState* contextState = contextManager_->sessionState(sessionId_);
@@ -1072,8 +1674,27 @@ void AgentLoop::arrangeDelivery()
     {
         // The reconciled or promoted context still trails the committed
         // position; reconciliation continues on the next opportunity.
-        const context::ContextBudget budget = contextManager_->budgetFor(sessionId_, selectedModel_);
+        const context::ContextBudget budget = contextManager_->budgetFor(sessionId_, selectedProvider_, selectedModel_);
 
+        const std::string signature =
+            deliveryReconstructionSignature(active, requiredResultIds)
+            + ";mode=post-promotion-reconcile";
+        const context::SessionContextState* state =
+            contextManager_->sessionState(sessionId_);
+
+        if (contextManager_->constructionPending(sessionId_))
+            return;
+
+        if (state != nullptr && !state->lastConstructionFailure.empty() &&
+            attemptedDeliveryReconstruction_ == signature)
+        {
+            publishDeliveryBlock(
+                "delivery is blocked because the promoted context cannot be reconciled "
+                "with the latest authoritative records", requiredResultIds, active);
+            return;
+        }
+
+        attemptedDeliveryReconstruction_ = signature;
         contextManager_->requestReconciliation(sessionId_, budget, nullptr, "");
 
         return;
@@ -1086,6 +1707,7 @@ void AgentLoop::arrangeDelivery()
     // record remains committed.
     queue::OutgoingInferenceRequest request;
     std::string requestId;
+    std::vector<std::string> missingResultIds;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1106,10 +1728,23 @@ void AgentLoop::arrangeDelivery()
                 !message.toolCallId.empty())
             {
                 const auto found = toolCallInvocationIds_.find(message.toolCallId);
-                if (found != toolCallInvocationIds_.end())
+                if (found != toolCallInvocationIds_.end() &&
+                    deliveredResults_.count(found->second) == 0)
                     request.deliveredToolResultIds.push_back(found->second);
             }
         }
+
+        std::sort(request.deliveredToolResultIds.begin(),
+                  request.deliveredToolResultIds.end());
+        request.deliveredToolResultIds.erase(
+            std::unique(request.deliveredToolResultIds.begin(),
+                        request.deliveredToolResultIds.end()),
+            request.deliveredToolResultIds.end());
+
+        std::set_difference(requiredResultIds.begin(), requiredResultIds.end(),
+                            request.deliveredToolResultIds.begin(),
+                            request.deliveredToolResultIds.end(),
+                            std::back_inserter(missingResultIds));
 
         // Request identities continue from the session's committed position. A
         // recreated instance therefore never reuses an identity history already
@@ -1125,6 +1760,10 @@ void AgentLoop::arrangeDelivery()
         request.prompt = lastUserContent_;
         request.messages = std::move(messages);
         request.contextRevision = active->revision();
+        request.contextLineage = active->lineage();
+        request.estimatedContextTokens = active->consumedEstimatedTokens();
+        request.estimatedPromptTokens = request.estimatedContextTokens +
+            contextManager_->estimatedRequestOverheadTokens(sessionId_);
         request.includeTools = true;
         // The session's reasoning budget setting travels with the request it
         // was held when the request was arranged. The provider connection
@@ -1132,8 +1771,77 @@ void AgentLoop::arrangeDelivery()
         request.sampling.reasoningBudgetTokens = reasoningBudgetTokens_;
         request.createdAt = std::chrono::steady_clock::now();
 
-        lastDeliveredContextRevision_ = active->revision();
     }
+
+    if (!missingResultIds.empty())
+    {
+        const context::ContextBudget budget =
+            contextManager_->budgetFor(sessionId_, selectedProvider_, selectedModel_);
+        const std::string base =
+            deliveryReconstructionSignature(active, missingResultIds);
+        const std::string candidateSignature = base + ";mode=candidate";
+        const std::shared_ptr<context::InferenceContext> candidate =
+            contextManager_->candidateContext(sessionId_);
+        const context::SessionContextState* state =
+            contextManager_->sessionState(sessionId_);
+
+        if (candidate != nullptr && state != nullptr && !state->candidateStale)
+        {
+            std::unordered_set<std::string> candidateIds;
+            for (const inference::CanonicalMessage& message : candidate->canonicalMessages())
+            {
+                if (message.role != inference::MessageRole::Tool ||
+                    message.toolCallId.empty())
+                    continue;
+
+                const auto found = toolCallInvocationIds_.find(message.toolCallId);
+                if (found != toolCallInvocationIds_.end())
+                    candidateIds.insert(found->second);
+            }
+
+            bool complete = true;
+            for (const std::string& id : requiredResultIds)
+                if (candidateIds.count(id) == 0)
+                {
+                    complete = false;
+                    break;
+                }
+
+            if (complete)
+            {
+                std::string message;
+                if (contextManager_->promoteCandidate(sessionId_, message))
+                    clearDeliveryBlock();
+                else
+                    publishDeliveryBlock(
+                        "the delivery-complete candidate context cannot be promoted: "
+                        + message, missingResultIds, active);
+                return;
+            }
+
+            publishDeliveryBlock(
+                "delivery is blocked because the candidate projection omits one or more "
+                "eligible undelivered tool results", missingResultIds, active);
+            return;
+        }
+
+        if (contextManager_->constructionPending(sessionId_))
+            return;
+
+        if (attemptedDeliveryReconstruction_ == candidateSignature)
+        {
+            publishDeliveryBlock(
+                "delivery is blocked because no valid projection includes every eligible "
+                "undelivered tool result", missingResultIds, active);
+            return;
+        }
+
+        attemptedDeliveryReconstruction_ = candidateSignature;
+        contextManager_->requestConstruction(sessionId_, budget, false, nullptr, "");
+        return;
+    }
+
+    clearDeliveryBlock();
 
     std::vector<std::string> deliveredResultIds = request.deliveredToolResultIds;
     const queue::QueueSubmission submission = outgoing_->submit(std::move(request));
@@ -1158,6 +1866,7 @@ void AgentLoop::arrangeDelivery()
         includedDeliveryIds_.clear();
         includedDeliveryIds_.insert(deliveredResultIds.begin(),
                                     deliveredResultIds.end());
+        lastDeliveredContextRevision_ = active->revision();
 
     }
     else if (submission == queue::QueueSubmission::Refused)
@@ -1166,6 +1875,697 @@ void AgentLoop::arrangeDelivery()
     }
 
     deliveryNeeded_ = false;
+}
+
+namespace
+{
+
+std::int64_t epochMillis()
+{
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+}
+
+void AgentLoop::submitMetadataLoad(MetadataLoad& load, const char* key)
+{
+    load.owner = std::string("agent-metadata-load-") + key + "-" + sessionId_ + "-" + instanceTag_;
+    load.operation = store_->getSessionMetadata(sessionId_, key, load.owner);
+
+    if (!load.operation.submitted())
+    {
+        load.done = true;
+        load.error = std::string("the durable ") + key + " could not be observed: " +
+                     load.operation.failureMessage;
+    }
+}
+
+bool AgentLoop::pollMetadataLoad(MetadataLoad& load)
+{
+    if (load.done || store_ == nullptr)
+        return false;
+
+    database::CompletedOperation completion;
+
+    if (!store_->scope()->takeCompletedFor(load.owner, completion))
+        return false;
+
+    load.done = true;
+
+    if (completion.status != database::OperationStatus::Succeeded ||
+        load.operation.outcome == nullptr || !load.operation.outcome->succeeded)
+        load.error = load.operation.outcome != nullptr && !load.operation.outcome->message.empty()
+            ? load.operation.outcome->message
+            : completion.message;
+    else
+    {
+        load.found = load.operation.outcome->found;
+        load.value = load.operation.outcome->value;
+    }
+
+    load.operation = session::Submitted<session::SessionMetadataOutcome>{};
+
+    return true;
+}
+
+void AgentLoop::writeMetadata(MetadataWrite& write, const char* key, const std::string& value)
+{
+    if (store_ == nullptr)
+        return;
+
+    // One write in flight per key; the latest value is written next.
+    if (write.operation.submitted())
+    {
+        write.pending = true;
+        write.pendingValue = value;
+        return;
+    }
+
+    write.conditional = false;
+    write.owner = std::string("agent-metadata-write-") + key + "-" + sessionId_ + "-" +
+                  instanceTag_ + "-" + std::to_string(++metadataSubmitCount_);
+    write.operation = store_->setSessionMetadata(sessionId_, key, value, write.owner);
+
+    if (!write.operation.submitted())
+    {
+        write.lastSucceeded = false;
+        write.error = write.operation.failureMessage;
+    }
+}
+
+void AgentLoop::writeMetadataIf(MetadataWrite& write, const char* key, const std::string& expected,
+                                const std::string& value)
+{
+    write.conditional = true;
+    write.expected = expected;
+    write.owner = std::string("agent-metadata-cas-") + key + "-" + sessionId_ + "-" +
+                  instanceTag_ + "-" + std::to_string(++metadataSubmitCount_);
+    write.operation = store_->replaceSessionMetadataIf(sessionId_, key, expected, value, write.owner);
+
+    if (!write.operation.submitted())
+    {
+        write.lastSucceeded = false;
+        write.lastApplied = false;
+        write.settledOnce = true;
+        write.error = write.operation.failureMessage;
+    }
+}
+
+bool AgentLoop::pollMetadataWrite(MetadataWrite& write, const char* key)
+{
+    if (store_ == nullptr || !write.operation.submitted())
+        return false;
+
+    database::CompletedOperation completion;
+
+    if (!store_->scope()->takeCompletedFor(write.owner, completion))
+        return false;
+
+    write.lastSucceeded = completion.status == database::OperationStatus::Succeeded &&
+                          write.operation.outcome != nullptr && write.operation.outcome->succeeded;
+    // A conditional write applies only when the stored value matched.
+    write.lastApplied = write.lastSucceeded &&
+                        (!write.conditional || write.operation.outcome->found);
+    write.settledOnce = true;
+
+    if (!write.lastSucceeded)
+        write.error = write.operation.outcome != nullptr && !write.operation.outcome->message.empty()
+            ? write.operation.outcome->message
+            : completion.message;
+    else
+        write.error.clear();
+
+    write.operation = session::Submitted<session::SessionMetadataOutcome>{};
+
+    if (write.pending)
+    {
+        write.pending = false;
+        writeMetadata(write, key, write.pendingValue);
+    }
+
+    return true;
+}
+
+void AgentLoop::persistLifecycle(const char* lifecycleState)
+{
+    if (store_ == nullptr || persistedLifecycleState_ == lifecycleState)
+        return;
+
+    persistedLifecycleState_ = lifecycleState;
+
+    LifecycleRecord record;
+    record.state = lifecycleState;
+    record.engineInstance = engineInstanceIdentity();
+    record.updatedAtMillis = epochMillis();
+
+    writeMetadata(lifecycleWrite_, lifecycleMetadataKey, serializeLifecycleRecord(record));
+}
+
+void AgentLoop::settleRestoration(bool run, const std::string& reason)
+{
+    const bool overridden = operatorLifecycleOverride_.load();
+
+    if (!overridden)
+        paused_.store(!run);
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        restoration_.phase = "settled";
+        restoration_.appliedState = paused_.load() ? lifecyclePaused : lifecycleRunning;
+        restoration_.reason = overridden
+            ? reason + "; the operator's explicit Pause/Resume during restoration stands"
+            : reason;
+    }
+
+    persistLifecycle(paused_.load() ? lifecyclePaused : lifecycleRunning);
+    lifecycleDirty_.store(false);
+    restorationSettled_.store(true);
+}
+
+void AgentLoop::observeRestoration()
+{
+    if (store_ == nullptr)
+        return;
+
+    // The persisted provider selection is restored as soon as it is read; an
+    // operator selection made in the meantime stands.
+    if (pollMetadataLoad(selectionLoad_))
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        ProviderSelectionRecord record;
+        std::string message;
+
+        if (!selectionLoad_.error.empty())
+            restoration_.error = "the persisted provider selection could not be read: " +
+                                 selectionLoad_.error;
+        else if (selectionLoad_.found &&
+                 !parseProviderSelectionRecord(selectionLoad_.value, record, message))
+            restoration_.error = "the persisted provider selection is malformed: " + message;
+        else if (selectionLoad_.found && selectedProvider_.empty() && selectedModel_.empty())
+        {
+            selectedProvider_ = record.provider;
+            selectedModel_ = record.model;
+            selectionSource_ = "persisted";
+        }
+    }
+
+    pollMetadataLoad(lifecycleLoad_);
+    pollMetadataLoad(authorizationLoad_);
+
+    if (restorationSettled_.load())
+    {
+        pollMetadataWrite(lifecycleWrite_, lifecycleMetadataKey);
+        pollMetadataWrite(selectionWrite_, providerSelectionMetadataKey);
+
+        if (lifecycleDirty_.exchange(false))
+            persistLifecycle(paused_.load() ? lifecyclePaused : lifecycleRunning);
+    }
+
+    // Selection persistence follows its restoration, so a stale read never
+    // overwrites the operator's choice.
+    std::string provider;
+    std::string model;
+    bool selectionChanged = false;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+
+        if (selectionLoad_.done && selectionDirty_)
+        {
+            selectionDirty_ = false;
+            writeMetadata(selectionWrite_, providerSelectionMetadataKey,
+                          serializeProviderSelectionRecord(
+                              ProviderSelectionRecord{ selectedProvider_, selectedModel_ }));
+        }
+
+        // Notified whenever the effective selection is first known or changes,
+        // so the engine resolves the selected provider's readiness itself.
+        const std::string notified = selectedProvider_ + "|" + selectedModel_;
+
+        if (selectionLoad_.done && !selectedProvider_.empty() && notified != notifiedSelection_)
+        {
+            notifiedSelection_ = notified;
+            selectionChanged = true;
+        }
+
+        provider = selectedProvider_;
+        model = selectedModel_;
+    }
+
+    if (selectionChanged && settings_.providerSelectionObserver)
+        settings_.providerSelectionObserver(sessionId_, provider, model);
+
+    if (restorationSettled_.load())
+        return;
+
+    if (!lifecycleLoad_.done || !selectionLoad_.done || !authorizationLoad_.done ||
+        !initialScanDone_.load())
+        return;
+
+    if (!restorationDecided_)
+    {
+        restorationDecided_ = true;
+
+        RestorationInputs inputs;
+        std::string message;
+
+        if (!lifecycleLoad_.error.empty())
+        {
+            // An unreadable lifecycle is restored paused: nothing is assumed.
+            inputs.lifecycleFound = true;
+            inputs.lifecycle.state = "unknown";
+            std::lock_guard<std::mutex> lock(mutex_);
+            restoration_.error = "the persisted lifecycle could not be read: " + lifecycleLoad_.error;
+        }
+        else if (lifecycleLoad_.found)
+        {
+            inputs.lifecycleFound = true;
+
+            if (!parseLifecycleRecord(lifecycleLoad_.value, inputs.lifecycle, message))
+            {
+                inputs.lifecycle = LifecycleRecord{};
+                inputs.lifecycle.state = "unknown";
+                std::lock_guard<std::mutex> lock(mutex_);
+                restoration_.error = "the persisted lifecycle is malformed: " + message;
+            }
+        }
+
+        RestartAuthorization authorization;
+
+        if (authorizationLoad_.found &&
+            parseRestartAuthorization(authorizationLoad_.value, authorization, message) &&
+            authorization.state == authorizationAuthorized &&
+            authorization.authorizedByInstance != engineInstanceIdentity())
+            inputs.authorizationAvailable = true;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            inputs.priorHistory = priorHistory_;
+        }
+
+        inputs.resumeOnEngineRestart = settings_.resumeOnEngineRestart;
+        inputs.operatorEstablished = !settings_.establishedByRestoration;
+        inputs.currentInstance = engineInstanceIdentity();
+
+        restorationDecision_ = decideRestoration(inputs);
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            restoration_.restoration = restorationDecision_.restoration;
+            restoration_.previousState = restorationDecision_.previousState;
+        }
+
+        if (restorationDecision_.consumeAuthorization)
+        {
+            // Consumed exactly once: the compare-and-set applies only while
+            // the stored authorization is still the one read here.
+            authorization.state = authorizationConsumed;
+            authorization.consumedByInstance = engineInstanceIdentity();
+            authorization.consumedAtMillis = epochMillis();
+            authorization.applied = restorationDecision_.run;
+            authorization.outcome = restorationDecision_.reason;
+
+            writeMetadataIf(authorizationWrite_, restartAuthorizationMetadataKey,
+                            authorizationLoad_.value, serializeRestartAuthorization(authorization));
+            awaitingAuthorization_ = true;
+            return;
+        }
+
+        settleRestoration(restorationDecision_.run, restorationDecision_.reason);
+        return;
+    }
+
+    if (awaitingAuthorization_)
+    {
+        pollMetadataWrite(authorizationWrite_, restartAuthorizationMetadataKey);
+
+        if (!authorizationWrite_.settledOnce)
+            return;
+
+        awaitingAuthorization_ = false;
+
+        const bool consumed = authorizationWrite_.lastApplied;
+        bool run = restorationDecision_.run;
+        std::string reason = restorationDecision_.reason;
+
+        {
+            std::lock_guard<std::mutex> lock(mutex_);
+            restoration_.authorizationConsumed = consumed;
+
+            if (!consumed)
+                restoration_.error = authorizationWrite_.lastSucceeded
+                    ? "the restart continuation authorization was consumed by another restoration"
+                    : "the restart continuation authorization could not be consumed: " +
+                          authorizationWrite_.error;
+        }
+
+        if (!consumed && restorationDecision_.runRequiresAuthorization)
+        {
+            run = false;
+            reason = "the session was running, but its restart continuation authorization "
+                     "could not be consumed; restored paused, awaiting the operator";
+        }
+
+        settleRestoration(run, reason);
+    }
+}
+
+void AgentLoop::recordMeasurement(const session::SessionRecord& record,
+                                  const json::Node& measurement)
+{
+    // The caller holds mutex_.
+    if (contextManager_ == nullptr)
+        return;
+
+    bool usageReported = false;
+    context::MeasuredRequestUsage usage;
+    usage.requestId = record.requestId;
+
+    std::string message;
+
+    if (const json::Node* node = measurement.member("usageReported"))
+        readNodeBoolean(*node, usageReported);
+
+    const auto integer = [&measurement, &message](const char* name, std::int64_t& output)
+    {
+        if (const json::Node* node = measurement.member(name))
+            node->asInteger(output, message);
+    };
+
+    integer("promptTokens", usage.promptTokens);
+    integer("cachedTokens", usage.cachedTokens);
+    integer("contextRevision", usage.contextRevision);
+    integer("estimatedContextTokens", usage.estimatedContextTokens);
+    integer("estimatedPromptTokens", usage.estimatedPromptTokens);
+
+    if (const json::Node* node = measurement.member("contextLineage"))
+        readNodeString(*node, usage.lineage);
+    if (const json::Node* node = measurement.member("provider"))
+        readNodeString(*node, usage.provider);
+
+    if (const json::Node* node = measurement.member("model"))
+        readNodeString(*node, usage.model);
+
+    if (usageReported && usage.promptTokens > 0)
+        contextManager_->recordMeasuredUsage(sessionId_, usage);
+}
+
+void AgentLoop::maintainContext()
+{
+    if (contextManager_ == nullptr || !restorationSettled_.load() || !initialScanDone_.load())
+        return;
+
+    std::string provider;
+    std::string model;
+    std::int64_t inputSeq = 0;
+    std::string blockingReason;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        provider = selectedProvider_;
+        model = selectedModel_;
+        inputSeq = contextInputSeq_;
+        blockingReason = blockingReason_;
+    }
+    // The context manager decides calibration validity against the session's
+    // current provider/model selection; the loop notes it as it holds it.
+    contextManager_->noteProviderSelection(sessionId_, provider, model);
+
+    const std::shared_ptr<context::InferenceContext> active =
+        contextManager_->activeContext(sessionId_);
+
+    const auto setPhase = [this](const std::string& phase, const std::string& reason)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        contextLifecycle_.phase = phase;
+        contextLifecycle_.reason = reason;
+    };
+
+    if (active != nullptr)
+    {
+        setPhase("established", "the active context is established at revision " +
+                                    std::to_string(active->revision()));
+        evaluateCandidateAutomatically(active);
+        return;
+    }
+
+    if (contextManager_->constructionPending(sessionId_))
+    {
+        setPhase("constructing", "the active context is being constructed");
+        return;
+    }
+
+    if (inputSeq == 0)
+    {
+        setPhase("awaiting-input", "the session has no model input; the context is "
+                                   "established with its first input");
+        return;
+    }
+
+    // Delivery constructs its own context; establishment never competes with
+    // it, and a delivery block's failed construction is not retried here.
+    if (!blockingReason.empty())
+    {
+        setPhase("failed", blockingReason);
+        return;
+    }
+
+    if (deliveryNeeded_.load() && !paused_.load())
+    {
+        setPhase("constructing", "the active context is established by the pending delivery");
+        return;
+    }
+
+    // The context is established against the resolved provider/model capacity;
+    // a capacity still being discovered is waited for, never guessed.
+    if (!provider.empty() && settings_.capacityResolutionSettled &&
+        !settings_.capacityResolutionSettled(provider, model))
+    {
+        setPhase("awaiting-capacity", "model discovery for provider " + provider +
+                                          " has not settled; the context is established "
+                                          "once its capacity is resolved");
+        return;
+    }
+
+    const context::ContextBudget budget = contextManager_->budgetFor(sessionId_, provider, model);
+    const std::string signature =
+        provider + "|" + model + "|" +
+        (budget.capacityTokens.has_value() ? std::to_string(*budget.capacityTokens) : "-") + "|" +
+        std::to_string(inputSeq);
+
+    // Unchanged inputs are never constructed twice; a failure stands until an
+    // input changes or the operator explicitly reconstructs.
+    if (signature == establishSignature_)
+    {
+        const context::SessionContextState* state = contextManager_->sessionState(sessionId_);
+
+        if (state != nullptr && !state->lastConstructionFailure.empty())
+            setPhase("failed", state->lastConstructionFailure);
+
+        return;
+    }
+
+    establishSignature_ = signature;
+
+    if (contextManager_->requestConstruction(sessionId_, budget, true, nullptr, ""))
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++contextLifecycle_.automaticConstructionCount;
+        contextLifecycle_.phase = "constructing";
+        contextLifecycle_.reason = "the active context is being established automatically";
+    }
+    else
+        setPhase("failed", "the automatic context construction could not be requested");
+}
+
+void AgentLoop::evaluateCandidateAutomatically(
+    const std::shared_ptr<context::InferenceContext>& active)
+{
+    const context::CandidateEvaluationPolicy policy = contextManager_->candidateEvaluationPolicy();
+    context::CandidateEvaluationState evaluation = contextManager_->candidateEvaluation(sessionId_);
+    const context::CandidateEvaluationState before = evaluation;
+
+    std::int64_t inputSeq = 0;
+    bool requestOutstanding = false;
+    bool deliveryBlocked = false;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        inputSeq = contextInputSeq_;
+        requestOutstanding = !arrangedRequestIds_.empty();
+        deliveryBlocked = !blockingReason_.empty();
+    }
+
+    evaluation.thresholdPercent = policy.evaluationThresholdPercent;
+    evaluation.activeRevision = active->revision();
+    evaluation.inputSeq = inputSeq;
+
+    const auto record = [this, &before](const context::CandidateEvaluationState& next)
+    {
+        if (next.state != before.state || next.reason != before.reason ||
+            next.evaluationCount != before.evaluationCount ||
+            next.activeRevision != before.activeRevision ||
+            next.thresholdPercent != before.thresholdPercent ||
+            static_cast<std::int64_t>(next.utilizationPercent * 10) !=
+                static_cast<std::int64_t>(before.utilizationPercent * 10))
+            contextManager_->recordCandidateEvaluation(sessionId_, next);
+    };
+
+    if (evaluationAwaitingCandidate_)
+    {
+        if (contextManager_->constructionPending(sessionId_))
+            return;
+
+        evaluationAwaitingCandidate_ = false;
+
+        const std::shared_ptr<context::InferenceContext> candidate =
+            contextManager_->candidateContext(sessionId_);
+
+        if (candidate != nullptr && candidate->revision() > evaluationCandidateBaseline_)
+        {
+            // The decision is recorded for the operator; evaluation never
+            // promotes. Promotion stays at the existing safe boundaries.
+            const context::CompactionDecision decision =
+                contextManager_->evaluateCompaction(sessionId_);
+
+            evaluation.state = "evaluated";
+            ++evaluation.evaluationCount;
+            // Evaluation and promotion are distinct decisions: the candidate is
+            // computed and reported independently of whether promotion is
+            // advantageous. Preserving the provider's existing prompt cache is a
+            // valid reason not to promote a candidate; it is not a valid reason
+            // not to calculate one.
+            evaluation.reason = "candidate revision " + std::to_string(candidate->revision()) +
+                                " evaluated; promotion is a distinct decision and is not automatic";
+
+            if (!decision.reasoning.empty())
+                evaluation.reason += " — promotion: " + decision.reasoning;
+        }
+        else
+        {
+            const context::SessionContextState* state = contextManager_->sessionState(sessionId_);
+            evaluation.state = "failed";
+            evaluation.reason = state != nullptr && !state->lastConstructionFailure.empty()
+                ? state->lastConstructionFailure
+                : (candidate == nullptr
+                       ? std::string("the candidate construction settled without a candidate")
+                       : "the candidate construction settled without a new candidate (candidate "
+                         "revision " + std::to_string(candidate->revision()) + ", baseline " +
+                         std::to_string(evaluationCandidateBaseline_) + ")");
+        }
+
+        record(evaluation);
+        return;
+    }
+
+    if (!policy.enabled)
+    {
+        evaluation.state = "disabled";
+        evaluation.reason = "automatic candidate evaluation is disabled "
+                            "(context.candidateEvaluation.enabled)";
+        record(evaluation);
+        return;
+    }
+
+    const context::ContextAccounting accounting = contextManager_->accounting(sessionId_, false);
+
+    if (!accounting.capacityEstablished || accounting.capacityTokens <= 0)
+    {
+        evaluation.state = "awaiting-capacity";
+        evaluation.reason = "the provider/model capacity is not established";
+        record(evaluation);
+        return;
+    }
+
+    evaluation.utilizationPercent = static_cast<double>(accounting.projectedTokens) * 100.0 /
+                                    static_cast<double>(accounting.capacityTokens);
+
+    if (evaluation.utilizationPercent < static_cast<double>(policy.evaluationThresholdPercent))
+    {
+        evaluation.state = "below-threshold";
+        evaluation.reason = "utilization is below the evaluation threshold; the candidate "
+                            "mirrors the active context";
+        record(evaluation);
+        return;
+    }
+
+    const std::string signature =
+        std::to_string(active->revision()) + "|" + std::to_string(inputSeq) + "|" +
+        std::to_string(accounting.capacityTokens) + "|" +
+        std::to_string(active->excluded().size()) + "|" +
+        std::to_string(policy.evaluationThresholdPercent);
+
+    // Unchanged inputs are never evaluated twice.
+    if (signature == evaluationSignature_)
+        return;
+
+    // Evaluation never competes with delivery: it waits until no request is
+    // outstanding or about to be arranged, and no construction is in progress.
+    // A paused loop arranges no delivery, so pending delivery does not defer
+    // it unless delivery is blocked on the context itself.
+    if (requestOutstanding || deliveryBlocked ||
+        (deliveryNeeded_.load() && !paused_.load()) ||
+        contextManager_->constructionPending(sessionId_))
+        return;
+
+    evaluationSignature_ = signature;
+
+    std::int64_t baseline = active->revision();
+    if (const std::shared_ptr<context::InferenceContext> existing =
+            contextManager_->candidateContext(sessionId_))
+        baseline = std::max(baseline, existing->revision());
+    evaluationCandidateBaseline_ = baseline;
+
+    const context::ContextBudget budget = active->budget();
+
+    if (contextManager_->requestConstruction(sessionId_, budget, false, nullptr, ""))
+    {
+        evaluationAwaitingCandidate_ = true;
+        evaluation.state = "evaluating";
+        evaluation.reason = "utilization is at or above the evaluation threshold; a candidate "
+                            "is being constructed";
+
+        std::lock_guard<std::mutex> lock(mutex_);
+        ++contextLifecycle_.automaticEvaluationCount;
+    }
+    else
+    {
+        evaluation.state = "failed";
+        evaluation.reason = "the candidate construction could not be requested";
+    }
+
+    record(evaluation);
+}
+
+void AgentLoop::notifyLifecycle()
+{
+    if (!settings_.lifecycleObserver)
+        return;
+
+    std::string summary;
+
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        summary = restoration_.phase + "|" + restoration_.appliedState + "|" + restoration_.error +
+                  "|" + selectedProvider_ + "|" + selectedModel_ + "|" + selectionSource_ + "|" +
+                  contextLifecycle_.phase + "|" + (paused_.load() ? "p" : "r");
+    }
+
+    if (contextManager_ != nullptr)
+    {
+        const context::CandidateEvaluationState evaluation =
+            contextManager_->candidateEvaluation(sessionId_);
+        summary += "|" + evaluation.state + "|" + std::to_string(evaluation.evaluationCount);
+    }
+
+    if (summary == lastNotifiedLifecycle_)
+        return;
+
+    lastNotifiedLifecycle_ = summary;
+    settings_.lifecycleObserver(sessionId_);
 }
 
 void AgentLoop::requestInterruption(const std::string& reason)
@@ -1187,6 +2587,11 @@ void AgentLoop::execute()
             }
 
             const auto observation = observeHistory();
+
+            observeRestoration();
+            releaseHeldRecoveredInvocations();
+            maintainContext();
+            notifyLifecycle();
 
             if (observation == HistoryObservation::Failed)
             {
@@ -1251,20 +2656,41 @@ void AgentLoop::execute()
             // queued command is settled truthfully before it executes. The loop
             // does not assert that termination succeeded; those subsystems
             // report what actually happened.
-            std::vector<std::shared_ptr<workers::ToolWorker>> live;
-
+            if (!stopPersistenceSubmitted_)
             {
-                std::lock_guard<std::mutex> lock(mutex_);
+                std::vector<std::shared_ptr<workers::ToolWorker>> live;
 
-                for (const std::weak_ptr<workers::ToolWorker>& weak : spawnedWorkers_)
-                    if (std::shared_ptr<workers::ToolWorker> worker = weak.lock())
-                        live.push_back(std::move(worker));
+                {
+                    std::lock_guard<std::mutex> lock(mutex_);
+
+                    for (const std::weak_ptr<workers::ToolWorker>& weak : spawnedWorkers_)
+                        if (std::shared_ptr<workers::ToolWorker> worker = weak.lock())
+                            live.push_back(std::move(worker));
+                }
+
+                for (const std::shared_ptr<workers::ToolWorker>& worker : live)
+                    worker->requestCancellation();
+
+                // The operator's Stop is durable: a stopped session is never
+                // resumed by a later engine restart. Engine shutdown does not
+                // pass through here and leaves the last lifecycle state as is.
+                stopPersistenceSubmitted_ = true;
+                shutdownStartedAt_ = std::chrono::steady_clock::now();
+
+                if (store_ != nullptr)
+                    persistLifecycle(lifecycleStopped);
             }
 
-            for (const std::shared_ptr<workers::ToolWorker>& worker : live)
-                worker->requestCancellation();
+            if (store_ != nullptr)
+                pollMetadataWrite(lifecycleWrite_, lifecycleMetadataKey);
 
-            state = system::FINISHED;
+            const bool lifecycleSettled = store_ == nullptr ||
+                (!lifecycleWrite_.operation.submitted() && !lifecycleWrite_.pending);
+
+            // Bounded: an unavailable store never holds the loop open.
+            if (lifecycleSettled ||
+                std::chrono::steady_clock::now() - shutdownStartedAt_ > std::chrono::seconds(2))
+                state = system::FINISHED;
         }
 
         break;

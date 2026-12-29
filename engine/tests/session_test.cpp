@@ -1053,6 +1053,81 @@ void checkBudgetAndHeadroom()
 
     require(TokenEstimator::countingIsEstimate,
             "token counting is explicitly an estimate in this engine");
+
+    StateMachineList capacityMachines;
+    SessionReadinessStore capacityReadiness;
+    NowTracker capacityNow;
+    ContextManager capacityManager(capacityMachines, nullptr, engineScopeName,
+                                   capacityReadiness, &capacityNow, nullptr,
+                                   ContextSelectionPolicy());
+    capacityManager.establishModelCapacity("provider-large", "same-model", 1048576);
+    capacityManager.establishModelCapacity("provider-small", "same-model", 524288);
+
+    require(capacityManager.budgetFor("capacity-session",
+                                      "provider-large", "same-model")
+                .capacityTokens.value_or(0) == 1048576 &&
+            capacityManager.budgetFor("capacity-session",
+                                      "provider-small", "same-model")
+                .capacityTokens.value_or(0) == 524288,
+            "reported context capacity is scoped by provider and model identity");
+}
+
+void checkNonTransmittedInternalRecordsNotAccounted()
+{
+    std::cout << "session-internal-records-excluded-from-context-accounting\n";
+
+    std::vector<SessionRecord> records;
+
+    SessionRecord user;
+    user.id = "user-1";
+    user.seq = 1;
+    user.kind = recordUserMessage;
+    user.role = "user";
+    user.content = "Continue the assigned mission.";
+    records.push_back(user);
+
+    SessionRecord thinking;
+    thinking.id = "thinking-1";
+    thinking.seq = 2;
+    thinking.kind = recordThinking;
+    thinking.role = "assistant";
+    thinking.content = std::string(8000, 't');
+    records.push_back(thinking);
+
+    SessionRecord evidence;
+    evidence.id = "evidence-1";
+    evidence.seq = 3;
+    evidence.kind = recordEvidence;
+    evidence.role = "engine";
+    evidence.content = "composition evidence";
+    evidence.payload = "{\"result\":\"" + std::string(12000, 'e') + "\"}";
+    records.push_back(evidence);
+
+    SessionRecord event;
+    event.id = "event-1";
+    event.seq = 4;
+    event.kind = recordEvent;
+    event.payload = "{\"succeeded\":true,\"deliveredToolResultIds\":[\"one\",\"two\"]}";
+    records.push_back(event);
+
+    const ContextBuildResult built = ContextBuilder::build(
+        "internal-record-accounting", records, {}, {}, ContextSelectionPolicy(),
+        ContextBudget(), false, "");
+
+    require(built.succeeded, "the context containing internal records was built");
+
+    const std::vector<inference::CanonicalMessage> messages =
+        built.context.canonicalMessages();
+
+    require(built.context.coveredSeq() == 4,
+            "non-transmitted records still advance the authoritative covered position");
+    require(built.context.items().size() == 1,
+            "thinking, evidence and outcome events are not context items");
+    require(built.context.consumedEstimatedTokens() < 100,
+            "non-transmitted internal payloads do not consume admission accounting");
+    require(messages.size() == 1 &&
+            messages.front().role == inference::MessageRole::User,
+            "only model-facing records become canonical messages");
 }
 
 void checkEssentialFitFailure()
@@ -2247,6 +2322,7 @@ void checkCapabilityInvoke()
     protocol::Value submitArguments = protocol::Value::object();
     submitArguments.setMember("sessionId", protocol::Value::text("cap-session"));
     submitArguments.setMember("content", protocol::Value::text("native control test"));
+    submitArguments.setMember("provider", protocol::Value::text("fixture-provider"));
     submitRequest.arguments = std::move(submitArguments);
     protocol::InvocationOutcome submitOutcome = capability.invoke(submitRequest, invokeError);
     require(submitOutcome.succeeded, "user intervention can be submitted while paused");
@@ -3738,6 +3814,8 @@ int main(int argc, char** argv)
     else if (check == "session-purpose-persistence") checkPurposePersistence();
     else if (check == "session-reasoning-budget-persistence") checkReasoningBudgetPersistence();
     else if (check == "session-origin-defaulting") checkOriginSessionDefaulting();
+    else if (check == "session-internal-records-excluded-from-context-accounting")
+        checkNonTransmittedInternalRecordsNotAccounted();
     else
     {
         std::cout << "unknown check: " << check << '\n';

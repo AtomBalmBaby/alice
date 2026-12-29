@@ -40,6 +40,12 @@ function initAgent(app)
             const result = await app.invoke("session.agent.status", { sessionId: app.state.selectedSession });
             app.state.agentStatus = result.content;
             statusError = "";
+
+            if (result.content !== null && result.content.providerSelection !== undefined
+                && app.widgets.providers !== undefined
+                && typeof app.widgets.providers.adoptSessionSelection === "function")
+                app.widgets.providers.adoptSessionSelection(app.state.selectedSession,
+                    result.content.providerSelection);
         }
         catch (invocationError)
         {
@@ -395,6 +401,61 @@ function formatDuration(milliseconds)
                     : "");
             statusContainer.appendChild(meta);
 
+            // Engine-owned restoration and provider readiness, reported as the
+            // engine holds them.
+            const restoration = status.restoration ?? null;
+            if (restoration !== null)
+            {
+                const line = document.createElement("div");
+                line.className = restoration.error ? "error-text" : "hint";
+                let text = "restoration " + restoration.phase;
+                if (restoration.phase === "settled")
+                    text += ": " + restoration.appliedState
+                        + (restoration.previousState ? " (was " + restoration.previousState + ")" : "");
+                if (restoration.reason)
+                    text += " — " + restoration.reason;
+                if (restoration.error)
+                    text += " · " + restoration.error;
+                line.textContent = text;
+                statusContainer.appendChild(line);
+            }
+
+            const selection = status.providerSelection ?? null;
+            if (selection !== null)
+            {
+                const readiness = selection.readiness ?? null;
+                const line = document.createElement("div");
+                line.className = readiness !== null && readiness.ready !== true
+                    && (readiness.discovery === "failed" || readiness.resolved === false) && selection.provider
+                    ? "error-text" : "hint";
+                let text = "provider " + (selection.provider || "not selected")
+                    + (selection.model ? " / " + selection.model : "")
+                    + " (" + selection.source + ")";
+                if (readiness !== null)
+                    text += ": " + (readiness.ready === true ? "ready" : "discovery " + readiness.discovery)
+                        + (readiness.message ? " — " + readiness.message : "");
+                if (selection.error)
+                    text += " · " + selection.error;
+                line.textContent = text;
+                statusContainer.appendChild(line);
+            }
+            if (typeof status.blockingReason === "string" && status.blockingReason !== "")
+            {
+                const blocked = document.createElement("div");
+                blocked.className = "error-text";
+                const facts = [
+                    "delivery blocked: " + status.blockingReason,
+                    "observed seq " + (status.observedSeq ?? 0),
+                    "context covered seq " + (status.coveredSeq ?? 0),
+                    "revision " + (status.activeContextRevision ?? 0)
+                ];
+                if (typeof status.blockingContextFailure === "string"
+                    && status.blockingContextFailure !== "")
+                    facts.push(status.blockingContextFailure);
+                blocked.textContent = facts.join(" · ");
+                statusContainer.appendChild(blocked);
+            }
+
             // The concise supervisor state: the setting, the disposition
             // state, the attempts, the outstanding obligation, the suspension
             // reason and the last decision with its provenance. These are
@@ -522,7 +583,7 @@ function formatDuration(milliseconds)
             {
                 const heading = document.createElement("div");
                 heading.className = "hint";
-                heading.textContent = "Committed results awaiting the operator's delivery decision:";
+                heading.textContent = "Committed results with unsettled delivery:";
                 pendingContainer.appendChild(heading);
 
                 const bulkRow = document.createElement("div");

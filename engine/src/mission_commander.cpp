@@ -495,10 +495,15 @@ MissionCommander::HistoryObservation MissionCommander::observeHistory()
 
     // An outstanding observation is checked for its completion on every
     // opportunity first; the polling interval only governs when a fresh
-    // observation is submitted while one is still outstanding.
+    // observation is submitted after the previous one settled.
     if (history_.submitted())
     {
         database::CompletedOperation record;
+
+        // Outstanding is established before the completion is taken: an
+        // operation that is neither outstanding nor retained afterwards
+        // had its completion dropped at the retained-record bound.
+        const bool outstanding = store_->scope()->isOutstanding(history_.handle);
 
         if (store_->scope()->takeCompletedFor(historyOwner_, record))
         {
@@ -511,6 +516,12 @@ MissionCommander::HistoryObservation MissionCommander::observeHistory()
 
             return HistoryObservation::Observed;
         }
+
+        // A slow observation is awaited, never abandoned and resubmitted:
+        // abandoning queued work under load multiplies it until no
+        // observation completes for its submitter.
+        if (outstanding)
+            return HistoryObservation::Pending;
 
         if (elapsed < settings_.observationInterval)
             return HistoryObservation::Pending;

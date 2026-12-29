@@ -584,6 +584,15 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     if (inferenceCapability)
         inferenceCapability->setContextManager(contextManager.get());
 
+    // Automatic candidate evaluation (alice.json context.candidateEvaluation).
+    {
+        context::CandidateEvaluationPolicy evaluationPolicy;
+        evaluationPolicy.enabled = startup.candidateEvaluation.enabled;
+        evaluationPolicy.evaluationThresholdPercent =
+            startup.candidateEvaluation.evaluationThresholdPercent;
+        contextManager->setCandidateEvaluationPolicy(evaluationPolicy);
+    }
+
 
     // --- Mission Commander foundation (Mission 13.2) -------------------------
     //
@@ -634,6 +643,27 @@ int runProductionEngine(const ProductionEnginePaths& paths)
         sessionCapability->setReadFragmentationPolicy(fragmentationPolicy);
     }
 
+    // Engine-owned session restoration: the restart policy, the selected
+    // providers' model discovery and the establishment of every active,
+    // not-stopped session's loop once the store is ready. Neither the browser
+    // nor the operator initiates it.
+    sessionCapability->setSessionRestorationPolicy(startup.sessionRestoration.resumeOnEngineRestart);
+    sessionCapability->setConfiguredProviderDefault(
+        startup.providerSelection.defaultProvider,
+        startup.providerSelection.defaultModel);
+
+    if (inferenceCapability)
+        sessionCapability->setProviderDiscovery(
+            [inference = inferenceCapability.get()](
+                const std::string& provider,
+                capabilities::NativeSessionCapability::DiscoveryCompletion completion)
+            {
+                return inference->requestEngineDiscovery(provider, std::move(completion));
+            });
+
+    const std::shared_ptr<StateMachine> startupRestoration =
+        sessionCapability->beginStartupRestoration();
+
 
     // --- Listening endpoint and protocol sessions ---------------------------
     auto listener = machines.create<transport::TcpListener>(transportSettings, machines, directory,
@@ -679,7 +709,10 @@ int runProductionEngine(const ProductionEnginePaths& paths)
         // originating participant, capability namespace and operation, frequency,
         // lifecycle and outstanding protocol requests — published into each
         // record through the existing diagnostic contract.
-        [context]() { return context->invocationActivity(); });
+        [context]() { return context->invocationActivity(); },
+        [sessionCapability = sessionCapability.get()]() {
+            return sessionCapability->agentDeliveryDiagnostics();
+        });
 
     ::signal(SIGINT, requestProductionShutdown);
     ::signal(SIGTERM, requestProductionShutdown);
@@ -715,6 +748,7 @@ int runProductionEngine(const ProductionEnginePaths& paths)
         changeNotifier->requestState(alice::engine::system::SHUTDOWN);
         sessionCommitNotifier->requestState(alice::engine::system::SHUTDOWN);
         activityNotifier->requestState(alice::engine::system::SHUTDOWN);
+        startupRestoration->requestState(alice::engine::system::SHUTDOWN);
 
         // Outstanding inference obligations settle through their own states:
         // cancellation is requested so running transfers abort promptly.

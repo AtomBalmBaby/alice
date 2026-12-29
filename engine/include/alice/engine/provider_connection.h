@@ -35,6 +35,7 @@
 #include "alice/engine/configuration_loader.h"
 #include "alice/engine/mission_commander.h"
 #include "alice/engine/inference_provider.h"
+#include "alice/engine/prefix_continuity.h"
 #include "alice/engine/model_tool_adapter.h"
 #include "alice/engine/outgoing_inference.h"
 #include "alice/engine/protocol.h"
@@ -48,7 +49,7 @@ namespace alice::engine::connection
 // Explicit resource boundaries and selection for one provider connection.
 struct ProviderConnectionSettings
 {
-    // The configured provider entry selection. Empty selects the intent role.
+    // The configured provider entry selection. Empty means no selection.
     std::string providerSelection;
 
     // The model override, when one is selected.
@@ -228,6 +229,7 @@ private:
 
     // Accumulated coherent result of the request being served.
     inference::InferenceResult accumulated_;
+    inference::PrefixComparison prefixComparison_;
     std::vector<inference::InferenceEvent> pendingEvents_;
 
     std::chrono::steady_clock::time_point startedAt_{};

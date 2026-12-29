@@ -124,6 +124,41 @@ struct ReadFragmentationPolicy
 
 // The effective configuration established for one startup. Every field states
 // what is actually in effect; absence stays absence and is never invented.
+// The session lifecycle restoration policy: ~/.alice/alice.json
+// "session.resumeOnEngineRestart". Default false: restored sessions resume
+// paused, awaiting the operator.
+struct SessionRestorationPolicy
+{
+    bool resumeOnEngineRestart = false;
+
+    bool loadFromConfiguration(const configuration::Configuration& configuration,
+                               SessionRestorationPolicy& output, std::string& message);
+};
+
+// Automatic candidate evaluation: ~/.alice/alice.json
+// "context.candidateEvaluation.enabled" and
+// "context.candidateEvaluation.evaluationThresholdPercent".
+struct CandidateEvaluationSettings
+{
+    bool enabled = true;
+
+    std::int64_t evaluationThresholdPercent = 60;
+
+    bool loadFromConfiguration(const configuration::Configuration& configuration,
+                               CandidateEvaluationSettings& output, std::string& message);
+};
+
+// Explicit provider/model defaults for newly created sessions.
+// Empty provider means no default and no provider inference fallback.
+struct ProviderSelectionPolicy
+{
+    std::string defaultProvider;
+    std::string defaultModel;
+
+    bool loadFromConfiguration(const configuration::Configuration& configuration,
+                               ProviderSelectionPolicy& output, std::string& message);
+};
+
 struct StartupConfiguration
 {
     // The engine-wide configuration file in effect: ~/.alice/alice.json by default.
@@ -144,6 +179,12 @@ struct StartupConfiguration
     // defaults (enabled, 3 calls, 20-line span) stand when the settings are
     // absent, preserving existing behaviour.
     ReadFragmentationPolicy readFragmentation;
+
+    SessionRestorationPolicy sessionRestoration;
+
+    CandidateEvaluationSettings candidateEvaluation;
+
+    ProviderSelectionPolicy providerSelection;
 
     // The effective listening address and port.
     std::string listenAddress = "127.0.0.1";

@@ -501,6 +501,12 @@ private:
 // Fixture provider configuration and engine assembly.
 // ---------------------------------------------------------------------------
 
+// The one configured provider entry every fixture here publishes. A provider
+// selection is explicit: an empty selection means no provider is selected, so
+// every check that expects a real provider interaction names this entry rather
+// than relying on an implicit role resolution.
+constexpr const char* fixtureProviderId = "fixture-intent";
+
 std::shared_ptr<const ProviderConfiguration> fixtureProviders(std::uint16_t port,
                                                              const std::string& path = "/v1")
 {
@@ -763,6 +769,7 @@ void checkSseFragmentedDelivery()
     request.operation = "inference.chat";
     request.arguments = Value::object();
     request.arguments.setMember("prompt", Value::text("fragmented test"));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:fragmented";
     request.emitter = &emitter;
 
@@ -838,6 +845,7 @@ void checkThinkingAndContent()
     request.operation = "inference.chat";
     request.arguments = Value::object();
     request.arguments.setMember("prompt", Value::text("thinking test"));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:thinking";
     request.emitter = &emitter;
 
@@ -913,6 +921,7 @@ void checkMultipleToolCalls()
     request.operation = "inference.chat";
     request.arguments = Value::object();
     request.arguments.setMember("prompt", Value::text("tool call test"));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:tools";
     request.emitter = &emitter;
 
@@ -1023,6 +1032,7 @@ void checkMalformedToolCall()
     request.operation = "inference.chat";
     request.arguments = Value::object();
     request.arguments.setMember("prompt", Value::text("malformed tool call test"));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:malformed";
     request.emitter = &emitter;
 
@@ -1126,6 +1136,7 @@ void checkFinalSseRecordAndDrainage()
     request.operation = "inference.chat";
     request.arguments = Value::object();
     request.arguments.setMember("prompt", Value::text("final record test"));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:final-record";
     request.emitter = &emitter;
 
@@ -1188,6 +1199,7 @@ void checkProviderError()
     request.operation = "inference.chat";
     request.arguments = Value::object();
     request.arguments.setMember("prompt", Value::text("provider error test"));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:error";
     request.emitter = &emitter;
 
@@ -1245,6 +1257,7 @@ void checkConnectionLoss()
     request.operation = "inference.chat";
     request.arguments = Value::object();
     request.arguments.setMember("prompt", Value::text("connection loss test"));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:loss";
     request.emitter = &emitter;
 
@@ -1296,6 +1309,7 @@ void checkTimeout()
     request.operation = "inference.chat";
     request.arguments = Value::object();
     request.arguments.setMember("prompt", Value::text("timeout test"));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:timeout";
     request.emitter = &emitter;
 
@@ -1355,7 +1369,7 @@ void checkCancellation()
     // mid-stream. The capability path is covered by the session check.
     auto execution = engine.machines.create<InferenceRequestExecution>(
         engine.machines, engine.settings, engine.capability.get(), engine.providers,
-        &engine.capabilities, &engine.store, std::string(), "cancel test", std::string(),
+        &engine.capabilities, &engine.store, fixtureProviderId, "cancel test", std::string(),
                 std::string(), SamplingParameters(), false, std::nullopt, "fixture:cancel", &emitter, std::string(), nullptr, nullptr);
 
     require(driveUntil(engine.machines,
@@ -1413,6 +1427,7 @@ void checkConcurrentRequests()
     firstRequest.operation = "inference.chat";
     firstRequest.arguments = Value::object();
     firstRequest.arguments.setMember("prompt", Value::text("first"));
+    firstRequest.arguments.setMember("provider", Value::text(fixtureProviderId));
     firstRequest.correlationId = "fixture:first";
     firstRequest.emitter = &first;
 
@@ -1420,6 +1435,7 @@ void checkConcurrentRequests()
     secondRequest.operation = "inference.chat";
     secondRequest.arguments = Value::object();
     secondRequest.arguments.setMember("prompt", Value::text("second"));
+    secondRequest.arguments.setMember("provider", Value::text(fixtureProviderId));
     secondRequest.correlationId = "fixture:second";
     secondRequest.emitter = &second;
 
@@ -1501,6 +1517,7 @@ void checkIndependentProgression()
     request.operation = "inference.chat";
     request.arguments = Value::object();
     request.arguments.setMember("prompt", Value::text("independence test"));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:independence";
     request.emitter = &emitter;
 
@@ -1623,6 +1640,7 @@ void checkModelDiscovery()
     InvocationRequest request;
     request.operation = "inference.models";
     request.arguments = Value::object();
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:discovery";
     request.emitter = &emitter;
 
@@ -1894,12 +1912,12 @@ void checkNoGlobalState()
     // resources. No global inference state exists between them.
     auto firstExecution = engine.machines.create<InferenceRequestExecution>(
         engine.machines, engine.settings, engine.capability.get(), engine.providers,
-        &engine.capabilities, &engine.store, std::string(), "first", std::string(),
+        &engine.capabilities, &engine.store, fixtureProviderId, "first", std::string(),
                 std::string(), SamplingParameters(), false, std::nullopt, "fixture:independent-1", &first, std::string(), nullptr, nullptr);
 
     auto secondExecution = engine.machines.create<InferenceRequestExecution>(
         engine.machines, engine.settings, engine.capability.get(), engine.providers,
-        &engine.capabilities, &engine.store, std::string(), "second", std::string(),
+        &engine.capabilities, &engine.store, fixtureProviderId, "second", std::string(),
                 std::string(), SamplingParameters(), false, std::nullopt, "fixture:independent-2", &second, std::string(), nullptr, nullptr);
 
     require(firstExecution->id() != secondExecution->id(), "each execution has its own instance identity");
@@ -2197,7 +2215,7 @@ void checkSessionIntegration()
 
     const std::string payload =
         R"({"kind":"invoke","id":"verifier-peer:1","operation":"inference.chat",)"
-        R"("content":{"prompt":"over the wire"}})";
+        R"("content":{"prompt":"over the wire","provider":"fixture-intent"}})";
 
     std::cout << "    transmitted payload: " << payload << '\n';
 
@@ -2678,6 +2696,7 @@ void checkRejectedToolCallsInterpretation()
     request.operation = "inference.chat";
     request.arguments = Value::object();
     request.arguments.setMember("prompt", Value::text("attempt the undeclared tool"));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:rejected-calls";
     request.emitter = &emitter;
 
@@ -2824,6 +2843,7 @@ void checkInvalidUtf8RequestRepaired()
     request.operation = "inference.chat";
     request.arguments = Value::object();
     request.arguments.setMember("prompt", Value::text(std::string("read \xc3\x41 file")));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:invalid-utf8";
     request.emitter = &emitter;
 
@@ -2887,6 +2907,7 @@ void checkValidUtf8RequestPreserved()
     request.arguments = Value::object();
     request.arguments.setMember("prompt",
                                 Value::text(std::string("caf\xc3\xa9 \xe2\x9c\x93 \xf0\x9f\x8c\x8d")));
+    request.arguments.setMember("provider", Value::text(fixtureProviderId));
     request.correlationId = "fixture:valid-utf8";
     request.emitter = &emitter;
 

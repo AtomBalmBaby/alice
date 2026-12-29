@@ -161,6 +161,13 @@ struct ProviderUsage
     std::int64_t promptTokens = 0;
     std::int64_t completionTokens = 0;
     std::int64_t totalTokens = 0;
+
+    // Prompt-cache reuse and prefill measurements, when the provider reports
+    // them (OpenAI `usage.prompt_tokens_details.cached_tokens`, llama.cpp
+    // `timings.cache_n/prompt_n/prompt_ms`). -1 is absence, never zero.
+    std::int64_t cachedTokens = -1;
+    std::int64_t prefillTokens = -1;
+    std::int64_t prefillMs = -1;
 };
 
 // Prefill progress reported by the provider (the Strata/llama.cpp-compatible

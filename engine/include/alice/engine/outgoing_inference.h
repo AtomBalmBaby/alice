@@ -48,7 +48,7 @@ struct OutgoingInferenceRequest
     // The session this request belongs to.
     std::string sessionId;
 
-    // The configured provider entry selection. Empty selects the intent role.
+    // The configured provider entry selection. Empty means no provider is selected: no role or entry-count heuristic substitutes for it.
     std::string provider;
 
     // The model override, when one is selected. Empty uses the entry's model.
@@ -65,6 +65,14 @@ struct OutgoingInferenceRequest
     // no context revision was established for the request.
 
     std::int64_t contextRevision = 0;
+
+    // The projection lineage the revision belongs to, and the engine's
+    // estimates at arrangement of the context items and of the whole prompt.
+    // They correlate the provider-reported usage of this request with the
+    // projection it carried.
+    std::string contextLineage;
+    std::int64_t estimatedContextTokens = 0;
+    std::int64_t estimatedPromptTokens = 0;
 
     // Invocation identities whose committed tool-result records were included
     // in this provider request. Delivery accounting uses these identities, not

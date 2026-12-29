@@ -294,6 +294,42 @@ struct RejectedCallCommit
 // One resolved inference outcome, committed as coherent WAS records. The
 // stable identity is the request identity; repeated commitment of the same
 // identity is reported as already-committed, never committed twice.
+// Correlated measurement of one provider request: the projection it carried,
+// the engine's estimates, the provider-reported cache reuse and prefill, and
+// the prefix comparison with the previous request of the same session,
+// provider and model. -1 is absence.
+struct RequestMeasurement
+{
+    std::int64_t contextRevision = 0;
+    std::string contextLineage;
+    // The provider/model selection identity the request was arranged with.
+    // A measurement calibrates a projection only against the same provider and
+    // model; an unknown or different identity invalidates calibration.
+    std::string provider;
+    std::string model;
+    std::int64_t estimatedContextTokens = 0;
+    std::int64_t estimatedPromptTokens = 0;
+
+    std::int64_t cachedTokens = -1;
+    std::int64_t prefillTokens = -1;
+    std::int64_t prefillMs = -1;
+
+    bool progressReported = false;
+    std::int64_t progressTotal = 0;
+    std::int64_t progressCache = 0;
+    std::int64_t progressProcessed = 0;
+    std::int64_t progressTimeMs = 0;
+
+    bool previousAvailable = false;
+    std::int64_t previousMessages = 0;
+    std::int64_t currentMessages = 0;
+    std::int64_t commonPrefixMessages = 0;
+    bool prefixPreserved = false;
+    bool toolsChanged = false;
+    bool settingsChanged = false;
+    std::string firstDivergence;
+};
+
 struct InferenceCompletion
 {
     std::string requestId;
@@ -319,6 +355,8 @@ struct InferenceCompletion
     // Invocation identities whose committed tool-result records were included
     // in the provider request that settled as this outcome.
     std::vector<std::string> deliveredToolResultIds;
+
+    RequestMeasurement measurement;
 };
 
 // ---------------------------------------------------------------------------
@@ -359,6 +397,23 @@ struct SessionMetadataOutcome
     // Whether the key actually exists. Absence stays absence.
     bool found = false;
     std::string value;
+};
+
+// Every session carrying one metadata key, with the session's own status.
+// Used by engine-owned startup restoration.
+struct SessionMetadataEntry
+{
+    std::string sessionId;
+    std::string sessionStatus;
+    std::string value;
+};
+
+struct SessionMetadataListOutcome
+{
+    bool succeeded = false;
+    int sqliteCode = 0;
+    std::string message;
+    std::vector<SessionMetadataEntry> entries;
 };
 
 struct CommitCompletionOutcome
@@ -714,6 +769,24 @@ public:
                                                           const std::string& key,
                                                           const std::string& value,
                                                           const std::string& owner);
+
+    // Replace one metadata value only when it still holds the expected value.
+    // The outcome's found reports whether the replacement happened, so a
+    // one-time value is consumed exactly once.
+    Submitted<SessionMetadataOutcome> replaceSessionMetadataIf(const std::string& sessionId,
+                                                                const std::string& key,
+                                                                const std::string& expected,
+                                                                const std::string& value,
+                                                                const std::string& owner);
+
+    Submitted<SessionMetadataListOutcome> listSessionMetadataByKey(const std::string& key,
+                                                                    const std::string& owner);
+
+    // Sessions with committed model input (any record other than thinking or
+    // an event) that hold no metadata value under the key: agent sessions
+    // established before that metadata existed. Entries carry an empty value.
+    Submitted<SessionMetadataListOutcome> listSessionsWithHistoryLackingMetadata(
+        const std::string& key, const std::string& owner);
 
     Submitted<HistoryOutcome> fetchHistory(const std::string& sessionId,
                                            std::int64_t afterSeq,

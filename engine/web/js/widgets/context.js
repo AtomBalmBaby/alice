@@ -14,6 +14,13 @@
 // three distinct reported quantities and are never conflated. Where the engine
 // established no capacity, absence is stated: no measurement is fabricated and no
 // chart proportion is invented.
+//
+// When the engine establishes a provider calibration, the displayed occupancy
+// and the category breakdown are the engine's proportionally normalized
+// projection of the provider measurement of the same provider and model.
+// Calibrated category counts are estimates of the distribution and are
+// labelled as such; they are never presented as individual provider
+// measurements, and the browser performs no independent accounting.
 
 function initContext(app)
 {
@@ -74,12 +81,16 @@ function initContext(app)
         if (summaryValue === null || summaryValue === undefined)
             return null;
 
-        // The engine's accounting is the source: total capacity, occupied
-        // tokens, generation reserve, estimation margin and remaining capacity.
-        // The browser presents reported values; it never computes composition.
         const accounting = summaryValue.accounting ?? null;
-        const consumed = finiteNumber(accounting?.occupiedTokens)
-            ?? finiteNumber(summaryValue.consumedEstimatedTokens);
+        // The engine's accounting is the source. When the engine established a
+        // provider calibration, the displayed occupancy is its calibrated
+        // projection; otherwise the reported estimates are displayed. The
+        // browser presents reported values; it never computes composition.
+        const calibrated = accounting !== null && accounting.calibrationEstablished === true;
+        const consumed = calibrated && finiteNumber(accounting.projectedTokens) !== null
+            ? finiteNumber(accounting.projectedTokens)
+            : (finiteNumber(accounting?.occupiedTokens)
+               ?? finiteNumber(summaryValue.consumedEstimatedTokens));
         const capacity = finiteNumber(accounting?.capacityTokens)
             ?? finiteNumber(summaryValue.capacityTokens);
 
@@ -107,9 +118,10 @@ function initContext(app)
             // quantity and distinct from occupied tokens and physical capacity.
             admissionBudget: finiteNumber(accounting?.effectiveAdmissionTokens)
                 ?? finiteNumber(summaryValue.effectiveAdmissionTokens),
-            categories: Array.isArray(accounting?.categoryBreakdown)
-                ? accounting.categoryBreakdown
-                : []
+            categories: calibrated && Array.isArray(accounting.calibratedCategoryBreakdown)
+                ? accounting.calibratedCategoryBreakdown
+                : (Array.isArray(accounting?.categoryBreakdown) ? accounting.categoryBreakdown : []),
+            calibrated
         };
     }
 
@@ -249,20 +261,30 @@ function initContext(app)
 
     function mount()
     {
+        contentContainer = document.createElement("div");
+        body.appendChild(contentContainer);
+
+        // The engine establishes, reconciles and evaluates the context
+        // automatically. Manual reconstruction and evaluation remain only as
+        // explicit recovery and diagnostic operations.
+        const recovery = document.createElement("details");
+        recovery.className = "context-recovery";
+        const summary = document.createElement("summary");
+        summary.textContent = "Recovery and diagnostics";
+        recovery.appendChild(summary);
         const controls = document.createElement("div");
         controls.className = "row";
         for (const item of
-            [{ text: "Rebuild context", operation: "session.rebuild" },
-             { text: "Evaluate optimization", operation: "session.optimize" }])
+            [{ text: "Reconstruct context (recovery)", operation: "session.rebuild" },
+             { text: "Evaluate candidate now (diagnostic)", operation: "session.optimize" }])
         {
             const button = document.createElement("button");
             button.textContent = item.text;
             button.addEventListener("click", () => command(item.operation));
             controls.appendChild(button);
         }
-        body.appendChild(controls);
-        contentContainer = document.createElement("div");
-        body.appendChild(contentContainer);
+        recovery.appendChild(controls);
+        body.appendChild(recovery);
         errorContainer = document.createElement("div");
         body.appendChild(errorContainer);
     }
@@ -334,7 +356,8 @@ function initContext(app)
                       transform: "rotate(-90 110 110)" });
 
                 svgTitle(arc, describeSegment(name, tokens, data.capacity,
-                    data.estimated ? "estimated" : "measured"));
+                    data.calibrated ? "calibrated estimate"
+                        : (data.estimated ? "estimated" : "measured")));
 
                 offset += length;
             }
@@ -506,15 +529,33 @@ function initContext(app)
             contentContainer.appendChild(charts);
             const oldContainer = contentContainer;
             contentContainer = charts;
+            const evaluation = context.candidateEvaluation ?? null;
+            const mirrors = evaluation !== null && evaluation.candidateMirrorsActive === true;
+
             drawDonut("Active context", context.active, false, false);
-            drawDonut("Candidate context", context.candidate, true, context.candidateStale === true);
+
+            // Until the engine evaluates a candidate (below the evaluation
+            // threshold, or while one is not yet evaluated), the candidate view
+            // mirrors the active context and reports no potential reduction.
+            if (mirrors)
+            {
+                drawDonut("Candidate context (mirrors active)", context.active, false, false);
+                const mirrored = charts.lastElementChild;
+                if (mirrored !== null)
+                    mirrored.dataset.chart = "candidate";
+            }
+            else
+                drawDonut("Candidate context", context.candidate, true, context.candidateStale === true);
             contentContainer = oldContainer;
 
             const activeCapacity = capacityFor(context.active);
             const candidateCapacity = capacityFor(context.candidate);
 
-            if (context.active && context.candidate && activeCapacity !== null && candidateCapacity !== null)
+            if (evaluation === null && context.active && context.candidate
+                && activeCapacity !== null && candidateCapacity !== null)
             {
+                // An engine that reports no candidate evaluation: the reduction
+                // is the difference of the two reported projections.
                 const reduction = document.createElement("div");
                 reduction.className = "context-reduction";
                 const tokenReduction = Math.max(0, activeCapacity.consumed - candidateCapacity.consumed);
@@ -524,6 +565,55 @@ function initContext(app)
                     + " tokens / " + percentReduction.toFixed(1) + "%";
                 contentContainer.appendChild(reduction);
             }
+            else if (context.active && evaluation !== null)
+            {
+                // The engine reports the potential reduction; the browser does
+                // not compute it.
+                const reduction = document.createElement("div");
+                reduction.className = "context-reduction";
+                const tokenReduction = Math.max(0, finiteNumber(evaluation.potentialReductionTokens) ?? 0);
+                const percentReduction = activeCapacity !== null && activeCapacity.consumed > 0
+                    ? tokenReduction / activeCapacity.consumed * 100 : 0;
+                reduction.textContent = "Potential reduction: " + formatTokens(tokenReduction)
+                    + " tokens / " + percentReduction.toFixed(1) + "%";
+                contentContainer.appendChild(reduction);
+            }
+
+            // The engine's automatic lifecycle, stated as the engine holds it.
+            const lifecycle = context.contextLifecycle ?? null;
+            const readiness = context.providerReadiness ?? null;
+            const status = document.createElement("div");
+            status.className = "context-lifecycle";
+            const parts = [];
+            if (readiness !== null)
+                parts.push("provider " + (readiness.provider || "(not selected)")
+                    + (readiness.model ? " / " + readiness.model : "")
+                    + ": " + (readiness.ready === true ? "ready" : (readiness.discovery ?? "unknown"))
+                    + (readiness.message ? " — " + readiness.message : ""));
+            if (lifecycle !== null)
+                parts.push("context " + lifecycle.phase + (lifecycle.reason ? " — " + lifecycle.reason : ""));
+            else if (evaluation !== null)
+                parts.push("context lifecycle: the session's agent loop is not established");
+            if (evaluation !== null)
+                parts.push("candidate evaluation " + evaluation.state
+                    + (evaluation.enabled === true
+                        ? " (threshold " + evaluation.thresholdPercent + "%, utilization "
+                          + (finiteNumber(evaluation.utilizationPercent) ?? 0).toFixed(1) + "%)"
+                        : "")
+                    + (evaluation.reason ? " — " + evaluation.reason : ""));
+            if (evaluation !== null && evaluation.state === "evaluating" && !mirrors)
+                parts.push("the displayed candidate is being updated; recalculation is in progress"
+                    + "; the retained candidate is replaced atomically when a newer valid"
+                    + " candidate becomes available, and advancing the active revision does not"
+                    + " discard it");
+            for (const part of parts)
+            {
+                const line = document.createElement("div");
+                line.className = "hint";
+                line.textContent = part;
+                status.appendChild(line);
+            }
+            contentContainer.appendChild(status);
 
             // The three quantities are stated separately and never conflated:
             // occupied tokens, the effective admission budget, and the provider's
@@ -531,7 +621,8 @@ function initContext(app)
             const quantities = document.createElement("div");
             quantities.className = "context-quantities";
 
-            const occupied = finiteNumber(context.active?.accounting?.occupiedTokens);
+            const occupied = activeCapacity !== null ? activeCapacity.consumed
+                : finiteNumber(context.active?.accounting?.occupiedTokens);
             const capacity = finiteNumber(context.active?.accounting?.capacityTokens)
                 ?? finiteNumber(context.active?.capacityTokens);
             const admission = finiteNumber(context.active?.accounting?.effectiveAdmissionTokens)
@@ -539,6 +630,7 @@ function initContext(app)
 
             quantities.appendChild(document.createTextNode(
                 "occupied " + (occupied === null ? "not reported" : formatTokens(occupied))
+                + (activeCapacity !== null && activeCapacity.calibrated ? " (provider-calibrated)" : "")
                 + " · admission budget "
                 + (admission !== null && admission > 0 ? formatTokens(admission) : "not established")
                 + " · physical capacity "
@@ -547,7 +639,12 @@ function initContext(app)
             contentContainer.appendChild(quantities);
 
             // The chart legend is the engine's accounting, not browser math.
-            const categories = context.active?.accounting?.categoryBreakdown ?? [];
+            const activeAccounting = context.active?.accounting ?? null;
+            const categories = activeAccounting !== null
+                && activeAccounting.calibrationEstablished === true
+                && Array.isArray(activeAccounting.calibratedCategoryBreakdown)
+                ? activeAccounting.calibratedCategoryBreakdown
+                : (activeAccounting?.categoryBreakdown ?? []);
 
             if (Array.isArray(categories) && categories.length > 0)
                 contentContainer.appendChild(drawLegend(categories, activeCapacity));
@@ -560,14 +657,56 @@ function initContext(app)
                 contentContainer.appendChild(breakdown);
             }
 
+            // Measured versus estimated: the provider-reported prompt tokens of
+            // the last completed request are authoritative for its projection;
+            // growth since is an estimate and is labelled as one.
+            const accounting = context.active?.accounting ?? null;
             const estimate = document.createElement("div");
             estimate.className = "hint";
-            const estimated = context.active?.accounting?.countingIsEstimate === true
-                || context.candidate?.accounting?.countingIsEstimate === true;
-            estimate.textContent =
-                (estimated ? "Estimated token counts are labelled as estimates. "
-                           : "Token counts are engine reported. ")
-                + "Context composition comes from the engine's accounting; the browser does not compute it.";
+            if (accounting !== null && accounting.basis !== undefined)
+            {
+                const measurement = accounting.measurement ?? null;
+                let text = "accounting basis: " + accounting.basis
+                    + " · projected " + formatTokens(finiteNumber(accounting.projectedTokens) ?? 0) + " tokens";
+                if (measurement !== null)
+                    text += " · last measured prompt " + formatTokens(measurement.promptTokens)
+                        + " (revision " + measurement.contextRevision + ", estimated "
+                        + formatTokens(measurement.estimatedPromptTokens) + ")"
+                        + (measurement.cachedTokens !== null && measurement.cachedTokens !== undefined
+                            ? " · cached " + formatTokens(measurement.cachedTokens) : "")
+                        + (accounting.measurementApplies === true ? "" : " · measurement does not apply to this projection");
+                if (accounting.basis === "measured+estimated")
+                    text += " · growth since the measurement is estimated ("
+                        + formatTokens(finiteNumber(accounting.estimatedDeltaTokens) ?? 0) + " tokens"
+                        + (accounting.calibrationEstablished === true
+                            ? ", calibrated " + formatTokens(finiteNumber(accounting.calibratedDeltaTokens) ?? 0)
+                            : "")
+                        + ")";
+                if (accounting.calibrationEstablished === true)
+                {
+                    const provider = typeof accounting.calibrationProvider === "string"
+                        ? accounting.calibrationProvider : "";
+                    const model = typeof accounting.calibrationModel === "string"
+                        ? accounting.calibrationModel : "";
+                    const regime = provider !== "" || model !== ""
+                        ? " (" + (provider !== "" ? provider : "provider unknown")
+                            + (model !== "" ? " / " + model : "") + ")"
+                        : "";
+                    text += " · provider-calibrated display: scale "
+                        + (finiteNumber(accounting.calibrationScale) ?? 0).toFixed(4) + regime
+                        + " · calibrated category counts are distribution estimates,"
+                        + " never measured token counts";
+                }
+                estimate.textContent = text;
+            }
+            else
+            {
+                const estimated = accounting?.countingIsEstimate === true;
+                estimate.textContent =
+                    (estimated ? "Estimated token counts are labelled as estimates. "
+                               : "Token counts are engine reported. ")
+                    + "Context composition comes from the engine's accounting; the browser does not compute it.";
+            }
             contentContainer.appendChild(estimate);
 
             const line = document.createElement("div");

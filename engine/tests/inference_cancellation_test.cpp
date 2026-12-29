@@ -244,6 +244,12 @@ struct ConnectionFixture
     {
         ProviderConnectionSettings settings;
         settings.pollInterval = std::chrono::milliseconds(20);
+        // The fixture engine's one configured provider entry. A provider
+        // selection is explicit — an empty selection means no provider is
+        // selected — so this connection names it rather than relying on an
+        // implicit role resolution.
+        settings.providerSelection = "fixture-intent";
+        settings.modelOverride = "fixture-model";
         // Zero removes both bounds: an outstanding request settles only through
         // cancellation, never through an arbitrary timeout.
         settings.idleTimeout = std::chrono::milliseconds(0);

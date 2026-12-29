@@ -145,6 +145,24 @@ struct InvocationActivityRecord
     std::string lastLifecycle;
 };
 
+// One established agent loop's delivery admission state. This is diagnostic
+// observation only; the loop remains the authority for lifecycle and delivery.
+struct AgentDeliveryDiagnosticRecord
+{
+    std::string sessionId;
+    std::string stateName;
+    bool paused = false;
+    bool stopped = false;
+    std::size_t pendingInvocationCount = 0;
+    std::size_t pendingResultCount = 0;
+    std::string blockingReason;
+    std::string contextFailure;
+    std::int64_t observedSeq = 0;
+    std::int64_t coveredSeq = 0;
+    std::int64_t contextRevision = 0;
+    std::vector<std::string> blockedDeliveryIds;
+};
+
 // One structured diagnostic record: engine identity, uptime, collection
 // counts, instance observations and the bounded observed-transition history.
 struct DiagnosticRecord
@@ -160,6 +178,7 @@ struct DiagnosticRecord
     std::size_t droppedTransitions = 0;
     std::vector<ParticipantDiagnosticRecord> participants;
     std::vector<InvocationActivityRecord> invocations;
+    std::vector<AgentDeliveryDiagnosticRecord> agentDeliveries;
 };
 
 //
@@ -302,7 +321,9 @@ public:
                       // Mission 12 §6 diagnostic observability: the invocation
                       // activity observations published into each record. An
                       // absent observer records absence; nothing is invented.
-                      std::function<std::vector<InvocationActivityRecord>()> invocationObserver = {});
+                      std::function<std::vector<InvocationActivityRecord>()> invocationObserver = {},
+                      std::function<std::vector<AgentDeliveryDiagnosticRecord>()>
+                          agentDeliveryObserver = {});
 
     std::string implementationName() const override;
     std::string describeState(StateValue value) const override;
@@ -327,6 +348,7 @@ private:
     std::uint64_t emittedCount_ = 0;
     std::function<std::vector<ParticipantDiagnosticRecord>()> participantObserver_;
     std::function<std::vector<InvocationActivityRecord>()> invocationObserver_;
+    std::function<std::vector<AgentDeliveryDiagnosticRecord>()> agentDeliveryObserver_;
 };
 
 }

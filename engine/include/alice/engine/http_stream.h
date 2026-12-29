@@ -53,9 +53,12 @@ struct HttpRequest
     std::vector<std::pair<std::string, std::string>> headers;
     std::string body;
 
-    // Total transfer bound owned by the transport itself. The idle-timeout
-    // policy belongs to the consumer above, not here.
-    std::chrono::milliseconds totalTimeout{ 600000 };
+    // Total transfer bound owned by the transport itself. Zero means no
+    // absolute bound: a healthy inference runs until the provider completes or
+    // the consumer cancels it. The idle-timeout policy and the configured
+    // inference timeout belong to the consumer above, not here; there is no
+    // mandatory finite inference duration.
+    std::chrono::milliseconds totalTimeout{ 0 };
 };
 
 // What actually happened to the transfer. Reported, never inferred.

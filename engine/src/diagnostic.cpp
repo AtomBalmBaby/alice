@@ -159,6 +159,43 @@ std::string serializeDiagnosticRecord(const DiagnosticRecord& record)
     }
     out << ']';
 
+    out << ",\"agentDeliveries\":[";
+    for (std::size_t index = 0; index < record.agentDeliveries.size(); ++index)
+    {
+        const AgentDeliveryDiagnosticRecord& agent = record.agentDeliveries[index];
+
+        if (index != 0)
+            out << ',';
+
+        out << "{\"sessionId\":";
+        appendQuoted(out, agent.sessionId);
+        out << ",\"state\":";
+        appendQuoted(out, agent.stateName);
+        out << ",\"paused\":";
+        appendBoolean(out, agent.paused);
+        out << ",\"stopped\":";
+        appendBoolean(out, agent.stopped);
+        out << ",\"pendingInvocationCount\":" << agent.pendingInvocationCount;
+        out << ",\"pendingResultCount\":" << agent.pendingResultCount;
+        out << ",\"blockingReason\":";
+        appendQuoted(out, agent.blockingReason);
+        out << ",\"contextFailure\":";
+        appendQuoted(out, agent.contextFailure);
+        out << ",\"observedSeq\":" << agent.observedSeq;
+        out << ",\"coveredSeq\":" << agent.coveredSeq;
+        out << ",\"contextRevision\":" << agent.contextRevision;
+        out << ",\"blockedDeliveryIds\":[";
+        for (std::size_t position = 0; position < agent.blockedDeliveryIds.size();
+             ++position)
+        {
+            if (position != 0)
+                out << ',';
+            appendQuoted(out, agent.blockedDeliveryIds[position]);
+        }
+        out << "]}";
+    }
+    out << ']';
+
     out << ",\"transitionHistory\":{\"recorded\":" << record.recordedTransitions;
     out << ",\"dropped\":" << record.droppedTransitions << "}}";
 
@@ -373,7 +410,9 @@ EngineDiagnostics::EngineDiagnostics(const StateMachineList& machines,
                                      DiagnosticSink* sink,
                                      std::chrono::milliseconds observationInterval,
                                       std::function<std::vector<ParticipantDiagnosticRecord>()> participantObserver,
-                                      std::function<std::vector<InvocationActivityRecord>()> invocationObserver)
+                                      std::function<std::vector<InvocationActivityRecord>()> invocationObserver,
+                                      std::function<std::vector<AgentDeliveryDiagnosticRecord>()>
+                                          agentDeliveryObserver)
     : StateMachine(system::INITIALIZING),
       machines_(machines),
       identity_(identity),
@@ -381,7 +420,8 @@ EngineDiagnostics::EngineDiagnostics(const StateMachineList& machines,
       observationInterval_(observationInterval),
       nextObservationAt_(std::chrono::steady_clock::now()),
       participantObserver_(std::move(participantObserver)),
-      invocationObserver_(std::move(invocationObserver))
+      invocationObserver_(std::move(invocationObserver)),
+      agentDeliveryObserver_(std::move(agentDeliveryObserver))
 {
 }
 
@@ -519,6 +559,8 @@ void EngineDiagnostics::emit()
     // is invented.
     if (invocationObserver_)
         record.invocations = invocationObserver_();
+    if (agentDeliveryObserver_)
+        record.agentDeliveries = agentDeliveryObserver_();
 
     // The sink enqueues into bounded diagnostic storage; no synchronous
     // output happens in this execution body and no consumer responsiveness

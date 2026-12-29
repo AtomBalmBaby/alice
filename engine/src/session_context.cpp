@@ -22,6 +22,7 @@
 #include "alice/engine/json.h"
 #include "alice/engine/configuration_loader.h"
 #include "alice/engine/model_tool_adapter.h"
+#include "alice/engine/engine_instance.h"
 
 namespace alice::engine::context
 {
@@ -182,6 +183,130 @@ bool ContextSelectionPolicy::validate(std::string& message) const
 // InferenceContext
 // ---------------------------------------------------------------------------
 
+// The provider-facing rendering of one context item. canonicalMessages() and
+// the token estimator share it, so an item is estimated from exactly what the
+// provider receives rather than from its stored record payload. A tool
+// result's tool-call identity is resolved by canonicalMessages() from its
+// invocation; it is absent here.
+std::optional<inference::CanonicalMessage> canonicalMessageFor(const ContextItem& item)
+{
+    if (item.kind == session::recordMissionInstruction || item.kind == "handoff_report")
+        return inference::CanonicalMessage{ inference::MessageRole::System, item.content, "", "", "" };
+
+    if (item.kind == "todo" || item.kind == session::recordUserMessage)
+        return inference::CanonicalMessage{ inference::MessageRole::User, item.content, "", "", "" };
+
+    if (item.kind == session::recordAssistantResponse)
+        return inference::CanonicalMessage{ inference::MessageRole::Assistant, item.content, "", "", "" };
+
+    if (item.kind == session::recordToolInvocation)
+    {
+        std::string callId;
+        std::string functionName;
+        std::string arguments = "{}";
+        json::Document payload;
+        std::string parseMessage;
+        if (json::Document::parse(item.payload, payload, parseMessage))
+        {
+            if (const json::Node* node = payload.root().member("callId"); node != nullptr)
+                node->asString(callId, parseMessage);
+            if (const json::Node* node = payload.root().member("functionName"); node != nullptr)
+                node->asString(functionName, parseMessage);
+            if (const json::Node* node = payload.root().member("arguments"); node != nullptr)
+                arguments = node->serialize();
+        }
+        if (callId.empty())
+            callId = item.recordId;
+        inference::CanonicalMessage message;
+        message.role = inference::MessageRole::Assistant;
+        message.content = "";
+        message.toolCallId = callId;
+        message.toolName = functionName.empty() ? item.content : functionName;
+        message.toolArguments = arguments;
+        return message;
+    }
+
+    if (item.kind == session::recordToolResult)
+    {
+        inference::CanonicalMessage message;
+        message.role = inference::MessageRole::Tool;
+        message.content = item.content;
+        return message;
+    }
+
+    if (item.kind == session::recordRejectedToolInvocation)
+    {
+        // Mission 21: a provider-rejected tool invocation is committed
+        // evidence, never an executable invocation, and it never carries a
+        // tool_call_id. The provider refused the call and it was never
+        // announced as an assistant tool call, so a tool-role message here
+        // would reference an invocation identity no provider can resolve and
+        // would be refused as an invalid request — the very failure this
+        // mission repairs. The rejection is presented as supervisor
+        // information carrying the provider's own reported facts. Nothing
+        // here executes or translates the rejected call.
+        std::string functionName;
+        std::string callId;
+        std::string reason;
+        std::string arguments;
+        json::Document payload;
+        std::string parseMessage;
+
+        if (json::Document::parse(item.payload, payload, parseMessage))
+        {
+            if (const json::Node* node = payload.root().member("functionName"); node != nullptr)
+                node->asString(functionName, parseMessage);
+
+            if (const json::Node* node = payload.root().member("callId"); node != nullptr)
+                node->asString(callId, parseMessage);
+
+            if (const json::Node* node = payload.root().member("reason"); node != nullptr)
+                node->asString(reason, parseMessage);
+
+            if (const json::Node* node = payload.root().member("arguments"); node != nullptr)
+                node->asString(arguments, parseMessage);
+        }
+
+        // The reported facts are stated exactly; absence stays absence and
+        // is never invented.
+        std::string content = "The provider rejected one of the model's tool "
+                              "invocations and reported that rejection. It was "
+                              "not executed and is not retried automatically.";
+
+        if (!functionName.empty())
+            content += " Rejected tool: " + functionName;
+
+        if (!callId.empty())
+            content += " Provider call id: " + callId;
+
+        if (!reason.empty())
+            content += " Reported reason: " + reason;
+
+        if (!arguments.empty())
+            content += " Available arguments: " + arguments;
+
+        inference::CanonicalMessage message;
+        message.role = inference::MessageRole::System;
+        message.content = content;
+        return message;
+    }
+
+    return std::nullopt;
+}
+
+std::int64_t estimateProviderFacingTokens(const ContextItem& item)
+{
+    const std::optional<inference::CanonicalMessage> message = canonicalMessageFor(item);
+
+    if (!message.has_value())
+        return 0;
+
+    return TokenEstimator::estimate(message->content) +
+           TokenEstimator::estimate(message->toolName) +
+           TokenEstimator::estimate(message->toolArguments) +
+           TokenEstimator::estimate(message->toolCallId);
+}
+
 std::vector<inference::CanonicalMessage> InferenceContext::canonicalMessages() const
 {
     std::vector<inference::CanonicalMessage> messages;
@@ -189,105 +314,21 @@ std::vector<inference::CanonicalMessage> InferenceContext::canonicalMessages() c
 
     for (const ContextItem& item : items_)
     {
-        if (item.kind == session::recordMissionInstruction || item.kind == "handoff_report")
-            messages.push_back(inference::CanonicalMessage{ inference::MessageRole::System, item.content, "", "", "" });
-        else if (item.kind == "todo" || item.kind == session::recordUserMessage)
-            messages.push_back(inference::CanonicalMessage{ inference::MessageRole::User, item.content, "", "", "" });
-        else if (item.kind == session::recordAssistantResponse)
-            messages.push_back(inference::CanonicalMessage{ inference::MessageRole::Assistant, item.content, "", "", "" });
-        else if (item.kind == session::recordToolInvocation)
-        {
-            std::string callId;
-            std::string functionName;
-            std::string arguments = "{}";
-            json::Document payload;
-            std::string parseMessage;
-            if (json::Document::parse(item.payload, payload, parseMessage))
-            {
-                if (const json::Node* node = payload.root().member("callId"); node != nullptr)
-                    node->asString(callId, parseMessage);
-                if (const json::Node* node = payload.root().member("functionName"); node != nullptr)
-                    node->asString(functionName, parseMessage);
-                if (const json::Node* node = payload.root().member("arguments"); node != nullptr)
-                    arguments = node->serialize();
-            }
-            if (callId.empty())
-                callId = item.recordId;
-            toolCallIds[item.recordId] = callId;
-            inference::CanonicalMessage message;
-            message.role = inference::MessageRole::Assistant;
-            message.content = "";
-            message.toolCallId = callId;
-            message.toolName = functionName.empty() ? item.content : functionName;
-            message.toolArguments = arguments;
-            messages.push_back(std::move(message));
-        }
+        std::optional<inference::CanonicalMessage> message = canonicalMessageFor(item);
+
+        if (!message.has_value())
+            continue;
+
+        if (item.kind == session::recordToolInvocation)
+            toolCallIds[item.recordId] = message->toolCallId;
         else if (item.kind == session::recordToolResult)
         {
             const auto found = toolCallIds.find(item.parentId);
-            inference::CanonicalMessage message;
-            message.role = inference::MessageRole::Tool;
-            message.content = item.content;
             if (found != toolCallIds.end())
-                message.toolCallId = found->second;
-            messages.push_back(std::move(message));
+                message->toolCallId = found->second;
         }
-        else if (item.kind == session::recordRejectedToolInvocation)
-        {
-            // Mission 21: a provider-rejected tool invocation is committed
-            // evidence, never an executable invocation, and it never carries a
-            // tool_call_id. The provider refused the call and it was never
-            // announced as an assistant tool call, so a tool-role message here
-            // would reference an invocation identity no provider can resolve and
-            // would be refused as an invalid request — the very failure this
-            // mission repairs. The rejection is presented as supervisor
-            // information carrying the provider's own reported facts. Nothing
-            // here executes or translates the rejected call.
-            std::string functionName;
-            std::string callId;
-            std::string reason;
-            std::string arguments;
-            json::Document payload;
-            std::string parseMessage;
 
-            if (json::Document::parse(item.payload, payload, parseMessage))
-            {
-                if (const json::Node* node = payload.root().member("functionName"); node != nullptr)
-                    node->asString(functionName, parseMessage);
-
-                if (const json::Node* node = payload.root().member("callId"); node != nullptr)
-                    node->asString(callId, parseMessage);
-
-                if (const json::Node* node = payload.root().member("reason"); node != nullptr)
-                    node->asString(reason, parseMessage);
-
-                if (const json::Node* node = payload.root().member("arguments"); node != nullptr)
-                    node->asString(arguments, parseMessage);
-            }
-
-            // The reported facts are stated exactly; absence stays absence and
-            // is never invented.
-            std::string content = "The provider rejected one of the model's tool "
-                                  "invocations and reported that rejection. It was "
-                                  "not executed and is not retried automatically.";
-
-            if (!functionName.empty())
-                content += " Rejected tool: " + functionName;
-
-            if (!callId.empty())
-                content += " Provider call id: " + callId;
-
-            if (!reason.empty())
-                content += " Reported reason: " + reason;
-
-            if (!arguments.empty())
-                content += " Available arguments: " + arguments;
-
-            inference::CanonicalMessage message;
-            message.role = inference::MessageRole::System;
-            message.content = content;
-            messages.push_back(std::move(message));
-        }
+        messages.push_back(std::move(*message));
     }
     return messages;
 }
@@ -312,7 +353,9 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
                                          const std::vector<session::HandoffRecord>& handoffs,
                                          const ContextSelectionPolicy& policy,
                                          const ContextBudget& budget,
-                                         bool handoffRooted, const std::string& handoffId)
+                                         bool handoffRooted, const std::string& handoffId,
+                                         const std::unordered_set<std::string>&
+                                             requiredDeliveryIds)
 {
     ContextBuildResult result;
 
@@ -331,15 +374,34 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
     context.handoffId_ = handoffId;
     context.budget_ = budget;
     context.builtAt_ = std::chrono::system_clock::now();
+    {
+        static std::atomic<std::uint64_t> lineageCounter{ 0 };
+        context.lineage_ = "lineage-" + sessionId + "-" + std::to_string(lineageCounter.fetch_add(1) + 1) +
+                           "-" + std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                     context.builtAt_.time_since_epoch()).count());
+    }
 
     // Convert every authoritative record into a tracked item with its own
     // estimate. Nothing is dropped silently.
     std::vector<ContextItem> items;
 
     items.reserve(records.size());
+    std::int64_t sourceCoveredSeq = 0;
 
     for (const session::SessionRecord& record : records)
     {
+        if (record.seq > sourceCoveredSeq)
+            sourceCoveredSeq = record.seq;
+
+        // These records are authoritative operational evidence, but
+        // canonicalMessages() does not transmit them to the provider. Charging
+        // their payloads against context admission is both false accounting and
+        // a source of artificial starvation for real model input.
+        if (record.kind == session::recordThinking ||
+            record.kind == session::recordEvent ||
+            record.kind == session::recordEvidence)
+            continue;
+
         ContextItem item;
 
         item.recordId = record.id;
@@ -365,8 +427,9 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
                 item.content = presentation;
         }
 
-        item.estimatedTokens = TokenEstimator::estimate(item.content) +
-                                TokenEstimator::estimate(record.payload) / 2;
+        // Estimated from the provider-facing rendering: the stored payload
+        // (structured data, metadata) is not what the provider receives.
+        item.estimatedTokens = estimateProviderFacingTokens(item);
         // The intended operation the model stated is available to context
         // management as committed information. A record that states none carries
         // none: it is never fabricated and never affects selection.
@@ -477,7 +540,7 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
 
     // The projection's covered sequence is the greatest authoritative record
     // sequence it incorporates; incremental maintenance appends beyond it.
-    context.setCoveredSeq(newestRecordSeq > 0 ? newestRecordSeq : 0);
+    context.setCoveredSeq(sourceCoveredSeq);
 
     const std::int64_t windowStartSeq = newestRecordSeq - windowSize + 1;
 
@@ -508,7 +571,14 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         // Mission 21: a committed provider-rejection record carries the
         // recovery direction; it is essential information the model must see,
         // never silently excluded by the fit pass.
+        const bool requiredDelivery =
+            (item.kind == session::recordToolInvocation &&
+             requiredDeliveryIds.count(item.recordId) != 0) ||
+            (item.kind == session::recordToolResult &&
+             requiredDeliveryIds.count(item.parentId) != 0);
+
         essential[position] = synthetic || inWindow || isLastUser || unresolvedInvocation ||
+                             requiredDelivery ||
                              item.kind == session::recordMissionInstruction ||
                              item.kind == session::recordRejectedToolInvocation;
 
@@ -677,7 +747,10 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
         }
     }
 
-    std::sort(context.items_.begin(), context.items_.end(),
+    // Stable: synthetic items share a sequence position (every TODO is -2), so
+    // their established relative order must survive every re-sort, or the
+    // provider-facing prefix changes and prompt caches are invalidated.
+    std::stable_sort(context.items_.begin(), context.items_.end(),
               [](const ContextItem& left, const ContextItem& right) { return left.seq < right.seq; });
 
     context.consumedEstimatedTokens_ = consumed;
@@ -693,7 +766,9 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
 ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
                                           const InferenceContext& active,
                                           const std::vector<session::SessionRecord>& newRecords,
-                                          const ContextBudget& budget)
+                                          const ContextBudget& budget,
+                                          const std::unordered_set<std::string>&
+                                              requiredDeliveryIds)
 {
     ContextBuildResult result;
 
@@ -727,7 +802,9 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
         if (record.seq <= context.coveredSeq_ || knownIds.count(record.id) != 0)
             continue;
 
-        if (record.kind == session::recordThinking || record.kind == session::recordEvent)
+        if (record.kind == session::recordThinking ||
+            record.kind == session::recordEvent ||
+            record.kind == session::recordEvidence)
             continue;
 
         ContextItem item;
@@ -752,8 +829,9 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
                 item.content = presentation;
         }
 
-        item.estimatedTokens = TokenEstimator::estimate(item.content) +
-                                TokenEstimator::estimate(record.payload) / 2;
+        // Estimated from the provider-facing rendering: the stored payload
+        // (structured data, metadata) is not what the provider receives.
+        item.estimatedTokens = estimateProviderFacingTokens(item);
 
         if (record.kind == session::recordToolInvocation)
             item.purpose = payloadMember(parsePayload(record.payload), "purpose");
@@ -785,7 +863,11 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
     for (const ContextItem& item : appended)
         if ((item.kind == session::recordUserMessage && item.seq == lastUserSeq) ||
             item.kind == session::recordMissionInstruction ||
-            item.kind == session::recordRejectedToolInvocation)
+            item.kind == session::recordRejectedToolInvocation ||
+            (item.kind == session::recordToolInvocation &&
+             requiredDeliveryIds.count(item.recordId) != 0) ||
+            (item.kind == session::recordToolResult &&
+             requiredDeliveryIds.count(item.parentId) != 0))
             essentialTotal += item.estimatedTokens;
 
     if (ceiling > 0 && essentialTotal > ceiling)
@@ -807,7 +889,25 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
         positions.push_back(position);
 
     std::sort(positions.begin(), positions.end(),
-              [&appended](size_t left, size_t right) { return appended[left].seq > appended[right].seq; });
+              [&appended, &requiredDeliveryIds](size_t left, size_t right)
+              {
+                  const auto essential = [&requiredDeliveryIds](const ContextItem& item)
+                  {
+                      return item.kind == session::recordMissionInstruction ||
+                             item.kind == session::recordUserMessage ||
+                             item.kind == session::recordRejectedToolInvocation ||
+                             (item.kind == session::recordToolInvocation &&
+                              requiredDeliveryIds.count(item.recordId) != 0) ||
+                             (item.kind == session::recordToolResult &&
+                              requiredDeliveryIds.count(item.parentId) != 0);
+                  };
+
+                  const bool leftEssential = essential(appended[left]);
+                  const bool rightEssential = essential(appended[right]);
+                  if (leftEssential != rightEssential)
+                      return leftEssential;
+                  return appended[left].seq > appended[right].seq;
+              });
 
     std::int64_t consumed = context.consumedEstimatedTokens_;
 
@@ -835,7 +935,10 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
         context.items_.push_back(std::move(item));
     }
 
-    std::sort(context.items_.begin(), context.items_.end(),
+    // Stable: synthetic items share a sequence position (every TODO is -2), so
+    // their established relative order must survive every re-sort, or the
+    // provider-facing prefix changes and prompt caches are invalidated.
+    std::stable_sort(context.items_.begin(), context.items_.end(),
               [](const ContextItem& left, const ContextItem& right) { return left.seq < right.seq; });
 
     context.consumedEstimatedTokens_ = consumed;
@@ -1131,6 +1234,8 @@ bool ContextManager::requestConstruction(const std::string& sessionId,
     if (storeReadiness_.tryAcquire(scopeName_) == nullptr)
         return false;
 
+    std::uint64_t pendingToken = 0;
+
     // A construction for this session already in progress: committed changes
     // never cause indiscriminate continuous reconstruction.
     {
@@ -1139,12 +1244,22 @@ bool ContextManager::requestConstruction(const std::string& sessionId,
         if (pendingConstructions_.count(sessionId) != 0)
             return false;
 
-        pendingConstructions_.insert(sessionId);
+        pendingToken = ++nextPendingToken_;
+        pendingConstructions_[sessionId] = pendingToken;
     }
 
-    machines_.create<ContextConstructionExecution>(machines_, *this, sessionId, budget,
-                                                  promote, emitter, std::move(correlationId),
-                                                  std::move(handoffId));
+    std::unordered_set<std::string> requiredDeliveryIds;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto required = requiredDeliveryIds_.find(sessionId);
+        if (required != requiredDeliveryIds_.end())
+            requiredDeliveryIds = required->second;
+    }
+
+    machines_.create<ContextConstructionExecution>(
+        machines_, *this, sessionId, budget, promote, emitter,
+        std::move(correlationId), std::move(handoffId),
+        std::move(requiredDeliveryIds), pendingToken);
 
     ++constructionCount_;
 
@@ -1181,7 +1296,25 @@ void ContextManager::establishModelCapacity(const std::string& modelId, std::int
     modelCapacities_[modelId] = capacityTokens;
 }
 
+void ContextManager::establishModelCapacity(const std::string& providerId,
+                                            const std::string& modelId,
+                                            std::int64_t capacityTokens)
+{
+    if (providerId.empty() || modelId.empty() || capacityTokens <= 0)
+        return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+    providerModelCapacities_[providerId + "\n" + modelId] = capacityTokens;
+}
+
 ContextBudget ContextManager::budgetFor(const std::string& sessionId, const std::string& model) const
+{
+    return budgetFor(sessionId, std::string(), model);
+}
+
+ContextBudget ContextManager::budgetFor(const std::string& sessionId,
+                                        const std::string& provider,
+                                        const std::string& model) const
 {
     ContextBudget budget;
 
@@ -1193,8 +1326,15 @@ ContextBudget ContextManager::budgetFor(const std::string& sessionId, const std:
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
-        const auto found = modelCapacities_.find(model);
+        const auto providerModel =
+            providerModelCapacities_.find(provider + "\n" + model);
+        if (providerModel != providerModelCapacities_.end())
+        {
+            budget.capacityTokens = providerModel->second;
+            return budget;
+        }
 
+        const auto found = modelCapacities_.find(model);
         if (found != modelCapacities_.end())
             budget.capacityTokens = found->second;
     }
@@ -1222,29 +1362,68 @@ bool ContextManager::requestReconciliation(const std::string& sessionId,
     if (storeReadiness_.tryAcquire(scopeName_) == nullptr)
         return false;
 
+    std::uint64_t pendingToken = 0;
+
     {
         std::lock_guard<std::mutex> lock(mutex_);
 
         if (pendingConstructions_.count(sessionId) != 0)
             return false;
 
-        pendingConstructions_.insert(sessionId);
+        pendingToken = ++nextPendingToken_;
+        pendingConstructions_[sessionId] = pendingToken;
     }
 
-    machines_.create<ContextConstructionExecution>(machines_, *this, sessionId, budget,
-                                                  false, emitter, std::move(correlationId),
-                                                  std::string(), active->coveredSeq());
+    std::unordered_set<std::string> requiredDeliveryIds;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto required = requiredDeliveryIds_.find(sessionId);
+        if (required != requiredDeliveryIds_.end())
+            requiredDeliveryIds = required->second;
+    }
+
+    machines_.create<ContextConstructionExecution>(
+        machines_, *this, sessionId, budget, false, emitter,
+        std::move(correlationId), std::string(),
+        std::move(requiredDeliveryIds), pendingToken, active->coveredSeq());
 
     ++constructionCount_;
 
     return true;
 }
 
-void ContextManager::reportConstructionSettled(const std::string& sessionId)
+void ContextManager::requireDeliveryResults(
+    const std::string& sessionId,
+    const std::vector<std::string>& invocationIds)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    auto& required = requiredDeliveryIds_[sessionId];
+    const bool changed =
+        required.size() != invocationIds.size() ||
+        std::any_of(invocationIds.begin(), invocationIds.end(),
+                    [&required](const std::string& id) { return required.count(id) == 0; });
+
+    if (changed && sessions_[sessionId].candidate != nullptr)
+        sessions_[sessionId].candidateStale = true;
+
+    required.clear();
+    required.insert(invocationIds.begin(), invocationIds.end());
+}
+
+void ContextManager::releasePending(const std::string& sessionId, std::uint64_t pendingToken)
+{
+    const auto found = pendingConstructions_.find(sessionId);
+
+    if (found != pendingConstructions_.end() && found->second == pendingToken)
+        pendingConstructions_.erase(found);
+}
+
+void ContextManager::reportConstructionSettled(const std::string& sessionId,
+                                               std::uint64_t pendingToken)
 {
     std::lock_guard<std::mutex> lock(mutex_);
 
-    pendingConstructions_.erase(sessionId);
+    releasePending(sessionId, pendingToken);
 }
 
 void ContextManager::reportProjectionFailure(const std::string& sessionId,
@@ -1281,6 +1460,178 @@ std::string accountingCategory(const std::string& kind)
     return kind.empty() ? std::string("other") : kind;
 }
 
+// Proportional normalization of estimated category counts onto a displayed
+// total. Each category is scaled by the provider calibration scale and rounded;
+// the residual is distributed so the displayed categories sum exactly to the
+// displayed total. The counts remain estimates of the distribution and are
+// never individually measured token counts.
+std::vector<ContextCategoryAccounting> normalizeCalibratedCategories(
+    const std::vector<ContextCategoryAccounting>& estimated,
+    std::int64_t displayTotal, double scale)
+{
+    std::vector<ContextCategoryAccounting> normalized;
+    normalized.reserve(estimated.size());
+
+    std::int64_t sum = 0;
+
+    for (const ContextCategoryAccounting& category : estimated)
+    {
+        ContextCategoryAccounting entry = category;
+        entry.tokens = static_cast<std::int64_t>(
+            std::llround(static_cast<double>(category.tokens) * scale));
+        if (entry.tokens < 0)
+            entry.tokens = 0;
+        sum += entry.tokens;
+        normalized.push_back(std::move(entry));
+    }
+
+    std::int64_t residual = displayTotal - sum;
+
+    while (residual != 0 && !normalized.empty())
+    {
+        bool progressed = false;
+
+        for (ContextCategoryAccounting& entry : normalized)
+        {
+            if (residual > 0)
+            {
+                ++entry.tokens;
+                --residual;
+                progressed = true;
+            }
+            else if (entry.tokens > 0)
+            {
+                --entry.tokens;
+                ++residual;
+                progressed = true;
+            }
+
+            if (residual == 0)
+                break;
+        }
+
+        if (!progressed)
+            break;
+    }
+
+    for (ContextCategoryAccounting& entry : normalized)
+        entry.percentage = displayTotal > 0
+            ? static_cast<double>(entry.tokens) * 100.0 / static_cast<double>(displayTotal)
+            : 0.0;
+
+    return normalized;
+}
+
+}
+
+ContextManager::RequestOverheadEstimate
+ContextManager::estimateRequestOverhead(const std::string& sessionId) const
+{
+    RequestOverheadEstimate overhead;
+
+    if (capabilityRegistry_ == nullptr)
+        return overhead;
+
+    inference::ModelToolSettings toolSettings;
+    std::string settingsMessage;
+
+    const auto engineConfiguration = configurationStore_ != nullptr
+        ? configurationStore_->tryAcquireEngine()
+        : nullptr;
+
+    if (engineConfiguration != nullptr)
+        inference::ModelToolSettings::loadFromConfiguration(*engineConfiguration,
+                                                              toolSettings, settingsMessage);
+
+    inference::ModelToolAdapter adapter;
+    std::vector<protocol::Value> tools;
+    std::string encodeMessage;
+
+    // Mission 11.8: token accounting encodes the same project-aware catalog
+    // the inference request carries, so selection, translation and accounting
+    // agree.
+    adapter.encodeCatalog(capabilityRegistry_->catalogFor(sessionId), tools, encodeMessage,
+                          toolSettings.offeredParameters());
+
+    if (encodeMessage.empty())
+    {
+        overhead.toolDefinitionsReported = true;
+        overhead.toolCount = static_cast<std::int64_t>(tools.size());
+
+        for (const protocol::Value& tool : tools)
+            overhead.toolDefinitionTokens += TokenEstimator::estimate(tool.serialize());
+    }
+
+    const std::string instruction = adapter.commonParameterSection();
+
+    if (!instruction.empty())
+    {
+        overhead.commonInstructionReported = true;
+        overhead.commonInstructionTokens = TokenEstimator::estimate(instruction);
+    }
+
+    return overhead;
+}
+
+std::int64_t ContextManager::estimatedRequestOverheadTokens(const std::string& sessionId) const
+{
+    const RequestOverheadEstimate overhead = estimateRequestOverhead(sessionId);
+
+    return overhead.toolDefinitionTokens + overhead.commonInstructionTokens;
+}
+
+void ContextManager::recordMeasuredUsage(const std::string& sessionId,
+                                         const MeasuredRequestUsage& usage)
+{
+    if (sessionId.empty() || usage.promptTokens <= 0)
+        return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    SessionContextState& state = sessions_[sessionId];
+    state.hasMeasurement = true;
+    state.lastMeasurement = usage;
+}
+
+void ContextManager::noteProviderSelection(const std::string& sessionId,
+                                           const std::string& provider,
+                                           const std::string& model)
+{
+    if (sessionId.empty())
+        return;
+
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    sessions_[sessionId].selectedProvider = provider;
+    sessions_[sessionId].selectedModel = model;
+}
+
+void ContextManager::setCandidateEvaluationPolicy(const CandidateEvaluationPolicy& policy)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    candidateEvaluationPolicy_ = policy;
+}
+
+CandidateEvaluationPolicy ContextManager::candidateEvaluationPolicy() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return candidateEvaluationPolicy_;
+}
+
+void ContextManager::recordCandidateEvaluation(const std::string& sessionId,
+                                               const CandidateEvaluationState& evaluation)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    sessions_[sessionId].candidateEvaluation = evaluation;
+}
+
+CandidateEvaluationState ContextManager::candidateEvaluation(const std::string& sessionId) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    const auto found = sessions_.find(sessionId);
+
+    return found == sessions_.end() ? CandidateEvaluationState() : found->second.candidateEvaluation;
 }
 
 ContextAccounting ContextManager::accounting(const std::string& sessionId, bool candidate) const
@@ -1321,60 +1672,30 @@ ContextAccounting ContextManager::accounting(const std::string& sessionId, bool 
         // Model-facing tool definitions and the common instruction are
         // accounted when the catalog is available. Unavailability is reported
         // as absence, never fabricated.
-        if (capabilityRegistry_ != nullptr)
+        const RequestOverheadEstimate overhead = estimateRequestOverhead(sessionId);
+
+        if (overhead.toolDefinitionsReported)
         {
-            inference::ModelToolSettings toolSettings;
-            std::string settingsMessage;
+            accounting.toolDefinitionsReported = true;
+            accounting.toolDefinitionTokens = overhead.toolDefinitionTokens;
 
-            const auto engineConfiguration = configurationStore_ != nullptr
-                ? configurationStore_->tryAcquireEngine()
-                : nullptr;
+            ContextCategoryAccounting entry;
+            entry.category = "tool_definitions";
+            entry.tokens = overhead.toolDefinitionTokens;
+            entry.records = overhead.toolCount;
+            byCategory[entry.category] = entry;
+        }
 
-            if (engineConfiguration != nullptr)
-                inference::ModelToolSettings::loadFromConfiguration(*engineConfiguration,
-                                                                      toolSettings, settingsMessage);
+        if (overhead.commonInstructionReported)
+        {
+            accounting.commonInstructionsReported = true;
+            accounting.commonInstructionTokens = overhead.commonInstructionTokens;
 
-            inference::ModelToolAdapter adapter;
-            std::vector<protocol::Value> tools;
-            std::string encodeMessage;
-
-            // Mission 11.8: token accounting encodes the same project-aware catalog
-            // the inference request carries, so selection, translation and accounting
-            // agree.
-            adapter.encodeCatalog(capabilityRegistry_->catalogFor(sessionId), tools, encodeMessage,
-                                  toolSettings.offeredParameters());
-
-            if (encodeMessage.empty())
-            {
-                accounting.toolDefinitionsReported = true;
-
-                std::int64_t tokens = 0;
-
-                for (const protocol::Value& tool : tools)
-                    tokens += TokenEstimator::estimate(tool.serialize());
-
-                accounting.toolDefinitionTokens = tokens;
-
-                ContextCategoryAccounting entry;
-                entry.category = "tool_definitions";
-                entry.tokens = tokens;
-                entry.records = static_cast<std::int64_t>(tools.size());
-                byCategory[entry.category] = entry;
-            }
-
-            const std::string instruction = adapter.commonParameterSection();
-
-            if (!instruction.empty())
-            {
-                accounting.commonInstructionsReported = true;
-                accounting.commonInstructionTokens = TokenEstimator::estimate(instruction);
-
-                ContextCategoryAccounting entry;
-                entry.category = "common_instructions";
-                entry.tokens = accounting.commonInstructionTokens;
-                entry.records = 1;
-                byCategory[entry.category] = entry;
-            }
+            ContextCategoryAccounting entry;
+            entry.category = "common_instructions";
+            entry.tokens = accounting.commonInstructionTokens;
+            entry.records = 1;
+            byCategory[entry.category] = entry;
         }
 
         accounting.occupiedTokens = accounting.contextTokens +
@@ -1396,6 +1717,101 @@ ContextAccounting ContextManager::accounting(const std::string& sessionId, bool 
                   });
     }
 
+    // Provider-measured anchoring and provider calibration: the last completed
+    // request's reported prompt tokens are authoritative for the projection it
+    // carried. They anchor this projection only when it extends that one
+    // append-only (same lineage) and the measurement was reported by the same
+    // provider and model the session currently uses. A recorded but different
+    // provider or model invalidates the anchoring and the calibration; a
+    // measurement whose selection identity is unknown cannot confirm the same
+    // tokenization regime and never calibrates. The raw estimates above are
+    // preserved; calibrated counts are estimates of the distribution and are
+    // never claimed as provider measurements.
+    accounting.projectedTokens = accounting.occupiedTokens;
+
+    if (context != nullptr)
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto found = sessions_.find(sessionId);
+
+        if (found != sessions_.end() && found->second.hasMeasurement)
+        {
+            const MeasuredRequestUsage& measured = found->second.lastMeasurement;
+            const SessionContextState& state = found->second;
+
+            accounting.measurementAvailable = true;
+            accounting.measuredPromptTokens = measured.promptTokens;
+            accounting.measuredCachedTokens = measured.cachedTokens;
+            accounting.measuredContextRevision = measured.contextRevision;
+            accounting.measuredRequestId = measured.requestId;
+            accounting.estimatedAtMeasurementTokens = measured.estimatedPromptTokens;
+            accounting.measuredProvider = measured.provider;
+            accounting.measuredModel = measured.model;
+
+            const bool identityRecorded = !measured.provider.empty() || !measured.model.empty();
+            const bool identityMatches =
+                identityRecorded && measured.provider == state.selectedProvider &&
+                measured.model == state.selectedModel;
+            const bool invalidated = identityRecorded && !identityMatches;
+            const bool calibrationPossible =
+                identityMatches && measured.estimatedPromptTokens > 0;
+
+            const double scale = calibrationPossible
+                ? static_cast<double>(measured.promptTokens) /
+                      static_cast<double>(measured.estimatedPromptTokens)
+                : 0.0;
+
+            if (!candidate)
+            {
+                if (!invalidated && !measured.lineage.empty() &&
+                    measured.lineage == context->lineage() &&
+                    context->revision() >= measured.contextRevision)
+                {
+                    accounting.measurementApplies = true;
+                    accounting.estimatedDeltaTokens =
+                        context->consumedEstimatedTokens() - measured.estimatedContextTokens;
+
+                    std::int64_t delta = accounting.estimatedDeltaTokens;
+
+                    if (calibrationPossible)
+                    {
+                        accounting.calibrationEstablished = true;
+                        accounting.calibrationScale = scale;
+                        accounting.calibrationProvider = measured.provider;
+                        accounting.calibrationModel = measured.model;
+                        accounting.calibratedDeltaTokens = static_cast<std::int64_t>(
+                            std::llround(static_cast<double>(delta) * scale));
+                        delta = accounting.calibratedDeltaTokens;
+                    }
+
+                    accounting.projectedTokens = measured.promptTokens + delta;
+                    accounting.basis = delta == 0 ? "measured" : "measured+estimated";
+                }
+            }
+            else if (calibrationPossible)
+            {
+                // The candidate carries no lineage anchoring; the same
+                // calibration regime is applied to its estimate, so a candidate
+                // mirroring the active context displays identically.
+                accounting.calibrationEstablished = true;
+                accounting.calibrationScale = scale;
+                accounting.calibrationProvider = measured.provider;
+                accounting.calibrationModel = measured.model;
+                accounting.projectedTokens = static_cast<std::int64_t>(
+                    std::llround(static_cast<double>(accounting.occupiedTokens) * scale));
+            }
+
+            // The normalized breakdown: the estimated distribution
+            // proportionally normalized onto the displayed total, summing
+            // exactly to it.
+            if (accounting.calibrationEstablished && accounting.projectedTokens > 0)
+                accounting.calibratedCategories =
+                    normalizeCalibratedCategories(accounting.categories,
+                                                 accounting.projectedTokens,
+                                                 accounting.calibrationScale);
+        }
+    }
+
     accounting.generationReserveTokens = budget.generationReserveTokens;
     accounting.estimateMarginTokens = budget.estimateMarginTokens;
     // The effective admission budget is the ceiling information may actually
@@ -1408,7 +1824,7 @@ ContextAccounting ContextManager::accounting(const std::string& sessionId, bool 
     {
         accounting.capacityEstablished = true;
         accounting.capacityTokens = *capacity;
-        accounting.remainingCapacityTokens = *capacity - accounting.occupiedTokens -
+        accounting.remainingCapacityTokens = *capacity - accounting.projectedTokens -
                                             accounting.generationReserveTokens -
                                             accounting.estimateMarginTokens;
     }
@@ -1490,7 +1906,21 @@ bool ContextManager::promoteCandidate(const std::string& sessionId, std::string&
 
 CompactionDecision ContextManager::evaluateCompaction(const std::string& sessionId)
 {
+    // The authoritative engine accounting: every context-dependent decision
+    // uses the same occupancies. The active context's displayed occupancy is
+    // the provider-measured/calibrated projection when a measurement of the
+    // same provider and model applies; the untransmitted candidate is the
+    // provider-calibrated estimate. Raw estimates remain available for
+    // diagnostics; no decision derives its own correction factor.
+    const ContextAccounting activeAccounting = accounting(sessionId, false);
+    const ContextAccounting candidateAccounting = accounting(sessionId, true);
+
     CompactionInputs inputs;
+
+    inputs.activeConsumedTokens = activeAccounting.projectedTokens;
+    inputs.activeMeasured = activeAccounting.measurementApplies;
+    inputs.candidateConsumedTokens = candidateAccounting.projectedTokens;
+    inputs.candidateMeasured = false;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1503,14 +1933,9 @@ CompactionDecision ContextManager::evaluateCompaction(const std::string& session
 
             if (state.active != nullptr)
             {
-                inputs.activeConsumedTokens = state.active->consumedEstimatedTokens();
-                inputs.activeMeasured = !state.active->tokenEstimated();
                 inputs.effectiveCeiling = state.active->budget().effectiveInputCeiling();
                 inputs.generationReserve = state.active->budget().generationReserveTokens;
             }
-
-            if (state.candidate != nullptr)
-                inputs.candidateConsumedTokens = state.candidate->consumedEstimatedTokens();
 
             inputs.recentPromotionCount = state.promotionCount;
             inputs.candidateConstructionCostMs =
@@ -1605,7 +2030,8 @@ bool ContextManager::incorporateConstruction(const std::string& sessionId,
                                              const ContextBuildResult& result,
                                              ConstructionPlacement placement,
                                              std::int64_t& revisionOut,
-                                             std::string& projectionOwnerOut)
+                                             std::string& projectionOwnerOut,
+                                             std::uint64_t pendingToken)
 {
     projectionOwnerOut.clear();
 
@@ -1616,7 +2042,7 @@ bool ContextManager::incorporateConstruction(const std::string& sessionId,
     // The construction opportunity is consumed once its result is incorporated,
     // so committed changes never cause indiscriminate continuous reconstruction
     // while a later construction remains legitimately requestable.
-    pendingConstructions_.erase(sessionId);
+    releasePending(sessionId, pendingToken);
 
     if (!result.succeeded)
     {
@@ -1631,11 +2057,15 @@ bool ContextManager::incorporateConstruction(const std::string& sessionId,
 
     InferenceContext context = result.context;
 
-    const std::int64_t previousRevision =
-        state.active != nullptr ? state.active->revision()
-                                : (state.candidate != nullptr ? state.candidate->revision() : 0);
+    std::int64_t previousRevision = state.lastIssuedRevision;
+
+    if (state.active != nullptr)
+        previousRevision = std::max(previousRevision, state.active->revision());
+    if (state.candidate != nullptr)
+        previousRevision = std::max(previousRevision, state.candidate->revision());
 
     context.setRevision(previousRevision + 1);
+    state.lastIssuedRevision = context.revision();
     revisionOut = context.revision();
 
     // Persist the projection description through the existing scope boundary.
@@ -1645,8 +2075,12 @@ bool ContextManager::incorporateConstruction(const std::string& sessionId,
 
     if (store != nullptr)
     {
+        // Revisions restart with each engine instance; the instance identity
+        // keeps the summary row distinct from an earlier instance's, which
+        // would otherwise be silently ignored and never published.
         const std::string projectionId =
-            "projection-" + sessionId + "-" + std::to_string(context.revision());
+            "projection-" + sessionId + "-" + engineInstanceIdentity() + "-" +
+            std::to_string(context.revision());
 
         projectionOwnerOut = "context-projection-" + projectionId;
 
@@ -1720,6 +2154,9 @@ ContextConstructionExecution::ContextConstructionExecution(StateMachineList& mac
                                                             protocol::InvocationEmitter* emitter,
                                                             std::string correlationId,
                                                             std::string handoffId,
+                                                            std::unordered_set<std::string>
+                                                                requiredDeliveryIds,
+                                                            std::uint64_t pendingToken,
                                                             std::int64_t reconcileAfterSeq)
     : machines_(machines),
       manager_(manager),
@@ -1730,7 +2167,9 @@ ContextConstructionExecution::ContextConstructionExecution(StateMachineList& mac
       correlationId_(std::move(correlationId)),
       handoffId_(std::move(handoffId)),
       startedAt_(std::chrono::steady_clock::now()),
-      reconcileAfterSeq_(reconcileAfterSeq)
+      reconcileAfterSeq_(reconcileAfterSeq),
+      pendingToken_(pendingToken),
+      requiredDeliveryIds_(std::move(requiredDeliveryIds))
 {
     state = contextExecution::SUBMIT;
 }
@@ -1972,14 +2411,15 @@ void ContextConstructionExecution::execute()
                 }
 
                 built = ContextBuilder::extend(sessionId_, *active,
-                                              history_.outcome->records, budget_);
+                                              history_.outcome->records, budget_,
+                                              requiredDeliveryIds_);
             }
             else
             {
                 built = ContextBuilder::build(
                     sessionId_, source_.outcome->records, source_.outcome->todos,
                     source_.outcome->handoffs, manager_.policyForConstruction(), budget_,
-                    !handoffId_.empty(), handoffId_);
+                    !handoffId_.empty(), handoffId_, requiredDeliveryIds_);
             }
 
             const ConstructionPlacement placement =
@@ -1988,7 +2428,8 @@ void ContextConstructionExecution::execute()
                                 : ConstructionPlacement::Candidate);
 
             becameActive_ = manager_.incorporateConstruction(sessionId_, built, placement,
-                                                             builtRevision_, projectionOwner_);
+                                                             builtRevision_, projectionOwner_,
+                                                             pendingToken_);
 
             if (!built.succeeded)
                 failureMessage_ = built.failure.message.empty() ? built.message : built.failure.message;
@@ -2032,7 +2473,7 @@ void ContextConstructionExecution::execute()
             settled_ = true;
 
             // The pending-construction guard reflects actual progress.
-            manager_.reportConstructionSettled(sessionId_);
+            manager_.reportConstructionSettled(sessionId_, pendingToken_);
 
             if (emitter_ != nullptr && !correlationId_.empty())
             {

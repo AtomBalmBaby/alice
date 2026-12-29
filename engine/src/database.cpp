@@ -290,6 +290,23 @@ bool DatabaseScope::isActive() const
     return running_;
 }
 
+bool DatabaseScope::isOutstanding(std::uint64_t handleId) const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+
+    if (handleId == 0)
+        return false;
+
+    if (running_ && runningId_ == handleId)
+        return true;
+
+    for (const QueuedOperation& task : queue_)
+        if (task.id == handleId)
+            return true;
+
+    return false;
+}
+
 notifications::ChangeDispatcher* DatabaseScope::changeDispatcher() const
 {
     return changeNotifications_;
@@ -502,6 +519,7 @@ void DatabaseScope::runWorker()
             task = queue_.front();
             queue_.pop_front();
             running_ = true;
+            runningId_ = task.id;
 
             // A commit indication belongs to one operation, so it is cleared
             // whenever a new operation begins.
@@ -586,6 +604,7 @@ void DatabaseScope::retainCompleted(const CompletedOperation& record)
     std::lock_guard<std::mutex> lock(mutex_);
 
     running_ = false;
+    runningId_ = 0;
     completed_.push_back(record);
 
     if (completed_.size() > completedRecordCapacity)

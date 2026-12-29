@@ -805,6 +805,18 @@ void checkDiagnosticRecordSerialization()
     transition.to = "worker:WAIT";
     record.transitions.push_back(transition);
 
+    AgentDeliveryDiagnosticRecord delivery;
+    delivery.sessionId = "session-blocked";
+    delivery.stateName = "wait";
+    delivery.pendingResultCount = 3;
+    delivery.blockingReason = "eligible result omitted";
+    delivery.contextFailure = "essential information cannot fit";
+    delivery.observedSeq = 42;
+    delivery.coveredSeq = 40;
+    delivery.contextRevision = 9;
+    delivery.blockedDeliveryIds = { "invocation-2" };
+    record.agentDeliveries.push_back(delivery);
+
     const std::string json = serializeDiagnosticRecord(record);
 
     require(json.front() == '{' && json.back() == '}', "the record is a compact JSON object");
@@ -815,6 +827,12 @@ void checkDiagnosticRecordSerialization()
     require(contains(json, "\\u001f"), "control characters are escaped inside the record");
     require(contains(json, "\"elapsedMs\":12400"), "elapsed timing is serialized");
     require(contains(json, "\"from\":\"worker:VALIDATE\""), "transition history is serialized");
+    require(contains(json, "\"agentDeliveries\":["),
+            "agent delivery admission observations are serialized");
+    require(contains(json, "\"sessionId\":\"session-blocked\"") &&
+            contains(json, "\"blockingReason\":\"eligible result omitted\"") &&
+            contains(json, "\"blockedDeliveryIds\":[\"invocation-2\"]"),
+            "the exact delivery block is present in engine diagnostics");
 
     const std::string framed = frameDiagnosticRecord(record);
 

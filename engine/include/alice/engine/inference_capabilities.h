@@ -297,6 +297,12 @@ public:
     bool settled() const;
     protocol::InvocationOutcome outcome() const;
 
+    // Engine-owned discovery: the completion receives the result instead of an
+    // invocation settlement. Set before admission.
+    using Completion = std::function<void(bool succeeded, const std::string& message,
+                                          const std::vector<inference::DiscoveredModel>& models)>;
+    void setCompletion(Completion completion);
+
 protected:
     void execute() override;
 
@@ -304,6 +310,8 @@ private:
     void submit();
     bool discoveryComplete() const;
     void settle();
+
+    Completion completion_;
 
     NativeInferenceCapability* owner_;
     inference::InferenceProviderRegistry& providers_;
@@ -392,7 +400,15 @@ public:
     // Called by one of its own discovery executions when it settles: publishes
     // each discovered model's reported context capacity to the context manager.
 
-    void publishDiscoveredCapacities(const std::vector<inference::DiscoveredModel>& models);
+    void publishDiscoveredCapacities(
+        const std::string& providerId,
+        const std::vector<inference::DiscoveredModel>& models);
+
+    // Engine-owned model discovery for one configured provider entry, through
+    // the same discovery execution and capacity publication as the invocation
+    // path. The completion runs on the processing context once it settles.
+    bool requestEngineDiscovery(const std::string& provider,
+                                ModelDiscoveryExecution::Completion completion);
 
     // Request cancellation of every execution this capability spawned that is
     // still in flight. Used by the engine's graceful shutdown so outstanding

@@ -251,6 +251,12 @@ button.issued
 {
     font-weight: 600;
     margin-bottom: 2px;
+    /*
+     * A fixed height reserves the same space for both charts regardless of
+     * how long the status label is, so the active and candidate charts stay
+     * vertically aligned whatever label each states.
+     */
+    min-height: 2.9em;
 }
 
 /*

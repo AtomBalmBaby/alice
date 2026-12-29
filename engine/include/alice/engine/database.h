@@ -231,6 +231,13 @@ public:
     // neither queued nor yet completed.
     bool isActive() const;
 
+    // True while the operation identified by `handleId` is queued or executing.
+    // A submitter whose completion is neither retained nor outstanding knows
+    // that completion was dropped at the retained-record bound and may submit
+    // again; an outstanding operation is never abandoned merely because it is
+    // slow, which would multiply queued work under load.
+    bool isOutstanding(std::uint64_t handleId) const;
+
     // Committed-change tracking for this scope.
     //
     // SQLite's own hooks collect change indications and report commit attempts.
@@ -300,6 +307,7 @@ private:
     std::deque<CompletedOperation> completed_;
     bool stopping_ = false;
     bool running_ = false;
+    std::uint64_t runningId_ = 0;
     std::size_t droppedCompleted_ = 0;
     std::uint64_t nextId_ = 1;
 

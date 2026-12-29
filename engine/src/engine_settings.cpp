@@ -69,6 +69,19 @@ std::string defaultEngineConfigurationDocument()
         "      \"minimumCalls\": 3,\n"
         "      \"maximumLineSpan\": 20\n"
         "    }\n"
+        "  },\n"
+        "  \"session\": {\n"
+        "    \"resumeOnEngineRestart\": false\n"
+        "  },\n"
+        "  \"providers\": {\n"
+        "    \"defaultProvider\": \"\",\n"
+        "    \"defaultModel\": \"\"\n"
+        "  },\n"
+        "  \"context\": {\n"
+        "    \"candidateEvaluation\": {\n"
+        "      \"enabled\": true,\n"
+        "      \"evaluationThresholdPercent\": 60\n"
+        "    }\n"
         "  }\n"
         "}\n";
 }
@@ -117,6 +130,78 @@ bool ReadFragmentationPolicy::loadFromConfiguration(const configuration::Configu
     if (output.maximumLineSpan < 1)
     {
         message = "repetition.readFragmentation.maximumLineSpan must be at least 1";
+        return false;
+    }
+
+    return true;
+}
+
+bool SessionRestorationPolicy::loadFromConfiguration(const configuration::Configuration& configuration,
+                                                     SessionRestorationPolicy& output, std::string& message)
+{
+    message.clear();
+
+    output.resumeOnEngineRestart = false;
+
+    return configuration.optionalBoolean("session.resumeOnEngineRestart",
+                                         output.resumeOnEngineRestart,
+                                         output.resumeOnEngineRestart, message);
+}
+
+bool ProviderSelectionPolicy::loadFromConfiguration(const configuration::Configuration& configuration,
+                                                    ProviderSelectionPolicy& output,
+                                                    std::string& message)
+{
+    message.clear();
+    output.defaultProvider.clear();
+    output.defaultModel.clear();
+
+    const char* providerPaths[] = {
+        "providers.defaultProvider",
+        "providers.default",
+        "provider.defaultProvider",
+        "provider.default"
+    };
+    for (const char* path : providerPaths)
+    {
+        if (configuration.has(path))
+            return configuration.optionalString(path, std::string(),
+                                               output.defaultProvider, message)
+                && configuration.optionalString(
+                    configuration.has("providers.defaultModel")
+                        ? "providers.defaultModel"
+                        : "provider.defaultModel",
+                    std::string(), output.defaultModel, message);
+    }
+
+    if (!configuration.optionalString("providers.defaultModel", std::string(),
+                                      output.defaultModel, message))
+        return false;
+
+    return true;
+}
+
+bool CandidateEvaluationSettings::loadFromConfiguration(const configuration::Configuration& configuration,
+                                                        CandidateEvaluationSettings& output,
+                                                        std::string& message)
+{
+    message.clear();
+
+    output.enabled = true;
+    output.evaluationThresholdPercent = 60;
+
+    if (!configuration.optionalBoolean("context.candidateEvaluation.enabled",
+                                       output.enabled, output.enabled, message))
+        return false;
+
+    if (!configuration.optionalInteger("context.candidateEvaluation.evaluationThresholdPercent",
+                                       output.evaluationThresholdPercent,
+                                       output.evaluationThresholdPercent, message))
+        return false;
+
+    if (output.evaluationThresholdPercent < 0 || output.evaluationThresholdPercent > 100)
+    {
+        message = "context.candidateEvaluation.evaluationThresholdPercent must be within 0..100";
         return false;
     }
 
@@ -242,6 +327,36 @@ int resolveStartupConfiguration(const ProductionEnginePaths& paths,
                                                              output.readFragmentation, fragmentationMessage))
         {
             reject(output, "repetition.readFragmentation is invalid: " + fragmentationMessage
+                           + "; correct the file");
+            return 1;
+        }
+
+        std::string restorationMessage;
+
+        if (!output.sessionRestoration.loadFromConfiguration(output.engineConfiguration,
+                                                             output.sessionRestoration, restorationMessage))
+        {
+            reject(output, "session.resumeOnEngineRestart is invalid: " + restorationMessage
+                           + "; correct the file");
+            return 1;
+        }
+
+        std::string evaluationMessage;
+
+        if (!output.candidateEvaluation.loadFromConfiguration(output.engineConfiguration,
+                                                              output.candidateEvaluation, evaluationMessage))
+        {
+            reject(output, "context.candidateEvaluation is invalid: " + evaluationMessage
+                           + "; correct the file");
+            return 1;
+        }
+
+        std::string providerSelectionMessage;
+        if (!output.providerSelection.loadFromConfiguration(output.engineConfiguration,
+                                                             output.providerSelection,
+                                                             providerSelectionMessage))
+        {
+            reject(output, "provider selection is invalid: " + providerSelectionMessage
                            + "; correct the file");
             return 1;
         }

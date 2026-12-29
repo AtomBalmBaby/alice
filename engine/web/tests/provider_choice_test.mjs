@@ -47,8 +47,7 @@ function entry(id, modelName, models, role = "intent", supported = true)
 }
 
 // A harness whose engine answers the two inference operations from the given
-// configuration. An empty provider resolves the intent-role entry, exactly as
-// the capability reports it.
+// configuration. An empty provider means no provider is selected.
 function createHarness(configuration, storage = createStorage())
 {
     const dom = createDom(storage);
@@ -88,7 +87,7 @@ function createHarness(configuration, storage = createStorage())
 
                 if (resolved === undefined)
                     throw new Error(callArguments.provider === ""
-                        ? "the provider configuration carries no entry for the intent role"
+                        ? "no provider is selected"
                         : "no configured provider entry named " + callArguments.provider);
 
                 return { content: { models: resolved.models || [] } };
@@ -147,7 +146,7 @@ async function settle()
 
 // ---------------------------------------------------------------------------
 
-test("the single usable provider is selected and its models are discovered automatically", async () =>
+test("a single usable provider is not selected implicitly", async () =>
 {
     const configuration = [entry("primary", "gpt-4o-mini", [{ id: "gpt-4o" }, { id: "gpt-4o-mini" }])];
     const { dom, app, discoveryCalls } = createHarness(configuration);
@@ -155,18 +154,14 @@ test("the single usable provider is selected and its models are discovered autom
     await app.widgets.providers.load();
     app.widgets.providers.refresh();
 
-    assert.equal(app.state.selectedProvider, "primary");
-    assert.deepEqual(discoveryCalls, ["primary"], "discovery happened without a manual step");
-    assert.equal(app.state.selectedModel, "gpt-4o-mini", "the selected entry's configured model is chosen");
-    assert.equal(selectedOptionValue(providerSelect(dom)), "primary");
-    assert.equal(selectedOptionValue(modelSelect(dom)), "gpt-4o-mini");
-
-    // The choice is remembered as an interface preference.
-    assert.equal(dom.storage.getItem("alice-provider"), "primary");
-    assert.deepEqual(JSON.parse(dom.storage.getItem("alice-models")), { primary: "gpt-4o-mini" });
+    assert.equal(app.state.selectedProvider, "");
+    assert.deepEqual(discoveryCalls, []);
+    assert.equal(app.state.selectedModel, "");
+    assert.equal(selectedOptionValue(providerSelect(dom)), "");
+    assert.equal(dom.storage.getItem("alice-provider"), null);
 });
 
-test("the chosen provider is remembered across a reload", async () =>
+test("a provider choice is not restored from browser storage", async () =>
 {
     const configuration = [
         entry("primary", "gpt-4o", [{ id: "gpt-4o" }]),
@@ -182,14 +177,14 @@ test("the chosen provider is remembered across a reload", async () =>
     assert.equal(first.app.state.selectedProvider, "secondary");
     assert.equal(first.storage.getItem("alice-provider"), "secondary");
 
-    // A reload builds a new interface over the same stored preferences.
+    // Browser storage is not a provider-selection authority; reload is unselected.
     const reloaded = createHarness(configuration, first.storage);
     await reloaded.app.widgets.providers.load();
     reloaded.app.widgets.providers.refresh();
 
-    assert.equal(reloaded.app.state.selectedProvider, "secondary");
-    assert.equal(selectedOptionValue(providerSelect(reloaded.dom)), "secondary");
-    assert.deepEqual(reloaded.discoveryCalls, ["secondary"]);
+    assert.equal(reloaded.app.state.selectedProvider, "");
+    assert.equal(selectedOptionValue(providerSelect(reloaded.dom)), "");
+    assert.deepEqual(reloaded.discoveryCalls, []);
 });
 
 test("a remembered model belongs to the provider it was chosen for", async () =>
@@ -205,13 +200,14 @@ test("a remembered model belongs to the provider it was chosen for", async () =>
     await app.widgets.providers.load();
     app.widgets.providers.refresh();
 
-    // The single usable entry is selected automatically, and its configured model
-    // is chosen from the automatic discovery.
-    assert.equal(app.state.selectedProvider, "primary");
-    assert.equal(app.state.selectedModel, "gpt-4o");
+    // No provider or model is selected without an explicit operator action.
+    assert.equal(app.state.selectedProvider, "");
+    assert.equal(app.state.selectedModel, "");
 
-    // The operator picks a different model for that provider.
-    chooseModel(dom, "gpt-4o-mini");
+    // The operator picks a provider and model explicitly.
+    chooseProvider(dom, "primary");
+    await settle();
+    app.state.selectedModel = "gpt-4o-mini";
     assert.equal(app.state.selectedModel, "gpt-4o-mini");
 
     // A provider change discovers that provider's models and chooses from them;
@@ -223,7 +219,7 @@ test("a remembered model belongs to the provider it was chosen for", async () =>
     assert.equal(app.state.selectedModel, "claSon");
 
     const remembered = JSON.parse(dom.storage.getItem("alice-models"));
-    assert.equal(remembered.primary, "gpt-4o-mini");
+    assert.equal(remembered.primary, "gpt-4o");
     assert.equal(remembered.other, "claSon");
 
     // Returning to the first provider restores its remembered model.
@@ -231,8 +227,8 @@ test("a remembered model belongs to the provider it was chosen for", async () =>
     await settle();
     app.widgets.providers.refresh();
 
-    assert.equal(app.state.selectedModel, "gpt-4o-mini");
-    assert.equal(selectedOptionValue(modelSelect(dom)), "gpt-4o-mini");
+    assert.equal(app.state.selectedModel, "gpt-4o");
+    assert.equal(selectedOptionValue(modelSelect(dom)), "gpt-4o");
 });
 
 test("several usable providers produce no invented selection", async () =>
@@ -247,15 +243,13 @@ test("several usable providers produce no invented selection", async () =>
     await app.widgets.providers.load();
     app.widgets.providers.refresh();
 
-    // Nothing is chosen on the operator's behalf; the engine's default role stands.
+    // Nothing is chosen on the operator's behalf.
     assert.equal(app.state.selectedProvider, "");
     assert.equal(selectedOptionValue(providerSelect(dom)), "");
     assert.equal(dom.storage.getItem("alice-provider"), null);
 
-    // Discovery still runs for the default role, which the capability resolves
-    // to the intent-role entry, whose configured model is then chosen.
-    assert.deepEqual(discoveryCalls, [""]);
-    assert.equal(app.state.selectedModel, "gpt-4o-mini");
+    assert.deepEqual(discoveryCalls, []);
+    assert.equal(app.state.selectedModel, "");
 });
 
 test("a corrupt stored preference is discarded, never accommodated", async () =>
@@ -270,10 +264,10 @@ test("a corrupt stored preference is discarded, never accommodated", async () =>
     await app.widgets.providers.load();
     app.widgets.providers.refresh();
 
-    // The remembered provider survives; the corrupt model preference is dropped.
-    assert.equal(app.state.selectedProvider, "primary");
-    assert.equal(app.state.selectedModel, "gpt-4o");
-    assert.equal(dom.storage.getItem("alice-provider"), "primary");
+    // Browser storage is not authority; corrupt and valid provider preferences
+    // do not create a session selection.
+    assert.equal(app.state.selectedProvider, "");
+    assert.equal(app.state.selectedModel, "");
 });
 
 test("no configuration discovers nothing and reports absence", async () =>
@@ -290,7 +284,7 @@ test("no configuration discovers nothing and reports absence", async () =>
     assert.match(rendered(dom).children[0].textContent, /no provider is available/);
 });
 
-test("the manual refresh re-discovers without overlapping the automatic one", async () =>
+test("manual refresh does not discover while no provider is selected", async () =>
 {
     const configuration = [entry("primary", "gpt-4o", [{ id: "gpt-4o" }])];
     const { dom, app, discoveryCalls } = createHarness(configuration);
@@ -298,12 +292,12 @@ test("the manual refresh re-discovers without overlapping the automatic one", as
     await app.widgets.providers.load();
     app.widgets.providers.refresh();
 
-    assert.deepEqual(discoveryCalls, ["primary"]);
+    assert.deepEqual(discoveryCalls, []);
 
     const button = rendered(dom).children.find((child) => child.tagName === "button");
     assert.ok(button !== undefined, "a manual refresh remains available");
 
     button.dispatch("click");
-    assert.deepEqual(discoveryCalls, ["primary", "primary"]);
-    assert.equal(app.state.selectedModel, "gpt-4o");
+    assert.deepEqual(discoveryCalls, []);
+    assert.equal(app.state.selectedModel, "");
 });

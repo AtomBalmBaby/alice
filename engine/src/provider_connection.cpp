@@ -226,13 +226,13 @@ void ProviderConnection::resolve()
         : settings_.providerSelection;
 
     const provider::ProviderEntry* entry = requestedProvider.empty()
-        ? configuration->findByRole(provider::Role::Intent)
+        ? nullptr
         : configuration->findById(requestedProvider);
 
     if (entry == nullptr)
     {
         persistenceMessage_ = requestedProvider.empty()
-            ? "the provider configuration carries no entry for the intent role"
+            ? "no provider is selected for this session; select a provider explicitly"
             : "no configured provider entry named " + requestedProvider;
         accumulated_.error = failure(protocol::ProtocolFailure::InvalidArgument,
                                      persistenceMessage_, false, false);
@@ -351,6 +351,14 @@ void ProviderConnection::submit()
     std::vector<inference::CanonicalMessage> messages = activeRequest_.messages;
 
     adapter_.applyCommonParameterInstruction(messages);
+
+    // Prefix continuity: compare exactly what is transmitted with the previous
+    // request of this session, provider and model, so a changed historical
+    // prefix is distinguished from a provider that did not reuse its cache.
+    prefixComparison_ = inference::PrefixContinuityTracker::instance().observe(
+        sessionId_ + "|" + providerIdentity_ + "|" + providerLabel_ + "|" + sessionConfig_.model,
+        inference::describeRequest(messages, sessionConfig_.tools, sessionConfig_.sampling,
+                                   sessionConfig_.model));
 
     session_ = provider_->startSession(sessionConfig_, messages, message);
 
@@ -691,6 +699,32 @@ void ProviderConnection::settle()
         completion.usage.completionTokens = accumulated_.usage.completionTokens;
         completion.usage.totalTokens = accumulated_.usage.totalTokens;
 
+        session::RequestMeasurement& measured = completion.measurement;
+        measured.contextRevision = activeRequest_.contextRevision;
+        measured.contextLineage = activeRequest_.contextLineage;
+        measured.estimatedContextTokens = activeRequest_.estimatedContextTokens;
+        measured.estimatedPromptTokens = activeRequest_.estimatedPromptTokens;
+        // The selection identity the request was arranged with: the measurement
+        // calibrates a projection only against the same provider and model.
+        measured.provider = activeRequest_.provider;
+        measured.model = activeRequest_.model;
+        measured.cachedTokens = accumulated_.usage.cachedTokens;
+        measured.prefillTokens = accumulated_.usage.prefillTokens;
+        measured.prefillMs = accumulated_.usage.prefillMs;
+        measured.progressReported = accumulated_.lastProgress.reported;
+        measured.progressTotal = accumulated_.lastProgress.total;
+        measured.progressCache = accumulated_.lastProgress.cache;
+        measured.progressProcessed = accumulated_.lastProgress.processed;
+        measured.progressTimeMs = accumulated_.lastProgress.timeMs;
+        measured.previousAvailable = prefixComparison_.previousAvailable;
+        measured.previousMessages = prefixComparison_.previousMessages;
+        measured.currentMessages = prefixComparison_.currentMessages;
+        measured.commonPrefixMessages = prefixComparison_.commonPrefixMessages;
+        measured.prefixPreserved = prefixComparison_.prefixPreserved;
+        measured.toolsChanged = prefixComparison_.toolsChanged;
+        measured.settingsChanged = prefixComparison_.settingsChanged;
+        measured.firstDivergence = prefixComparison_.firstDivergence;
+
         if (!accumulated_.error.isNone())
         {
             completion.errorCode = accumulated_.error.code();
@@ -779,6 +813,7 @@ void ProviderConnection::settle()
 
     activeRequest_ = queue::OutgoingInferenceRequest();
     accumulated_ = inference::InferenceResult();
+    prefixComparison_ = inference::PrefixComparison();
     pendingEvents_.clear();
 
     state = persistenceSubmitted_ ? conn::PERSIST : conn::WAIT;

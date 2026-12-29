@@ -147,6 +147,8 @@ add_library(alice_engine_core
     src/session_context.cpp
     src/session_capabilities.cpp
     src/agent_loop.cpp
+    src/agent_restoration.cpp
+    src/prefix_continuity.cpp
     src/mission_commander.cpp
     src/threaded_registry.cpp
     src/tool_workers.cpp
@@ -683,6 +685,7 @@ set(SESSION_CHECKS
     session-history-window-delivery
     session-history-window-chronology
     session-budget-and-headroom
+    session-internal-records-excluded-from-context-accounting
     session-essential-fit-failure
     session-active-candidate-coexistence
     session-candidate-reconciliation-before-promotion
@@ -761,10 +764,142 @@ set(AGENT_LOOP_CHECKS
     agent-loop-reasoning-budget-unsupported-provider
     agent-loop-rejected-tool-corrective
     agent-loop-universal-result-presentation
-    agent-loop-external-capability-presentation)
+    agent-loop-external-capability-presentation
+    agent-loop-recovery-pagination-settlement
+    agent-loop-durable-withholding
+    agent-loop-failed-reconstruction-block
+    agent-loop-excluded-result-blocks-delivery
+    agent-loop-protected-context-recovers-delivery)
 
 foreach(check IN LISTS AGENT_LOOP_CHECKS)
     add_test(NAME ${check} COMMAND engine_agent_loop_test ${check})
+endforeach()
+
+# Focused verification of the pure policies behind the automatic session
+# context lifecycle and provider prefix continuity: the restart restoration
+# decision, the durable lifecycle records, the provider-facing prefix
+# comparison, stable synthetic TODO ordering across extension and the
+# provider-facing token estimate. No thread, database or network is involved.
+add_executable(engine_session_lifecycle_policy_test tests/session_lifecycle_policy_test.cpp)
+target_link_libraries(engine_session_lifecycle_policy_test PRIVATE alice_engine_core)
+
+set(SESSION_LIFECYCLE_POLICY_CHECKS
+    lifecycle-restoration-decision
+    lifecycle-metadata-records
+    prefix-continuity-comparison
+    prefix-continuity-tracker
+    context-todo-order-stable
+    context-provider-facing-estimate)
+
+foreach(check IN LISTS SESSION_LIFECYCLE_POLICY_CHECKS)
+    add_test(NAME ${check} COMMAND engine_session_lifecycle_policy_test ${check})
+endforeach()
+
+# Focused verification of the automatic session context lifecycle and provider
+# prefix continuity over the production agent loop, provider connection and
+# context manager: restoration across a genuine engine process restart without
+# browser interaction or provider reselection, automatic context establishment,
+# threshold-gated candidate evaluation without promotion, and consecutive
+# tool-driven requests that extend the previous provider-facing request exactly
+# with measured usage. The provider is the isolated local fixture server.
+add_executable(engine_session_lifecycle_restart_test tests/session_lifecycle_restart_test.cpp)
+target_include_directories(engine_session_lifecycle_restart_test PRIVATE tests)
+target_link_libraries(engine_session_lifecycle_restart_test PRIVATE alice_engine_core)
+
+set(SESSION_LIFECYCLE_RESTART_CHECKS
+    lifecycle-restart-restores-provider-and-context
+    lifecycle-upgrade-restores-unrecorded-sessions
+    lifecycle-startup-restoration-paced
+    lifecycle-candidate-evaluation-threshold
+    prefix-continuity-tool-cycle
+    context-pending-guard-ownership)
+
+foreach(check IN LISTS SESSION_LIFECYCLE_RESTART_CHECKS)
+    add_test(NAME ${check} COMMAND engine_session_lifecycle_restart_test ${check})
+endforeach()
+
+# Focused verification of provider-calibrated context presentation (Mission 11
+# delivery-liveness follow-up). The production context builder, context manager
+# and session capability run over synthesized authoritative records: the
+# displayed occupancy and category breakdown are proportionally normalized to
+# the provider measurement of the same provider and model, sum exactly to the
+# displayed total, and the calibration is invalidated when the provider or
+# model changes. No database, thread, network or live inference is involved.
+add_executable(engine_calibration_test tests/context_calibration_test.cpp)
+target_link_libraries(engine_calibration_test PRIVATE alice_engine_core)
+
+set(CALIBRATION_CHECKS
+    calibration-measurement-greater-than-estimate
+    calibration-measurement-smaller-than-estimate
+    calibration-exact-agreement
+    calibration-category-rounding-consistency
+    calibration-missing-measurement
+    calibration-changed-revision
+    calibration-provider-model-change
+    calibration-candidate-and-reduction
+    calibration-under-and-over-estimation
+    calibration-threshold-crossing
+    calibration-compaction-authoritative)
+
+foreach(check IN LISTS CALIBRATION_CHECKS)
+    add_test(NAME ${check} COMMAND engine_calibration_test ${check})
+endforeach()
+
+# Focused verification of the inference transfer deadline correction (Mission
+# 11 delivery-liveness follow-up hotfix). The HTTP transport imposes no
+# mandatory finite inference duration (its default total bound is zero,
+# unlimited), and the optional inference timeout (inference.totalTimeoutMs,
+# default zero) propagates through the provider connection's absolute-duration
+# bound. No server, thread, network or live inference is involved.
+add_executable(engine_inference_deadline_test tests/inference_deadline_test.cpp)
+target_link_libraries(engine_inference_deadline_test PRIVATE alice_engine_core)
+
+set(INFERENCE_DEADLINE_CHECKS
+    deadline-no-arbitrary-total-bound
+    deadline-configured-inference-timeout)
+
+foreach(check IN LISTS INFERENCE_DEADLINE_CHECKS)
+    add_test(NAME ${check} COMMAND engine_inference_deadline_test ${check})
+endforeach()
+
+# Focused verification that candidate evaluation and presentation are
+# independent of promotion conditions (Mission 11 delivery-liveness follow-up).
+# The production context builder, context manager and session capability run
+# over synthesized authoritative records: a genuine optimized candidate is
+# presented whenever it exists and the evaluation is not below the threshold,
+# independently of whether promotion is advantageous; a stale candidate is
+# retained and reported with its truthful freshness, never mirrored away. The
+# candidate is genuinely smaller through the existing selection policies while
+# the active context and its provider prompt cache are deliberately retained.
+# No database, thread, network, live inference, additional inference request,
+# arbitrary timer or polling loop.
+add_executable(engine_candidate_presentation_test tests/candidate_presentation_test.cpp)
+target_link_libraries(engine_candidate_presentation_test PRIVATE alice_engine_core)
+
+set(CANDIDATE_PRESENTATION_CHECKS
+    candidate-presented-above-threshold
+    candidate-stale-retained-truthfully
+    candidate-mirrors-below-threshold
+    candidate-retained-across-revisions)
+
+foreach(check IN LISTS CANDIDATE_PRESENTATION_CHECKS)
+    add_test(NAME ${check} COMMAND engine_candidate_presentation_test ${check})
+endforeach()
+
+# Focused verification that authoritative history observation converges when
+# many observers share one saturated database scope, as when engine startup
+# restores every established session at once: an outstanding fetch is awaited,
+# never abandoned and resubmitted. Every database lives in an isolated scratch
+# directory created by the test.
+add_executable(engine_history_observation_load_test tests/history_observation_load_test.cpp)
+target_link_libraries(engine_history_observation_load_test PRIVATE alice_engine_core)
+
+set(HISTORY_OBSERVATION_LOAD_CHECKS
+    scope-outstanding-tracks-queued-and-running
+    history-observation-awaits-saturated-scope)
+
+foreach(check IN LISTS HISTORY_OBSERVATION_LOAD_CHECKS)
+    add_test(NAME ${check} COMMAND engine_history_observation_load_test ${check})
 endforeach()
 
 # Focused regression verification for inference cancellation during prefill,

@@ -109,32 +109,12 @@ function initProviders(app)
         return model !== null && typeof model.id === "string" ? model.id : "";
     }
 
-    // Resolve the provider selection automatically: the remembered entry when it
-    // is still configured, else the only configured entry the native engine can
-    // communicate with, else the engine's default role. Nothing is invented, and
-    // an automatic resolution never overwrites what the operator chose.
+    // Restore only an explicitly remembered provider. No provider, usable
+    // provider, role or entry-count heuristic may select an operator choice.
     function resolveProviderSelection()
     {
         const providers = app.state.providers;
-        const remembered = rememberedProvider();
-
-        if (remembered !== "" && providers.some((entry) => entry.id === remembered))
-        {
-            app.state.selectedProvider = remembered;
-            return;
-        }
-
-        const usable = providers.filter((entry) => entry.nativeCommunicationSupported === true);
-
-        if (usable.length === 1)
-        {
-            app.state.selectedProvider = usable[0].id;
-            rememberProvider(usable[0].id);
-            return;
-        }
-
-        // No remembered entry and no single usable entry: the engine's default
-        // role stands rather than an invented choice.
+        // No explicit selection: leave the session unselected.
         app.state.selectedProvider = "";
     }
 
@@ -144,14 +124,17 @@ function initProviders(app)
     // selection never disagrees with the panel.
     function resolveModelSelection()
     {
+        if (app.state.selectedProvider === "")
+        {
+            app.state.selectedModel = "";
+            return;
+        }
+
         const discovered = app.state.models.map(modelIdentity).filter((id) => id !== "");
 
-        // An empty selection resolves the engine's intent-role entry, exactly as
-        // the inference capability does, so that entry's configured model is the
-        // automatic choice for the default role.
-        const entry = app.state.selectedProvider === ""
-            ? app.state.providers.find((provider) => provider.role === "intent")
-            : app.state.providers.find((provider) => provider.id === app.state.selectedProvider);
+        // An empty selection is not resolved through role or provider heuristics.
+        const entry = app.state.providers.find(
+            (provider) => provider.id === app.state.selectedProvider);
         const configured = entry !== undefined && typeof entry.modelName === "string" ? entry.modelName : "";
         const remembered = rememberedModel(app.state.selectedProvider);
 
@@ -242,8 +225,61 @@ function initProviders(app)
         app.requestRender("providers");
     }
 
+    // The session's provider/model selection is engine state, restored by the
+    // engine on restart. When a session's status is first observed, the panel
+    // adopts the engine's selection so it reflects the session instead of a
+    // browser-wide preference. A selected provider that is not configured is
+    // reported, never replaced by another.
+    let adoptedSelectionFor = "";
+
+    async function adoptSessionSelection(sessionId, selection)
+    {
+        if (sessionId === "" || adoptedSelectionFor === sessionId)
+            return;
+
+        // Adoption waits for the engine's restored selection and the provider
+        // list; the next status observation retries.
+        if (selection === null || selection === undefined || selection.loaded !== true
+            || app.state.providers.length === 0)
+            return;
+
+        adoptedSelectionFor = sessionId;
+
+        if (typeof selection.provider !== "string" || selection.provider === "")
+            return;
+
+        if (!app.state.providers.some((entry) => entry.id === selection.provider))
+        {
+            error = "the session's selected provider " + selection.provider
+                + " is not configured; no other provider is substituted";
+            app.requestRender("providers");
+            return;
+        }
+
+        const providerChanged = selection.provider !== app.state.selectedProvider;
+        app.state.selectedProvider = selection.provider;
+        rememberProvider(selection.provider);
+
+        if (typeof selection.model === "string" && selection.model !== "")
+            rememberModel(selection.provider, selection.model);
+
+        if (providerChanged)
+            await discoverModels();
+        else
+            resolveModelSelection();
+
+        app.requestRender("providers");
+    }
+
     async function discoverModels()
     {
+        if (app.state.selectedProvider === "")
+        {
+            app.state.models = [];
+            app.state.selectedModel = "";
+            return;
+        }
+
         // One discovery at a time: an automatic discovery and a manual refresh
         // never overlap.
         if (discovering)
@@ -255,8 +291,8 @@ function initProviders(app)
 
         try
         {
-            // An empty provider resolves the engine's default role, exactly as
-            // the inference capability reports it.
+            // An empty provider means no selection. The engine does not infer
+            // or substitute an intent-role provider.
             const result = await app.invoke("inference.models", { provider: app.state.selectedProvider });
 
             app.state.models = result.content.models || [];
@@ -349,7 +385,7 @@ function initProviders(app)
 
         const noneOption = document.createElement("option");
         noneOption.value = "";
-        noneOption.textContent = "(engine default — intent role)";
+        noneOption.textContent = "(no provider selected)";
         providerSelect.appendChild(noneOption);
 
         for (const provider of app.state.providers)
@@ -469,5 +505,5 @@ function initProviders(app)
         body.appendChild(hint);
     }
 
-    return { mount, refresh, load, loadReasoningBudget };
+    return { mount, refresh, load, loadReasoningBudget, adoptSessionSelection };
 }

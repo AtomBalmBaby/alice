@@ -52,6 +52,7 @@
 #include "alice/engine/mission_commander.h"
 #include "alice/engine/tool_repetition.h"
 #include "alice/engine/execution_monitor.h"
+#include "alice/engine/diagnostic.h"
 #include "alice/engine/outgoing_inference.h"
 #include "alice/engine/threaded_registry.h"
 #include "alice/engine/provider_connection.h"
@@ -381,7 +382,56 @@ public:
     std::size_t deferredRefusalCount() const;
 
     std::shared_ptr<agent::AgentLoop> ensureAgentLoop(const std::string& sessionId);
+    // establishedByRestoration: the loop is established by engine startup
+    // restoration, not by an explicit operator action.
+    std::shared_ptr<agent::AgentLoop> ensureAgentLoop(const std::string& sessionId,
+                                                      bool establishedByRestoration);
     std::shared_ptr<agent::AgentLoop> tryAgentLoop(const std::string& sessionId) const;
+
+    // --- Engine-owned session restoration and provider readiness -----------
+
+    // Engine restart policy (alice.json session.resumeOnEngineRestart).
+    void setSessionRestorationPolicy(bool resumeOnEngineRestart);
+
+    // Explicit provider/model defaults for newly created sessions.
+    void setConfiguredProviderDefault(const std::string& provider,
+                                      const std::string& model);
+
+    // Engine-owned model discovery for one provider entry. The requester
+    // reports completion (succeeded, message, discovered models); the
+    // discovered capacities are published through the existing mechanism.
+    using DiscoveryCompletion = std::function<void(bool succeeded, const std::string& message,
+                                                   const std::vector<inference::DiscoveredModel>& models)>;
+    using DiscoveryRequester = std::function<bool(const std::string& provider, DiscoveryCompletion completion)>;
+    void setProviderDiscovery(DiscoveryRequester requester);
+
+    // Establish the agent loops of every active session whose durable
+    // lifecycle is not stopped, and of every active session established
+    // before durable lifecycles existed (restored paused), once the session
+    // store is ready. Engine-owned: neither the browser nor the operator
+    // initiates it. Sessions are established one at a time, each once the
+    // previous restoration has settled.
+    // Returns the restoration execution so engine shutdown can settle it.
+    std::shared_ptr<StateMachine> beginStartupRestoration();
+
+    // Called by the startup restoration execution.
+    void reportStartupRestoration(const std::string& phase, const std::string& message,
+                                  std::size_t restoredCount);
+
+    // Ensure model discovery for the provider has been requested once.
+    void ensureProviderReadiness(const std::string& provider);
+
+    // Whether capacity resolution for the provider has settled.
+    bool providerResolutionSettled(const std::string& provider) const;
+
+    // The readiness of one session's selected provider/model: persisted
+    // selection, resolved entry, discovery, model listing, capacity, ready.
+    protocol::Value providerReadinessValue(const std::string& provider,
+                                           const std::string& model) const;
+
+    // Publish an engine-owned lifecycle change of one session to observers.
+    void publishLifecycle(const std::string& sessionId);
+    std::vector<AgentDeliveryDiagnosticRecord> agentDeliveryDiagnostics() const;
 
     // The session's provider connection, when established. Absence stays
     // absence: a session without inference delivery reports no connection, and
@@ -485,6 +535,27 @@ private:
     commander::MissionCommanderRegistry* commanders_ = nullptr;
     std::function<void(const protocol::Value&)> missionNotifier_;
     std::unordered_map<std::string, std::weak_ptr<commander::MissionCommander>> commandersBySession_;
+
+    bool resumeOnEngineRestart_ = false;
+    std::string configuredDefaultProvider_;
+    std::string configuredDefaultModel_;
+
+    struct ProviderReadiness
+    {
+        // pending, succeeded, failed
+        std::string discovery = "pending";
+        std::string message;
+        std::vector<inference::DiscoveredModel> models;
+    };
+
+    DiscoveryRequester discoveryRequester_;
+    mutable std::mutex readinessMutex_;
+    std::unordered_map<std::string, ProviderReadiness> readiness_;
+
+    mutable std::mutex startupMutex_;
+    std::string startupRestorationPhase_ = "not-started";
+    std::string startupRestorationMessage_;
+    std::size_t startupRestoredCount_ = 0;
 
     // The one authoritative execution deadline policy every established session's
     // loop and deadline monitor take from it.

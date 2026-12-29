@@ -445,6 +445,14 @@ function boot()
             // Mission Commander supervisor state occurrences drive the
             // agent controls' incremental retrieval; no polling exists.
             refreshOnNotify("agent-status", () => app.widgets.agent.refreshStatus());
+
+            // The engine's automatic session lifecycle (restoration, provider
+            // readiness, context establishment and candidate evaluation) is
+            // reflected in the context presentation without operator action.
+            const content = message.content ?? null;
+            if (content !== null && content.kind === "agent.lifecycle"
+                && content.sessionId === app.state.selectedSession)
+                refreshOnNotify("context", () => app.widgets.context.load());
         }
         else if (topic === "session.todos")
         {

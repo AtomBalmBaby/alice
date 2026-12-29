@@ -47,11 +47,14 @@
 #include <string>
 #include <unordered_map>
 #include <unordered_set>
+#include <functional>
 #include <vector>
 
+#include "alice/engine/agent_restoration.h"
 #include "alice/engine/inference_provider.h"
 #include "alice/engine/outgoing_inference.h"
 #include "alice/engine/execution_deadlines.h"
+#include "alice/engine/json.h"
 #include "alice/engine/project_registry.h"
 #include "alice/engine/protocol_capabilities.h"
 #include "alice/engine/session.h"
@@ -78,6 +81,34 @@ struct AgentLoopSettings
     // measures outstanding invocations against the same policy. Neither derives
     // a bound of its own.
     execution::DeadlinePolicy deadlinePolicy;
+
+    // Engine restart policy (alice.json session.resumeOnEngineRestart).
+    bool resumeOnEngineRestart = false;
+
+    // Explicit configured default for newly created sessions
+    // (alice.json providers.defaultProvider/defaultModel).
+    // Empty means that a session has no provider until the operator selects one.
+    std::string defaultProviderSelection;
+    std::string defaultModelSelection;
+
+    // The loop was established by engine startup restoration rather than by
+    // an explicit operator action.
+    bool establishedByRestoration = false;
+
+    // Whether the provider/model capacity resolution has settled (discovery
+    // succeeded or failed), so automatic context establishment does not build
+    // against a capacity that is still being discovered. Null: settled.
+    std::function<bool(const std::string& provider, const std::string& model)>
+        capacityResolutionSettled;
+
+    // Notified (sessionId) when the restored lifecycle, the provider selection
+    // or the automatic context lifecycle changes, for publication.
+    std::function<void(const std::string& sessionId)> lifecycleObserver;
+
+    // Notified (sessionId, provider, model) when the effective provider
+    // selection is established or changed, so readiness can be resolved.
+    std::function<void(const std::string& sessionId, const std::string& provider,
+                       const std::string& model)> providerSelectionObserver;
 };
 
 // The operator's delivery disposition of a committed tool result. Orthogonal
@@ -113,6 +144,46 @@ struct PendingInvocation
     std::int64_t deadlineMillis = 0;
 };
 
+// Engine-owned restoration of the session lifecycle on loop establishment.
+struct RestorationStatus
+{
+    // loading, settled, failed
+    std::string phase = "loading";
+    bool restoration = false;
+    std::string previousState;
+    // running or paused, once settled.
+    std::string appliedState;
+    std::string reason;
+    bool authorizationConsumed = false;
+    bool lifecyclePersisted = true;
+    // Recovered outstanding invocations held until the restored session runs.
+    std::size_t heldRecoveredInvocations = 0;
+    std::string error;
+};
+
+// The session's provider/model selection: persisted, restored and reported.
+struct ProviderSelectionStatus
+{
+    std::string provider;
+    std::string model;
+    // none, persisted, operator
+    std::string source = "none";
+    bool loaded = false;
+    bool persisted = true;
+    std::string error;
+};
+
+// The automatic context lifecycle: establishment of the active context and
+// automatic candidate evaluation.
+struct ContextLifecycleStatus
+{
+    // awaiting-restoration, awaiting-input, awaiting-capacity, constructing, established, failed
+    std::string phase = "awaiting-restoration";
+    std::string reason;
+    std::int64_t automaticConstructionCount = 0;
+    std::int64_t automaticEvaluationCount = 0;
+};
+
 struct AgentStatus
 {
     std::string sessionId;
@@ -122,6 +193,21 @@ struct AgentStatus
     bool stopped = false;
 
     std::string interventionReason;
+
+    // A delivery cannot presently be arranged without violating eligibility.
+    // This is an observable admission condition, not another lifecycle state.
+    std::string blockingReason;
+    std::string blockingContextFailure;
+    std::int64_t observedSeq = 0;
+    std::int64_t coveredSeq = 0;
+    std::int64_t activeContextRevision = 0;
+    std::vector<std::string> blockedDeliveryIds;
+
+    // Operator delivery dispositions are restored from durable session metadata.
+    // Absence of a persisted key is a resolved default, not an unknown policy.
+    bool deliveryDispositionsLoaded = false;
+    bool deliveryDispositionsPersisted = true;
+    std::string deliveryDispositionPersistenceError;
 
     // Committed tool results currently withheld, awaiting the operator's
     // delivery decision.
@@ -163,6 +249,10 @@ struct AgentStatus
     // for. The setting is orthogonal to lifecycle progression and is applied
     // on the next arranged request without an engine restart.
     std::optional<std::int64_t> reasoningBudgetTokens;
+
+    RestorationStatus restoration;
+    ProviderSelectionStatus providerSelection;
+    ContextLifecycleStatus contextLifecycle;
 };
 
 namespace loop
@@ -238,6 +328,10 @@ public:
     bool submitUserMessage(const std::string& content, const std::string& provider,
                            const std::string& model, std::string& failureMessage);
 
+    // Applies the engine's explicitly configured default only to a newly
+    // created session. Restored and legacy sessions do not receive a default.
+    void applyConfiguredDefault();
+
     bool sendPendingResult(const std::string& invocationId);
     bool withholdPendingResult(const std::string& invocationId);
     bool deletePendingResult(const std::string& invocationId);
@@ -270,6 +364,10 @@ public:
     void setToolRepetitionGuard(workers::ToolRepetitionGuard* guard);
 
     bool initialScanComplete() const;
+
+    // True once the restored lifecycle and provider selection are settled,
+    // which follows the initial authoritative scan and the metadata reads.
+    bool restorationComplete() const;
 
     // The session's reasoning token budget setting (Mission 13.3): the rung
     // the operator selected, applied on the next arranged request without an
@@ -312,12 +410,68 @@ private:
 
     HistoryObservation observeHistory();
     void processObservedRecords(const std::vector<session::SessionRecord>& records);
+    void admitRecoveredInvocations();
+    void holdRecoveredInvocations();
+    void releaseHeldRecoveredInvocations();
     void dispatchNext();
     void arrangeDelivery();
     // Whether eligible information may be arranged into an outgoing request:
     // no dispatched invocation may lack its committed result, and no withheld
     // result may await the operator's decision.
     bool deliveryReady() const;
+    void observeDeliveryDispositionMetadata();
+    void persistDeliveryDispositions();
+
+    // Restoration of the durable lifecycle, provider selection and restart
+    // authorization, and their persistence. Executed from WAIT and SHUTDOWN.
+    struct MetadataLoad
+    {
+        session::Submitted<session::SessionMetadataOutcome> operation;
+        std::string owner;
+        bool done = false;
+        bool found = false;
+        std::string value;
+        std::string error;
+    };
+
+    struct MetadataWrite
+    {
+        session::Submitted<session::SessionMetadataOutcome> operation;
+        std::string owner;
+        bool pending = false;
+        std::string pendingValue;
+        // Compare-and-set: the expected stored value, when conditional.
+        bool conditional = false;
+        std::string expected;
+        bool lastSucceeded = true;
+        bool lastApplied = false;
+        bool settledOnce = false;
+        std::string error;
+    };
+
+    void submitMetadataLoad(MetadataLoad& load, const char* key);
+    bool pollMetadataLoad(MetadataLoad& load);
+    void writeMetadata(MetadataWrite& write, const char* key, const std::string& value);
+    void writeMetadataIf(MetadataWrite& write, const char* key, const std::string& expected,
+                         const std::string& value);
+    // Returns true when a write completed during this call.
+    bool pollMetadataWrite(MetadataWrite& write, const char* key);
+    void observeRestoration();
+    void settleRestoration(bool run, const std::string& reason);
+    void persistLifecycle(const char* lifecycleState);
+    void maintainContext();
+    void evaluateCandidateAutomatically(const std::shared_ptr<context::InferenceContext>& active);
+    void notifyLifecycle();
+    void recordMeasurement(const session::SessionRecord& record, const json::Node& measurement);
+    std::string deliveryReconstructionSignature(
+        const std::shared_ptr<context::InferenceContext>& active,
+        const std::vector<std::string>& missingResultIds) const;
+    std::vector<std::string> eligibleUndeliveredResultIds() const;
+    void publishDeliveryBlock(
+        const std::string& reason,
+        const std::vector<std::string>& missingResultIds,
+        const std::shared_ptr<context::InferenceContext>& active);
+    void clearDeliveryBlock();
     void requestInterruption(const std::string& reason);
     // The stable identity of one operator direction. It carries this instance's
     // own tag, so an identity is never reused across loop recreations.
@@ -424,6 +578,41 @@ private:
 
     // Operator delivery dispositions of committed tool results.
     std::unordered_map<std::string, PendingDisposition> pendingDispositions_;
+    // Durable operator policy. The value is one compact session metadata entry;
+    // committed history remains unchanged and the in-memory map is only a view.
+    session::Submitted<session::SessionMetadataOutcome> dispositionLoad_;
+    std::string dispositionLoadOwner_;
+    bool deliveryDispositionsLoaded_ = false;
+    bool deliveryDispositionSetByOperator_ = false;
+    session::Submitted<session::SessionMetadataOutcome> dispositionPersistence_;
+    std::string dispositionPersistenceOwner_;
+    std::uint64_t dispositionPersistenceSubmitCount_ = 0;
+    bool dispositionPersistenceDirty_ = false;
+    bool deliveryDispositionsPersisted_ = true;
+    std::string deliveryDispositionPersistenceError_;
+
+    // Recovery candidates are retained across paged initial history observations.
+    // They are admitted only after the authoritative scan reaches its end, so an
+    // invocation and a result on adjacent pages can never be reconstructed as an
+    // executable orphan.
+    std::unordered_map<std::string, InvocationCandidate> recoveryCandidates_;
+
+    // A loop established by startup restoration holds its recovered
+    // invocations until its restoration settles running or the operator
+    // resumes it.
+    std::unordered_map<std::string, InvocationCandidate> heldRecoveryCandidates_;
+    bool recoveryHeld_ = false;
+
+    // The exact reconstruction inputs already attempted. A failed construction
+    // is not resubmitted until one of these inputs changes.
+    std::string attemptedDeliveryReconstruction_;
+    std::string blockedSignature_;
+    std::string blockingReason_;
+    std::string blockingContextFailure_;
+    std::int64_t blockingObservedSeq_ = 0;
+    std::int64_t blockingCoveredSeq_ = 0;
+    std::int64_t blockingContextRevision_ = 0;
+    std::vector<std::string> blockedDeliveryIds_;
 
     // Stable outgoing request identity sequence.
     std::uint64_t requestSeq_ = 0;
@@ -448,6 +637,44 @@ private:
     // The repetition admission guard handed to dispatched tool workers. Set
     // through the setter; the loop itself contains no repetition detection.
     workers::ToolRepetitionGuard* repetitionGuard_ = nullptr;
+
+    // Engine-owned lifecycle restoration.
+    MetadataLoad lifecycleLoad_;
+    MetadataLoad selectionLoad_;
+    MetadataLoad authorizationLoad_;
+    MetadataWrite lifecycleWrite_;
+    MetadataWrite selectionWrite_;
+    MetadataWrite authorizationWrite_;
+    std::uint64_t metadataSubmitCount_ = 0;
+    std::atomic<bool> restorationSettled_{ false };
+    bool restorationDecided_ = false;
+    RestorationDecision restorationDecision_;
+    bool awaitingAuthorization_ = false;
+    bool priorHistory_ = false;
+    // The operator paused or resumed while restoration was loading: that
+    // explicit decision stands over the restored state.
+    std::atomic<bool> operatorLifecycleOverride_{ false };
+    std::atomic<bool> lifecycleDirty_{ false };
+    std::string persistedLifecycleState_;
+    bool stopPersistenceSubmitted_ = false;
+    std::chrono::steady_clock::time_point shutdownStartedAt_{};
+    RestorationStatus restoration_;
+
+    std::string selectionSource_ = "none";
+    bool selectionDirty_ = false;
+    std::string notifiedSelection_;
+
+    // Automatic context lifecycle: signatures of inputs already acted upon,
+    // so unchanged inputs never cause repeated identical constructions.
+    std::string establishSignature_;
+    std::string evaluationSignature_;
+    bool evaluationAwaitingCandidate_ = false;
+    std::int64_t evaluationCandidateBaseline_ = 0;
+    ContextLifecycleStatus contextLifecycle_;
+    std::string lastNotifiedLifecycle_;
+    // The committed sequence of the newest record that is model input (not a
+    // thinking or outcome event): the context-relevant input position.
+    std::int64_t contextInputSeq_ = 0;
 };
 
 }

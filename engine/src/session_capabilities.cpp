@@ -8,6 +8,8 @@
 //
 
 #include "alice/engine/session_capabilities.h"
+#include "alice/engine/agent_restoration.h"
+#include "alice/engine/engine_instance.h"
 
 #include <atomic>
 #include <chrono>
@@ -322,7 +324,40 @@ protocol::Value accountingValue(const context::ContextAccounting& accounting)
     // never conflated. Zero means nothing was established, which is reported.
     value.setMember("effectiveAdmissionTokens", protocol::Value::integer(accounting.effectiveAdmissionTokens));
     value.setMember("countingIsEstimate", protocol::Value::boolean(accounting.countingIsEstimate));
-    value.setMember("countingIsEstimate", protocol::Value::boolean(accounting.countingIsEstimate));
+
+    // Measured versus estimated: the provider-reported prompt tokens of the
+    // last completed request are authoritative for that request's projection;
+    // growth since is estimated and reported as such.
+    value.setMember("basis", protocol::Value::text(accounting.basis));
+    value.setMember("projectedTokens", protocol::Value::integer(accounting.projectedTokens));
+    value.setMember("measurementAvailable", protocol::Value::boolean(accounting.measurementAvailable));
+    value.setMember("measurementApplies", protocol::Value::boolean(accounting.measurementApplies));
+    // Provider-calibrated presentation: the displayed occupancy and category
+    // breakdown are proportionally normalized to the provider measurement of
+    // the same provider and model. The raw estimates above are preserved for
+    // diagnostics and forensic analysis; the calibrated counts are estimates
+    // of the distribution and are never claimed as provider measurements.
+    value.setMember("calibrationEstablished", protocol::Value::boolean(accounting.calibrationEstablished));
+    value.setMember("calibrationScale", protocol::Value::number(accounting.calibrationScale));
+    value.setMember("calibrationProvider", protocol::Value::text(accounting.calibrationProvider));
+    value.setMember("calibrationModel", protocol::Value::text(accounting.calibrationModel));
+    value.setMember("calibratedDeltaTokens", protocol::Value::integer(accounting.calibratedDeltaTokens));
+
+    if (accounting.measurementAvailable)
+    {
+        protocol::Value measured = protocol::Value::object();
+        measured.setMember("requestId", protocol::Value::text(accounting.measuredRequestId));
+        measured.setMember("contextRevision", protocol::Value::integer(accounting.measuredContextRevision));
+        measured.setMember("promptTokens", protocol::Value::integer(accounting.measuredPromptTokens));
+        measured.setMember("provider", protocol::Value::text(accounting.measuredProvider));
+        measured.setMember("model", protocol::Value::text(accounting.measuredModel));
+        measured.setMember("cachedTokens", accounting.measuredCachedTokens >= 0
+            ? protocol::Value::integer(accounting.measuredCachedTokens) : protocol::Value::null());
+        measured.setMember("estimatedPromptTokens",
+                           protocol::Value::integer(accounting.estimatedAtMeasurementTokens));
+        measured.setMember("estimatedDeltaTokens", protocol::Value::integer(accounting.estimatedDeltaTokens));
+        value.setMember("measurement", std::move(measured));
+    }
 
     protocol::Value categories = protocol::Value::array(std::vector<protocol::Value>());
 
@@ -339,6 +374,22 @@ protocol::Value accountingValue(const context::ContextAccounting& accounting)
     }
 
     value.setMember("categoryBreakdown", std::move(categories));
+
+    protocol::Value calibrated = protocol::Value::array(std::vector<protocol::Value>());
+
+    for (const context::ContextCategoryAccounting& category : accounting.calibratedCategories)
+    {
+        protocol::Value entry = protocol::Value::object();
+
+        entry.setMember("category", protocol::Value::text(category.category));
+        entry.setMember("tokens", protocol::Value::integer(category.tokens));
+        entry.setMember("records", protocol::Value::integer(category.records));
+        entry.setMember("percentage", protocol::Value::number(category.percentage));
+
+        calibrated.push(std::move(entry));
+    }
+
+    value.setMember("calibratedCategoryBreakdown", std::move(calibrated));
 
     return value;
 }
@@ -1169,6 +1220,12 @@ void NativeSessionCapability::setResolvedWorkspace(protocol::Value& value,
 
 std::shared_ptr<agent::AgentLoop> NativeSessionCapability::ensureAgentLoop(const std::string& sessionId)
 {
+    return ensureAgentLoop(sessionId, false);
+}
+
+std::shared_ptr<agent::AgentLoop> NativeSessionCapability::ensureAgentLoop(const std::string& sessionId,
+                                                                           bool establishedByRestoration)
+{
     std::lock_guard<std::mutex> lock(loopsMutex_);
 
     const auto found = agentLoops_.find(sessionId);
@@ -1196,6 +1253,26 @@ std::shared_ptr<agent::AgentLoop> NativeSessionCapability::ensureAgentLoop(const
     // The one authoritative deadline policy this session's loop takes from. No
     // bound is derived here.
     settings.deadlinePolicy = deadlinePolicy_;
+
+    // Engine-owned restoration: the restart policy, whether this loop is
+    // established by startup restoration or by an explicit operator action,
+    // the selected provider's capacity resolution and lifecycle publication.
+    settings.resumeOnEngineRestart = resumeOnEngineRestart_;
+    settings.establishedByRestoration = establishedByRestoration;
+    settings.defaultProviderSelection = configuredDefaultProvider_;
+    settings.defaultModelSelection = configuredDefaultModel_;
+    settings.capacityResolutionSettled =
+        [this](const std::string& provider, const std::string&)
+        {
+            return providerResolutionSettled(provider);
+        };
+    settings.lifecycleObserver = [this](const std::string& id) { publishLifecycle(id); };
+    settings.providerSelectionObserver =
+        [this](const std::string&, const std::string& provider, const std::string&)
+        {
+            ensureProviderReadiness(provider);
+        };
+
     std::shared_ptr<agent::AgentLoop> loop = std::make_shared<agent::AgentLoop>(
         *workers_, settings, sessionId, store, capabilityRegistry_, queue.get(), nowTracker_,
         contextManager_, workspaceResolver_);
@@ -1327,11 +1404,479 @@ std::shared_ptr<agent::AgentLoop> NativeSessionCapability::ensureAgentLoop(const
     agentLoops_[sessionId] = loop;
     return loop;
 }
+namespace
+{
+
+// Engine-owned startup restoration: once the session store is ready, the
+// durable lifecycle of every session is listed, and the loop of every active
+// session whose lifecycle is not stopped is established. Active sessions with
+// committed history but no durable lifecycle were established before durable
+// lifecycles existed; they are restored too, paused, since their previous
+// state was never recorded. Sessions are established one at a time, each
+// once the previous restoration settled, so the shared database boundary is
+// never flooded. One bounded polling execution; it never blocks the
+// processing context.
+class StartupRestorationExecution final : public StateMachine
+{
+public:
+    using Step = std::function<bool()>;
+
+    explicit StartupRestorationExecution(Step step) : step_(std::move(step))
+    {
+        state = sessionOperation::AWAIT;
+    }
+
+    std::string implementationName() const override { return "session-startup-restoration"; }
+
+protected:
+    void execute() override
+    {
+        if (state != sessionOperation::AWAIT)
+        {
+            state = system::FINISHED;
+            return;
+        }
+
+        if (step_())
+            state = system::FINISHED;
+    }
+
+private:
+    Step step_;
+};
+
+}
+
+void NativeSessionCapability::setSessionRestorationPolicy(bool resumeOnEngineRestart)
+{
+    resumeOnEngineRestart_ = resumeOnEngineRestart;
+}
+
+void NativeSessionCapability::setConfiguredProviderDefault(const std::string& provider,
+                                                           const std::string& model)
+{
+    configuredDefaultProvider_ = provider;
+    configuredDefaultModel_ = model;
+}
+
+void NativeSessionCapability::setProviderDiscovery(DiscoveryRequester requester)
+{
+    std::lock_guard<std::mutex> lock(readinessMutex_);
+    discoveryRequester_ = std::move(requester);
+}
+
+void NativeSessionCapability::reportStartupRestoration(const std::string& phase,
+                                                       const std::string& message,
+                                                       std::size_t restoredCount)
+{
+    std::lock_guard<std::mutex> lock(startupMutex_);
+    startupRestorationPhase_ = phase;
+    startupRestorationMessage_ = message;
+    startupRestoredCount_ = restoredCount;
+}
+
+std::shared_ptr<StateMachine> NativeSessionCapability::beginStartupRestoration()
+{
+    struct Progress
+    {
+        std::shared_ptr<session::SessionStore> store;
+        std::shared_ptr<session::SessionMetadataListOutcome> outcome;
+        std::string owner = "session-startup-restoration";
+        bool submitted = false;
+        // 0: listing sessions with a durable lifecycle; 1: listing established
+        // sessions without one; 2: establishing the collected sessions in turn.
+        int phase = 0;
+        std::size_t restored = 0;
+        std::size_t unrecorded = 0;
+        std::size_t skipped = 0;
+        std::string failures;
+        std::string unsettled;
+        std::chrono::steady_clock::time_point startedAt = std::chrono::steady_clock::now();
+
+        // The sessions to restore, collected from both listings and then
+        // established one at a time.
+        struct Candidate
+        {
+            std::string sessionId;
+            bool unrecorded = false;
+        };
+
+        std::vector<Candidate> candidates;
+        std::size_t next = 0;
+        std::shared_ptr<agent::AgentLoop> establishing;
+        std::string establishingId;
+        std::chrono::steady_clock::time_point establishingSince;
+    };
+
+    auto progress = std::make_shared<Progress>();
+
+    reportStartupRestoration("awaiting-store", "awaiting the session store", 0);
+
+    return machines_.create<StartupRestorationExecution>([this, progress]() -> bool
+    {
+        // The store becomes ready independently; its absence is waited for
+        // within a bound and then reported, never assumed.
+        constexpr auto storeBound = std::chrono::minutes(5);
+
+        if (progress->store == nullptr)
+        {
+            progress->store = tryAcquireStore();
+
+            if (progress->store == nullptr)
+            {
+                if (std::chrono::steady_clock::now() - progress->startedAt >= storeBound)
+                {
+                    reportStartupRestoration("failed", "the session store did not become ready; "
+                                                       "no session was restored", 0);
+                    return true;
+                }
+
+                return false;
+            }
+        }
+
+        // Restored sessions are established one at a time: each loop's
+        // initial authoritative scan and metadata reads share the scope's
+        // bounded execution boundary, so establishing every session at once
+        // would refuse submissions at the bound and fail restorations that
+        // only needed to wait. The next session is established once the
+        // previous loop's restoration has settled, or after a bound so one
+        // session that cannot settle never withholds the others.
+        if (progress->phase == 2)
+        {
+            constexpr auto settleBound = std::chrono::minutes(2);
+
+            if (progress->establishing != nullptr)
+            {
+                if (!progress->establishing->restorationComplete())
+                {
+                    if (std::chrono::steady_clock::now() - progress->establishingSince < settleBound)
+                        return false;
+
+                    progress->unsettled += (progress->unsettled.empty() ? "" : ", ") +
+                                           progress->establishingId;
+                }
+
+                progress->establishing = nullptr;
+            }
+
+            if (progress->next < progress->candidates.size())
+            {
+                const auto candidate = progress->candidates[progress->next++];
+
+                reportStartupRestoration("restoring", "restoring session " +
+                                                          std::to_string(progress->next) + " of " +
+                                                          std::to_string(progress->candidates.size()),
+                                         progress->restored);
+
+                std::shared_ptr<agent::AgentLoop> loop = ensureAgentLoop(candidate.sessionId, true);
+
+                if (loop != nullptr)
+                {
+                    ++progress->restored;
+
+                    if (candidate.unrecorded)
+                        ++progress->unrecorded;
+
+                    progress->establishing = loop;
+                    progress->establishingId = candidate.sessionId;
+                    progress->establishingSince = std::chrono::steady_clock::now();
+                }
+                else
+                    progress->failures += (progress->failures.empty() ? "" : ", ") + candidate.sessionId;
+
+                return false;
+            }
+
+            std::string summary = std::to_string(progress->restored) + " session(s) restored";
+
+            if (progress->unrecorded > 0)
+                summary += " (" + std::to_string(progress->unrecorded) +
+                           " established before durable lifecycles, restored paused)";
+
+            summary += ", " + std::to_string(progress->skipped) +
+                       " stopped or inactive session(s) not restored";
+
+            if (!progress->unsettled.empty())
+                summary += "; restoration did not settle within its bound: " + progress->unsettled;
+
+            if (!progress->failures.empty())
+                summary += "; could not be established: " + progress->failures;
+
+            reportStartupRestoration(progress->failures.empty() ? "settled" : "failed", summary,
+                                     progress->restored);
+            return true;
+        }
+
+        // Two listings: sessions with a durable lifecycle, then established
+        // sessions committed before durable lifecycles existed. The latter
+        // have no recorded state, so the restoration decision restores them
+        // paused whatever the restart policy.
+        if (!progress->submitted)
+        {
+            const bool unrecorded = progress->phase == 1;
+            const auto submitted = unrecorded
+                ? progress->store->listSessionsWithHistoryLackingMetadata(agent::lifecycleMetadataKey,
+                                                                          progress->owner)
+                : progress->store->listSessionMetadataByKey(agent::lifecycleMetadataKey,
+                                                            progress->owner);
+
+            if (!submitted.submitted())
+            {
+                reportStartupRestoration("failed", std::string(unrecorded
+                                                       ? "the sessions without a durable lifecycle"
+                                                       : "the durable session lifecycles") +
+                                                       " could not be listed: " + submitted.failureMessage,
+                                         0);
+                return true;
+            }
+
+            progress->outcome = submitted.outcome;
+            progress->submitted = true;
+            reportStartupRestoration("listing", unrecorded
+                                                    ? "listing sessions established before durable lifecycles"
+                                                    : "listing the durable session lifecycles", 0);
+            return false;
+        }
+
+        database::CompletedOperation record;
+
+        if (!progress->store->scope()->takeCompletedFor(progress->owner, record))
+            return false;
+
+        if (record.status != database::OperationStatus::Succeeded || progress->outcome == nullptr ||
+            !progress->outcome->succeeded)
+        {
+            reportStartupRestoration("failed", std::string(progress->phase == 1
+                                                   ? "the sessions without a durable lifecycle"
+                                                   : "the durable session lifecycles") +
+                                                   " could not be listed: " +
+                                                   (progress->outcome != nullptr && !progress->outcome->message.empty()
+                                                        ? progress->outcome->message
+                                                        : record.message), 0);
+            return true;
+        }
+
+        for (const session::SessionMetadataEntry& entry : progress->outcome->entries)
+        {
+            agent::LifecycleRecord lifecycle;
+            std::string message;
+
+            // A malformed lifecycle is restored (paused by the restoration
+            // decision); only a durable stop and an inactive session are not.
+            const bool parsed = progress->phase == 0 &&
+                                agent::parseLifecycleRecord(entry.value, lifecycle, message);
+
+            if (entry.sessionStatus != "active" ||
+                (parsed && lifecycle.state == agent::lifecycleStopped))
+            {
+                ++progress->skipped;
+                continue;
+            }
+
+            progress->candidates.push_back({ entry.sessionId, progress->phase == 1 });
+        }
+
+        progress->phase = progress->phase == 0 ? 1 : 2;
+        progress->submitted = false;
+        progress->outcome = nullptr;
+        return false;
+    });
+}
+
+void NativeSessionCapability::ensureProviderReadiness(const std::string& provider)
+{
+    if (provider.empty())
+        return;
+
+    DiscoveryRequester requester;
+
+    {
+        std::lock_guard<std::mutex> lock(readinessMutex_);
+
+        if (!discoveryRequester_)
+            return;
+
+        const auto found = readiness_.find(provider);
+
+        // Discovery is requested once per provider; a failed discovery is
+        // retried when the selection is established or changed again.
+        if (found != readiness_.end() && found->second.discovery != "failed")
+            return;
+
+        ProviderReadiness& readiness = readiness_[provider];
+        readiness.discovery = "pending";
+        readiness.message = "model discovery requested by the engine";
+        readiness.models.clear();
+        requester = discoveryRequester_;
+    }
+
+    const bool requested = requester(provider,
+        [this, provider](bool succeeded, const std::string& message,
+                         const std::vector<inference::DiscoveredModel>& models)
+        {
+            {
+                std::lock_guard<std::mutex> lock(readinessMutex_);
+                ProviderReadiness& readiness = readiness_[provider];
+                readiness.discovery = succeeded ? "succeeded" : "failed";
+                readiness.message = message;
+                readiness.models = models;
+            }
+
+            // Every session observing this provider re-reports its readiness.
+            std::vector<std::string> sessions;
+            {
+                std::lock_guard<std::mutex> lock(loopsMutex_);
+                for (const auto& entry : agentLoops_)
+                    sessions.push_back(entry.first);
+            }
+
+            for (const std::string& sessionId : sessions)
+                publishLifecycle(sessionId);
+        });
+
+    if (!requested)
+    {
+        std::lock_guard<std::mutex> lock(readinessMutex_);
+        ProviderReadiness& readiness = readiness_[provider];
+        readiness.discovery = "failed";
+        readiness.message = "model discovery could not be requested for provider " + provider;
+    }
+}
+
+bool NativeSessionCapability::providerResolutionSettled(const std::string& provider) const
+{
+    std::lock_guard<std::mutex> lock(readinessMutex_);
+
+    // Without engine-owned discovery there is nothing to wait for.
+    if (!discoveryRequester_ || provider.empty())
+        return true;
+
+    const auto found = readiness_.find(provider);
+
+    return found != readiness_.end() && found->second.discovery != "pending";
+}
+
+protocol::Value NativeSessionCapability::providerReadinessValue(const std::string& provider,
+                                                                const std::string& model) const
+{
+    protocol::Value value = protocol::Value::object();
+
+    value.setMember("provider", protocol::Value::text(provider));
+    value.setMember("model", protocol::Value::text(model));
+
+    if (provider.empty())
+    {
+        value.setMember("resolved", protocol::Value::boolean(false));
+        value.setMember("discovery", protocol::Value::text("not-requested"));
+        value.setMember("ready", protocol::Value::boolean(false));
+        value.setMember("message", protocol::Value::text(
+            "no provider is selected for this session; select a provider explicitly"));
+        return value;
+    }
+
+    // The configured entry: an unknown selected provider is reported, never
+    // silently replaced by another.
+    const std::shared_ptr<const provider::ProviderConfiguration> configuration =
+        configurationStore_ != nullptr ? configurationStore_->tryAcquireProviders() : nullptr;
+    const bool resolved = configuration != nullptr && configuration->findById(provider) != nullptr;
+
+    value.setMember("resolved", protocol::Value::boolean(resolved));
+
+    std::string discovery = "not-requested";
+    std::string message;
+    bool listed = false;
+    std::optional<std::int64_t> capacity;
+
+    {
+        std::lock_guard<std::mutex> lock(readinessMutex_);
+        const auto found = readiness_.find(provider);
+
+        if (found != readiness_.end())
+        {
+            discovery = found->second.discovery;
+            message = found->second.message;
+
+            for (const inference::DiscoveredModel& discovered : found->second.models)
+                if (discovered.id == model)
+                {
+                    listed = true;
+                    capacity = discovered.contextTokens;
+                }
+        }
+    }
+
+    value.setMember("discovery", protocol::Value::text(discovery));
+    value.setMember("modelListed", protocol::Value::boolean(listed));
+
+    if (capacity.has_value())
+        value.setMember("capacityTokens", protocol::Value::integer(*capacity));
+
+    const bool ready = resolved && discovery == "succeeded" && (model.empty() || listed);
+
+    if (!resolved)
+        message = configuration == nullptr
+            ? "the provider configuration is not available"
+            : "the selected provider " + provider + " is not configured; no other provider is "
+              "substituted";
+    else if (discovery == "succeeded" && !model.empty() && !listed)
+        message = "the selected model " + model + " is not listed by provider " + provider;
+    else if (ready)
+        message = "the selected provider and model are available";
+
+    value.setMember("ready", protocol::Value::boolean(ready));
+    value.setMember("message", protocol::Value::text(message));
+    return value;
+}
+
+void NativeSessionCapability::publishLifecycle(const std::string& sessionId)
+{
+    if (!missionNotifier_)
+        return;
+
+    protocol::Value content = protocol::Value::object();
+    content.setMember("sessionId", protocol::Value::text(sessionId));
+    content.setMember("kind", protocol::Value::text("agent.lifecycle"));
+    missionNotifier_(content);
+}
+
 std::shared_ptr<agent::AgentLoop> NativeSessionCapability::tryAgentLoop(const std::string& sessionId) const
 {
     std::lock_guard<std::mutex> lock(loopsMutex_);
     const auto found = agentLoops_.find(sessionId);
     return found == agentLoops_.end() ? nullptr : found->second.lock();
+}
+
+std::vector<AgentDeliveryDiagnosticRecord>
+NativeSessionCapability::agentDeliveryDiagnostics() const
+{
+    std::vector<AgentDeliveryDiagnosticRecord> records;
+    std::lock_guard<std::mutex> lock(loopsMutex_);
+
+    for (const auto& entry : agentLoops_)
+    {
+        const std::shared_ptr<agent::AgentLoop> loop = entry.second.lock();
+        if (loop == nullptr)
+            continue;
+
+        const agent::AgentStatus status = loop->status();
+        AgentDeliveryDiagnosticRecord record;
+        record.sessionId = status.sessionId;
+        record.stateName = loop->describeState(status.state);
+        record.paused = status.paused;
+        record.stopped = status.stopped;
+        record.pendingInvocationCount = status.pendingInvocationIds.size();
+        record.pendingResultCount = status.pendingResultIds.size();
+        record.blockingReason = status.blockingReason;
+        record.contextFailure = status.blockingContextFailure;
+        record.observedSeq = status.observedSeq;
+        record.coveredSeq = status.coveredSeq;
+        record.contextRevision = status.activeContextRevision;
+        record.blockedDeliveryIds = status.blockedDeliveryIds;
+        records.push_back(std::move(record));
+    }
+
+    return records;
 }
 
 // The session's provider connection, when established. Absence stays absence:
@@ -1473,6 +2018,10 @@ const protocol::CapabilityDeclaration& NativeSessionCapability::declaration() co
             "agent_reasoning_budget",
             { parameter("sessionId", "string", "The target session. Defaults to the session you are executing in; supply an explicit identity only for an intentional cross-session operation.", false, false),
               parameter("tokens", "integer", "Set the setting when present.", false) }));
+        declaration.operations.push_back(operation(
+            "agent.authorize_restart", "Record a one-time restart continuation authorization: the next engine instance resumes this session once on restoration if it was running, then the authorization is consumed. It never starts or resumes anything in this engine instance.",
+            "agent_restart_authorization",
+            { parameter("sessionId", "string", "The target session. Defaults to the session you are executing in; supply an explicit identity only for an intentional cross-session operation.", false, false) }));
         declaration.operations.push_back(operation(
             "agent.continue", "Request continuation explicitly: the Mission Commander establishes the continuation obligation through the authoritative boundary without fabricating user authorship.",
             "agent_continue",
@@ -1863,6 +2412,77 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
             return refuse(error, protocol::ProtocolFailure::InvalidArgument,
                           "a session identity is required and no originating session was established",
                           false, false);
+        // A one-time restart continuation authorization: recorded durably by
+        // this engine instance and consumed exactly once by the restoration of
+        // a later instance. It never starts, resumes or establishes anything
+        // in this instance.
+        if (suffix == "agent.authorize_restart")
+        {
+            // Operator authority only: a model-originated invocation carries
+            // its originating session and is refused.
+            if (!request.sessionId.empty())
+                return refuse(error, protocol::ProtocolFailure::InvalidArgument,
+                              "a restart continuation authorization is an operator decision and "
+                              "cannot be recorded by a model-originated invocation",
+                              false, false);
+
+            std::shared_ptr<session::SessionStore> store = tryAcquireStore();
+
+            if (store == nullptr)
+                return refuse(error, protocol::ProtocolFailure::Internal,
+                              "the session store is not available for scope '" + scopeName_ + "'",
+                              false, true);
+
+            if (request.correlationId.empty() || request.emitter == nullptr)
+                return refuse(error, protocol::ProtocolFailure::InvalidMessage,
+                              "this invocation carries no correlation identity to settle", false, false);
+
+            if (!request.emitter->defer(request.correlationId, [] { /* inert by design */ }))
+                return refuse(error, protocol::ProtocolFailure::CapacityExhausted,
+                              "the deferred settlement capacity is exhausted", false, true);
+
+            agent::RestartAuthorization authorization;
+            authorization.state = agent::authorizationAuthorized;
+            authorization.authorizedByInstance = engineInstanceIdentity();
+            authorization.authorizedAtMillis = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch()).count();
+
+            const std::string text = agent::serializeRestartAuthorization(authorization);
+            const std::string owner = "session-authorize-restart-" + request.correlationId;
+
+            machines_.create<SessionOperationExecution>(
+                machines_, store, owner, request.correlationId, request.emitter,
+                "agent_restart_authorization",
+                [store, sessionId, owner, text](std::string& failureMessage) -> bool
+                {
+                    const auto submitted = store->setSessionMetadata(
+                        sessionId, agent::restartAuthorizationMetadataKey, text, owner);
+
+                    if (!submitted.submitted())
+                    {
+                        failureMessage = submitted.failureMessage;
+                        return false;
+                    }
+
+                    return true;
+                },
+                [sessionId, authorization]() -> protocol::Value
+                {
+                    protocol::Value value = protocol::Value::object();
+                    value.setMember("sessionId", protocol::Value::text(sessionId));
+                    value.setMember("state", protocol::Value::text(authorization.state));
+                    value.setMember("authorizedByInstance",
+                                    protocol::Value::text(authorization.authorizedByInstance));
+                    value.setMember("authorizedAtMillis",
+                                    protocol::Value::integer(authorization.authorizedAtMillis));
+                    return value;
+                });
+
+            protocol::InvocationOutcome deferred;
+            deferred.deferred = true;
+            return deferred;
+        }
+
         // Observing is not initiating: the status observation reads an already
         // established loop and reports its absence. Selecting a session and
         // polling its state must not start execution.
@@ -2244,6 +2864,24 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
 
         outcome.result.setMember("pendingInvocations", std::move(pendingInvocations));
         outcome.result.setMember("interventionReason", protocol::Value::text(status.interventionReason));
+        outcome.result.setMember("blockingReason", protocol::Value::text(status.blockingReason));
+        outcome.result.setMember("blockingContextFailure",
+                                 protocol::Value::text(status.blockingContextFailure));
+        outcome.result.setMember("observedSeq", protocol::Value::integer(status.observedSeq));
+        outcome.result.setMember("coveredSeq", protocol::Value::integer(status.coveredSeq));
+        outcome.result.setMember("activeContextRevision",
+                                 protocol::Value::integer(status.activeContextRevision));
+        protocol::Value blockedDeliveryIds =
+            protocol::Value::array(std::vector<protocol::Value>());
+        for (const std::string& invocationId : status.blockedDeliveryIds)
+            blockedDeliveryIds.push(protocol::Value::text(invocationId));
+        outcome.result.setMember("blockedDeliveryIds", std::move(blockedDeliveryIds));
+        outcome.result.setMember("deliveryDispositionsLoaded",
+                                 protocol::Value::boolean(status.deliveryDispositionsLoaded));
+        outcome.result.setMember("deliveryDispositionsPersisted",
+                                 protocol::Value::boolean(status.deliveryDispositionsPersisted));
+        outcome.result.setMember("deliveryDispositionPersistenceError",
+            protocol::Value::text(status.deliveryDispositionPersistenceError));
 
         // Mission 13.3: the session's reasoning budget setting as the engine
         // holds it. Null is Auto: no budget asked for. Never invented.
@@ -2263,6 +2901,56 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
 
         if (commander != nullptr)
             outcome.result.setMember("commanderState", buildCommanderValue(commander->status()));
+
+        // Engine-owned restoration, provider readiness and automatic context
+        // lifecycle, reported as the engine holds them.
+        {
+            protocol::Value restoration = protocol::Value::object();
+            restoration.setMember("phase", protocol::Value::text(status.restoration.phase));
+            restoration.setMember("restoration", protocol::Value::boolean(status.restoration.restoration));
+            restoration.setMember("previousState", protocol::Value::text(status.restoration.previousState));
+            restoration.setMember("appliedState", protocol::Value::text(status.restoration.appliedState));
+            restoration.setMember("reason", protocol::Value::text(status.restoration.reason));
+            restoration.setMember("authorizationConsumed",
+                                  protocol::Value::boolean(status.restoration.authorizationConsumed));
+            restoration.setMember("lifecyclePersisted",
+                                  protocol::Value::boolean(status.restoration.lifecyclePersisted));
+            restoration.setMember("heldRecoveredInvocations",
+                                  protocol::Value::integer(static_cast<std::int64_t>(
+                                      status.restoration.heldRecoveredInvocations)));
+            restoration.setMember("error", protocol::Value::text(status.restoration.error));
+            restoration.setMember("resumeOnEngineRestart", protocol::Value::boolean(resumeOnEngineRestart_));
+            outcome.result.setMember("restoration", std::move(restoration));
+
+            protocol::Value selection = protocol::Value::object();
+            selection.setMember("provider", protocol::Value::text(status.providerSelection.provider));
+            selection.setMember("model", protocol::Value::text(status.providerSelection.model));
+            selection.setMember("source", protocol::Value::text(status.providerSelection.source));
+            selection.setMember("loaded", protocol::Value::boolean(status.providerSelection.loaded));
+            selection.setMember("persisted", protocol::Value::boolean(status.providerSelection.persisted));
+            selection.setMember("error", protocol::Value::text(status.providerSelection.error));
+            selection.setMember("readiness", providerReadinessValue(status.providerSelection.provider,
+                                                                    status.providerSelection.model));
+            outcome.result.setMember("providerSelection", std::move(selection));
+
+            protocol::Value lifecycle = protocol::Value::object();
+            lifecycle.setMember("phase", protocol::Value::text(status.contextLifecycle.phase));
+            lifecycle.setMember("reason", protocol::Value::text(status.contextLifecycle.reason));
+            lifecycle.setMember("automaticConstructionCount",
+                                protocol::Value::integer(status.contextLifecycle.automaticConstructionCount));
+            lifecycle.setMember("automaticEvaluationCount",
+                                protocol::Value::integer(status.contextLifecycle.automaticEvaluationCount));
+            outcome.result.setMember("contextLifecycle", std::move(lifecycle));
+
+            std::lock_guard<std::mutex> lock(startupMutex_);
+            protocol::Value startup = protocol::Value::object();
+            startup.setMember("phase", protocol::Value::text(startupRestorationPhase_));
+            startup.setMember("message", protocol::Value::text(startupRestorationMessage_));
+            startup.setMember("restoredCount",
+                              protocol::Value::integer(static_cast<std::int64_t>(startupRestoredCount_)));
+            outcome.result.setMember("startupRestoration", std::move(startup));
+        }
+
         return outcome;
     }
 
@@ -2472,6 +3160,85 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
                                protocol::Value::text(contextState->lastProjectionFailure));
         }
 
+        // Automatic candidate evaluation as the engine holds it. Below the
+        // threshold the candidate view mirrors the active context and reports
+        // no potential reduction; an evaluated candidate reports the actual
+        // difference. Evaluation never promotes.
+        {
+            const context::CandidateEvaluationPolicy policy = contextManager_->candidateEvaluationPolicy();
+            const context::CandidateEvaluationState evaluation =
+                contextManager_->candidateEvaluation(sessionId);
+            const std::shared_ptr<context::InferenceContext> active =
+                contextManager_->activeContext(sessionId);
+            const std::shared_ptr<context::InferenceContext> candidate =
+                contextManager_->candidateContext(sessionId);
+
+            protocol::Value entry = protocol::Value::object();
+            entry.setMember("enabled", protocol::Value::boolean(policy.enabled));
+            entry.setMember("thresholdPercent", protocol::Value::integer(policy.evaluationThresholdPercent));
+            entry.setMember("state", protocol::Value::text(evaluation.state));
+            entry.setMember("reason", protocol::Value::text(evaluation.reason));
+            entry.setMember("utilizationPercent", protocol::Value::number(evaluation.utilizationPercent));
+            entry.setMember("activeRevision", protocol::Value::integer(evaluation.activeRevision));
+            entry.setMember("evaluationCount", protocol::Value::integer(evaluation.evaluationCount));
+
+            // Candidate evaluation and candidate promotion are distinct decisions.
+            // A genuine candidate is presented whenever it exists and the evaluation
+            // is not below the threshold, independently of whether promotion is
+            // currently advantageous. A stale candidate is retained and reported
+            // with its truthful freshness, never mirrored away: preserving the
+            // provider's existing prompt cache is a valid reason not to promote a
+            // candidate; it is not a valid reason not to calculate or present one.
+            const bool candidatePresent = candidate != nullptr && active != nullptr;
+            const bool belowThreshold = evaluation.state == "below-threshold";
+            const bool evaluatedCandidate = candidatePresent && !belowThreshold;
+            const bool mirrors = !evaluatedCandidate;
+
+            entry.setMember("candidateMirrorsActive", protocol::Value::boolean(mirrors));
+            // The potential reduction is the difference of the two displayed
+            // occupancies: provider-calibrated when the calibration is
+            // established, otherwise the reported estimate difference. The
+            // engine reports it; the browser never computes it.
+            std::int64_t reductionTokens = 0;
+
+            if (evaluatedCandidate)
+            {
+                const context::ContextAccounting activeAccounting =
+                    contextManager_->accounting(sessionId, false);
+                const context::ContextAccounting candidateAccounting =
+                    contextManager_->accounting(sessionId, true);
+
+                reductionTokens =
+                    activeAccounting.calibrationEstablished && candidateAccounting.calibrationEstablished
+                        ? activeAccounting.projectedTokens - candidateAccounting.projectedTokens
+                        : active->consumedEstimatedTokens() - candidate->consumedEstimatedTokens();
+            }
+
+            entry.setMember("potentialReductionTokens", protocol::Value::integer(reductionTokens));
+            entry.setMember("promotionAutomatic", protocol::Value::boolean(false));
+
+            value.setMember("candidateEvaluation", std::move(entry));
+        }
+
+        // The session's automatic context lifecycle and provider readiness,
+        // when its loop is established.
+        if (const std::shared_ptr<agent::AgentLoop> loop = tryAgentLoop(sessionId))
+        {
+            const agent::AgentStatus status = loop->status();
+            protocol::Value lifecycle = protocol::Value::object();
+            lifecycle.setMember("phase", protocol::Value::text(status.contextLifecycle.phase));
+            lifecycle.setMember("reason", protocol::Value::text(status.contextLifecycle.reason));
+            lifecycle.setMember("automaticConstructionCount",
+                                protocol::Value::integer(status.contextLifecycle.automaticConstructionCount));
+            lifecycle.setMember("automaticEvaluationCount",
+                                protocol::Value::integer(status.contextLifecycle.automaticEvaluationCount));
+            lifecycle.setMember("restorationPhase", protocol::Value::text(status.restoration.phase));
+            value.setMember("contextLifecycle", std::move(lifecycle));
+            value.setMember("providerReadiness",
+                            providerReadinessValue(status.providerSelection.provider,
+                                                   status.providerSelection.model));
+        }
+
         outcome.result = std::move(value);
 
         return outcome;
@@ -2675,6 +3442,12 @@ protocol::InvocationOutcome NativeSessionCapability::invoke(const protocol::Invo
             [this, outcomeHolder, identity, projectScope]() -> protocol::Value
             {
                 const session::CreateSessionOutcome& outcome = **outcomeHolder;
+
+                if (!outcome.alreadyExisted)
+                {
+                    if (const std::shared_ptr<agent::AgentLoop> loop = ensureAgentLoop(identity))
+                        loop->applyConfiguredDefault();
+                }
 
                 // The association is committed with the session it was created
                 // with, so restarting the engine or reconnecting a browser

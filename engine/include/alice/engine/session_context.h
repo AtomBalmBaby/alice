@@ -214,6 +214,13 @@ public:
     std::chrono::system_clock::time_point builtAt() const { return builtAt_; }
     void setBuiltAt(std::chrono::system_clock::time_point builtAt) { builtAt_ = builtAt; }
 
+    // The projection lineage: established by a full construction and kept by
+    // incremental (append-only) extension. Two projections of one lineage
+    // share their provider-facing prefix, so a provider measurement of an
+    // earlier revision anchors the accounting of a later one.
+    const std::string& lineage() const { return lineage_; }
+    void setLineage(const std::string& lineage) { lineage_ = lineage; }
+
     // The canonical projection for provider adapters. Provider adapters remain
     // responsible for converting this into the representation their model
     // understands; nothing here names a provider or a tool syntax.
@@ -242,7 +249,16 @@ private:
 
     ContextBudget budget_;
     std::chrono::system_clock::time_point builtAt_{};
+    std::string lineage_;
 };
+
+// The provider-facing rendering of one context item, shared by
+// canonicalMessages() and the token estimator. Absent for an item that is not
+// transmitted to the provider.
+std::optional<inference::CanonicalMessage> canonicalMessageFor(const ContextItem& item);
+
+// The estimate of one item from its provider-facing rendering.
+std::int64_t estimateProviderFacingTokens(const ContextItem& item);
 
 // ---------------------------------------------------------------------------
 // Deterministic context construction over authoritative records.
@@ -270,7 +286,9 @@ public:
                                     const std::vector<session::HandoffRecord>& handoffs,
                                     const ContextSelectionPolicy& policy,
                                     const ContextBudget& budget,
-                                    bool handoffRooted, const std::string& handoffId);
+                                    bool handoffRooted, const std::string& handoffId,
+                                    const std::unordered_set<std::string>&
+                                        requiredDeliveryIds = {});
 
     // Incremental maintenance of an existing projection: append authoritative
     // records committed after the projection's covered sequence. Stable message
@@ -280,7 +298,9 @@ public:
     static ContextBuildResult extend(const std::string& sessionId,
                                      const InferenceContext& active,
                                      const std::vector<session::SessionRecord>& newRecords,
-                                     const ContextBudget& budget);
+                                     const ContextBudget& budget,
+                                     const std::unordered_set<std::string>&
+                                         requiredDeliveryIds = {});
 };
 
 // ---------------------------------------------------------------------------
@@ -412,6 +432,86 @@ struct ContextAccounting
     bool countingIsEstimate = TokenEstimator::countingIsEstimate;
 
     std::vector<ContextCategoryAccounting> categories;
+
+    // Provider-measured anchoring. The provider-reported prompt tokens of the
+    // last completed request are authoritative for that request's projection.
+    // When this projection is an append-only extension of the measured one
+    // (same lineage), the same provider and model, projectedTokens is the
+    // measurement plus the calibrated estimated growth since; otherwise the
+    // accounting is estimate-only.
+    //   basis: "measured", "measured+estimated" or "estimated".
+    std::string basis = "estimated";
+    bool measurementAvailable = false;
+    bool measurementApplies = false;
+    std::int64_t measuredPromptTokens = 0;
+    std::int64_t measuredCachedTokens = -1;
+    std::int64_t measuredContextRevision = 0;
+    std::string measuredRequestId;
+    // The provider/model selection identity the measured request was arranged
+    // with. Empty when the measurement carries no recorded selection identity.
+    std::string measuredProvider;
+    std::string measuredModel;
+    // The engine's own estimate of that same request's prompt, for comparison.
+    std::int64_t estimatedAtMeasurementTokens = 0;
+    std::int64_t estimatedDeltaTokens = 0;
+    std::int64_t projectedTokens = 0;
+
+    // Provider-calibrated presentation. When a provider measurement of the
+    // same provider and model anchors this projection, the displayed occupancy
+    // and the category breakdown are proportionally normalized to the measured
+    // prompt tokens: scale = measuredPromptTokens / estimatedPromptTokens.
+    // The raw estimates above are preserved for diagnostics; the calibrated
+    // category counts are estimates of the distribution and are never claimed
+    // as individually measured token counts. Calibration is invalidated when
+    // the provider, model or other relevant tokenization assumptions change.
+    bool calibrationEstablished = false;
+    double calibrationScale = 0.0;
+    std::string calibrationProvider;
+    std::string calibrationModel;
+    std::int64_t calibratedDeltaTokens = 0;
+    std::vector<ContextCategoryAccounting> calibratedCategories;
+};
+
+// One provider-reported measurement, correlated to the request and the
+// context revision and lineage it carried.
+struct MeasuredRequestUsage
+{
+    std::string requestId;
+    std::string lineage;
+    // The provider/model selection identity the request was arranged with.
+    // Empty when the request carried no resolved selection identity: an
+    // unknown identity cannot confirm the same tokenization regime and never
+    // calibrates a projection.
+    std::string provider;
+    std::string model;
+    std::int64_t contextRevision = 0;
+    std::int64_t promptTokens = 0;
+    std::int64_t cachedTokens = -1;
+    // The engine's estimates at arrangement: the context items alone and the
+    // whole prompt (items, tool definitions and common instruction).
+    std::int64_t estimatedContextTokens = 0;
+    std::int64_t estimatedPromptTokens = 0;
+};
+
+// Automatic candidate evaluation policy (alice.json context.candidateEvaluation).
+struct CandidateEvaluationPolicy
+{
+    bool enabled = true;
+    std::int64_t evaluationThresholdPercent = 60;
+};
+
+// The automatic candidate evaluation state reported for one session.
+struct CandidateEvaluationState
+{
+    // disabled, awaiting-context, awaiting-capacity, below-threshold,
+    // evaluating, evaluated, failed
+    std::string state = "awaiting-context";
+    std::int64_t thresholdPercent = 0;
+    double utilizationPercent = 0.0;
+    std::int64_t activeRevision = 0;
+    std::int64_t evaluationCount = 0;
+    std::int64_t inputSeq = 0;
+    std::string reason;
 };
 
 // ---------------------------------------------------------------------------
@@ -459,6 +559,21 @@ struct SessionContextState
     // persisted summary row describes a projection; it is never a complete
     // projection and never authoritative history.
     std::string lastProjectionFailure;
+
+    // Revisions are issued monotonically per session, so an active
+    // reconciliation and a candidate never share a revision.
+    std::int64_t lastIssuedRevision = 0;
+
+    CandidateEvaluationState candidateEvaluation;
+
+    // The provider/model selection the session's agent loop currently uses.
+    // Calibration validity is decided against it: a changed selection
+    // invalidates the calibration of an earlier measurement.
+    std::string selectedProvider;
+    std::string selectedModel;
+
+    bool hasMeasurement = false;
+    MeasuredRequestUsage lastMeasurement;
 };
 
 namespace contextMgr
@@ -529,11 +644,17 @@ ContextSelectionPolicy policyForConstruction() const;
 
     // A discovered model's reported context capacity, keyed by model identity.
     void establishModelCapacity(const std::string& modelId, std::int64_t capacityTokens);
+    void establishModelCapacity(const std::string& providerId,
+                                const std::string& modelId,
+                                std::int64_t capacityTokens);
 
     // The budget this manager's constructions apply for one session: the
     // caller's budget with the established capacity resolved when the caller
     // names none.
     ContextBudget budgetFor(const std::string& sessionId, const std::string& model) const;
+    ContextBudget budgetFor(const std::string& sessionId,
+                            const std::string& provider,
+                            const std::string& model) const;
 
     // Incremental reconciliation of the active context with authoritative
     // records committed after its covered sequence. Returns false when no
@@ -543,6 +664,12 @@ ContextSelectionPolicy policyForConstruction() const;
     bool requestReconciliation(const std::string& sessionId, const ContextBudget& budget,
                                protocol::InvocationEmitter* emitter,
                                std::string correlationId);
+
+    // Delivery identities that the Agent Loop has not yet discharged. Context
+    // construction protects both the invocation and result relationship; it
+    // does not create a second delivery authority.
+    void requireDeliveryResults(const std::string& sessionId,
+                                const std::vector<std::string>& invocationIds);
 
     // Whether a context construction for this session is already in progress.
     bool constructionPending(const std::string& sessionId) const;
@@ -570,6 +697,28 @@ ContextSelectionPolicy policyForConstruction() const;
 
     const SessionContextState* sessionState(const std::string& sessionId) const;
 
+    // --- Automatic candidate evaluation --------------------------------------
+    void setCandidateEvaluationPolicy(const CandidateEvaluationPolicy& policy);
+    CandidateEvaluationPolicy candidateEvaluationPolicy() const;
+    void recordCandidateEvaluation(const std::string& sessionId,
+                                   const CandidateEvaluationState& evaluation);
+    CandidateEvaluationState candidateEvaluation(const std::string& sessionId) const;
+
+    // --- Provider-measured accounting ----------------------------------------
+    // The provider-reported usage of a completed request, correlated to the
+    // context revision and lineage that request carried.
+    void recordMeasuredUsage(const std::string& sessionId, const MeasuredRequestUsage& usage);
+
+    // The provider/model selection the session's agent loop currently uses,
+    // noted by the loop. Calibration validity is decided against it.
+    void noteProviderSelection(const std::string& sessionId,
+                               const std::string& provider,
+                               const std::string& model);
+
+    // The engine's estimate of everything a request carries besides the
+    // context items: tool definitions and the common instruction.
+    std::int64_t estimatedRequestOverheadTokens(const std::string& sessionId) const;
+
     // Observable accounting for diagnostics. Counts, never contents.
     std::size_t observedNotificationCount() const;
     std::size_t staleCandidateCount() const;
@@ -583,11 +732,15 @@ ContextSelectionPolicy policyForConstruction() const;
                                  const ContextBuildResult& result,
                                  ConstructionPlacement placement,
                                  std::int64_t& revisionOut,
-                                 std::string& projectionOwnerOut);
+                                 std::string& projectionOwnerOut,
+                                 std::uint64_t pendingToken);
 
     // Called by one of its own construction executions when it settles, so the
     // pending-construction guard reflects actual progress.
-    void reportConstructionSettled(const std::string& sessionId);
+    // Only the construction that owns the session's pending guard releases it:
+    // an earlier construction still persisting its projection summary never
+    // releases a later construction's guard.
+    void reportConstructionSettled(const std::string& sessionId, std::uint64_t pendingToken);
 
     // Reports a projection persistence failure truthfully. The context remains
     // constructed in memory; the failure is reported, never accommodated.
@@ -598,6 +751,17 @@ protected:
 
 private:
     void observeNotifications();
+
+    struct RequestOverheadEstimate
+    {
+        bool toolDefinitionsReported = false;
+        std::int64_t toolDefinitionTokens = 0;
+        std::int64_t toolCount = 0;
+        bool commonInstructionReported = false;
+        std::int64_t commonInstructionTokens = 0;
+    };
+
+    RequestOverheadEstimate estimateRequestOverhead(const std::string& sessionId) const;
 
     StateMachineList& machines_;
     notifications::ChangeDispatcher* changeDispatcher_;
@@ -616,11 +780,22 @@ private:
 
     std::unordered_map<std::string, std::int64_t> establishedCapacity_;
     std::unordered_map<std::string, std::int64_t> modelCapacities_;
-    std::unordered_set<std::string> pendingConstructions_;
+    std::unordered_map<std::string, std::int64_t> providerModelCapacities_;
+    // Releases the session's pending guard only for its owning construction.
+    // Requires mutex_ held.
+    void releasePending(const std::string& sessionId, std::uint64_t pendingToken);
+
+    // Session -> the owning construction's token.
+    std::unordered_map<std::string, std::uint64_t> pendingConstructions_;
+    std::uint64_t nextPendingToken_ = 0;
+    std::unordered_map<std::string, std::unordered_set<std::string>>
+        requiredDeliveryIds_;
 
     std::size_t observedNotificationCount_ = 0;
     std::size_t promotionCount_ = 0;
     std::size_t constructionCount_ = 0;
+
+    CandidateEvaluationPolicy candidateEvaluationPolicy_;
 };
 
 // ---------------------------------------------------------------------------
@@ -666,6 +841,8 @@ public:
                                  protocol::InvocationEmitter* emitter,
                                  std::string correlationId,
                                  std::string handoffId,
+                                 std::unordered_set<std::string> requiredDeliveryIds,
+                                 std::uint64_t pendingToken,
                                  std::int64_t reconcileAfterSeq = -1);
 
     ~ContextConstructionExecution() override;
@@ -709,6 +886,8 @@ private:
     // Incremental reconciliation: the non-negative sequence this execution
     // retrieves authoritative records after. Negative means a full construction.
     std::int64_t reconcileAfterSeq_ = -1;
+    std::uint64_t pendingToken_ = 0;
+    std::unordered_set<std::string> requiredDeliveryIds_;
 
     // The authoritative records committed after the covered sequence, retrieved
     // for incremental reconciliation.

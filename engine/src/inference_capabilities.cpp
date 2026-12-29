@@ -377,14 +377,14 @@ void InferenceRequestExecution::resolve()
     }
 
     const provider::ProviderEntry* entry = providerSelection_.empty()
-        ? configuration->findByRole(provider::Role::Intent)
+        ? nullptr
         : configuration->findById(providerSelection_);
 
     if (entry == nullptr)
     {
         accumulated_.error = failure(protocol::ProtocolFailure::InvalidArgument,
                                      providerSelection_.empty()
-                                         ? "the provider configuration carries no entry for the intent role"
+                                         ? "no provider is selected; select a provider explicitly"
                                          : "no configured provider entry named " + providerSelection_,
                                      false, false);
         return;
@@ -1300,6 +1300,11 @@ protocol::InvocationOutcome ModelDiscoveryExecution::outcome() const
     return outcome_;
 }
 
+void ModelDiscoveryExecution::setCompletion(Completion completion)
+{
+    completion_ = std::move(completion);
+}
+
 void ModelDiscoveryExecution::submit()
 {
     // Resolve the entry and the driver on the processing context, then submit
@@ -1317,14 +1322,14 @@ void ModelDiscoveryExecution::submit()
     }
 
     const provider::ProviderEntry* entry = providerSelection_.empty()
-        ? configuration->findByRole(provider::Role::Intent)
+        ? nullptr
         : configuration->findById(providerSelection_);
 
     if (entry == nullptr)
     {
         resolveFailed_ = true;
         resolveMessage_ = providerSelection_.empty()
-                              ? "the provider configuration carries no entry for the intent role"
+                          ? "no provider is selected; select a provider explicitly"
                               : "no configured provider entry named " + providerSelection_;
         return;
     }
@@ -1381,7 +1386,7 @@ void ModelDiscoveryExecution::settle()
     // The discovered models' reported context capacities are published through
     // the existing context accounting when a context manager is established.
     if (owner_ != nullptr)
-        owner_->publishDiscoveredCapacities(models);
+        owner_->publishDiscoveredCapacities(entry_.id, models);
 
     if (models.empty() && !message.empty())
     {
@@ -1419,6 +1424,14 @@ void ModelDiscoveryExecution::settle()
 
     if (emitter_ != nullptr && !correlationId_.empty())
         emitter_->settle(correlationId_, outcome_);
+
+    // An engine-owned discovery reports to its requester and is not counted
+    // among the invocation discoveries.
+    if (completion_)
+    {
+        completion_(outcome_.succeeded, outcome_.succeeded ? message : outcome_.error.message, models);
+        return;
+    }
 
     if (owner_ != nullptr)
         owner_->recordDiscoverySettled();
@@ -1550,7 +1563,7 @@ const protocol::CapabilityDeclaration& NativeInferenceCapability::declaration() 
             {
                 parameter("prompt", "string", "The user instruction to infer against.", true),
                 parameter("system", "string", "An optional system instruction.", false, false),
-                parameter("provider", "string", "A configured provider entry id. Empty resolves the intent role.", false, false),
+                parameter("provider", "string", "A configured provider entry id. Empty means no provider is selected: the request is refused with that absence rather than routed to another entry.", false, false),
                 parameter("model", "string", "A model override. Empty uses the entry's configured model.", false, false),
                 parameter("temperature", "number", "The sampling temperature.", false, false),
                 parameter("reasoningBudgetTokens", "integer", "The reasoning token budget to ask for, when the resolved entry takes a count.", false, false),
@@ -1573,7 +1586,7 @@ const protocol::CapabilityDeclaration& NativeInferenceCapability::declaration() 
             "reports. The discovery runs in its own isolated execution context.",
             "inference_models",
             {
-                parameter("provider", "string", "A configured provider entry id. Empty resolves the intent role.",
+                parameter("provider", "string", "A configured provider entry id. Empty means no provider is selected: the request is refused with that absence rather than routed to another entry.",
                           false, false)
             },
             false));
@@ -1662,6 +1675,7 @@ void NativeInferenceCapability::setContextManager(context::ContextManager* manag
 }
 
 void NativeInferenceCapability::publishDiscoveredCapacities(
+    const std::string& providerId,
     const std::vector<inference::DiscoveredModel>& models)
 {
     if (contextManager_ == nullptr)
@@ -1669,7 +1683,19 @@ void NativeInferenceCapability::publishDiscoveredCapacities(
 
     for (const inference::DiscoveredModel& model : models)
         if (model.contextTokens.has_value())
-            contextManager_->establishModelCapacity(model.id, *model.contextTokens);
+            contextManager_->establishModelCapacity(
+                providerId, model.id, *model.contextTokens);
+}
+
+bool NativeInferenceCapability::requestEngineDiscovery(const std::string& provider,
+                                                       ModelDiscoveryExecution::Completion completion)
+{
+    auto execution = std::make_shared<ModelDiscoveryExecution>(
+        this, providers_, configurationStore_, provider, std::string(), nullptr);
+
+    execution->setCompletion(std::move(completion));
+    machines_.admit(execution);
+    return true;
 }
 
 bool NativeInferenceCapability::requestBoundarySafe(const std::string& sessionId) const

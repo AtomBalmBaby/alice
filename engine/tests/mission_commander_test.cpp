@@ -919,10 +919,16 @@ struct CommanderFixture
         AgentLoopSettings settings;
         settings.pollingInterval = std::chrono::milliseconds(20);
         settings.observationTimeout = std::chrono::milliseconds(15000);
+        // The explicitly configured provider default for a session the operator
+        // has not selected yet. Nothing is resolved from a role or an entry count.
+        settings.defaultProviderSelection = "fixture-intent";
+        settings.defaultModelSelection = "fixture-model";
 
         auto loop = std::make_shared<AgentLoop>(workers, settings, sessionId, store, &capabilities,
                                                queueFor(sessionId), &nowTracker, contextManager.get(),
                                                &workspaceResolver);
+        loop->applyConfiguredDefault();
+
 
         workers.registerThread("agent-loop-" + sessionId, loop);
 
@@ -935,6 +941,12 @@ struct CommanderFixture
         settings.pollInterval = std::chrono::milliseconds(20);
         settings.idleTimeout = std::chrono::milliseconds(5000);
         settings.totalTimeout = std::chrono::milliseconds(30000);
+        // The fixture engine's one configured provider entry. A provider
+        // selection is explicit — an empty selection means no provider is
+        // selected — so this connection names it rather than relying on an
+        // implicit role resolution.
+        settings.providerSelection = "fixture-intent";
+        settings.modelOverride = "fixture-model";
 
         auto connection = std::make_shared<ProviderConnection>(settings, sessionId, queueFor(sessionId),
                                            providers, &configuration, &capabilities, store,

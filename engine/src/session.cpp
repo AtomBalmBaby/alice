@@ -861,6 +861,154 @@ Submitted<SessionMetadataOutcome> SessionStore::setSessionMetadata(const std::st
         owner, outcome);
 }
 
+Submitted<SessionMetadataOutcome> SessionStore::replaceSessionMetadataIf(const std::string& sessionId,
+                                                                        const std::string& key,
+                                                                        const std::string& expected,
+                                                                        const std::string& value,
+                                                                        const std::string& owner)
+{
+    auto outcome = std::make_shared<SessionMetadataOutcome>();
+
+    return submitOperation(
+        [outcome, sessionId, key, expected, value]
+        (sqlite::Connection& connection, database::OperationResult& result)
+        {
+            sqlite::ErrorInfo error;
+
+            if (sessionId.empty() || key.empty())
+            {
+                failOperation(result, "a session identity and metadata key are required");
+                outcome->message = "a session identity and metadata key are required";
+                return;
+            }
+
+            sqlite::Statement statement;
+
+            if (!connection.prepare(
+                    "UPDATE session_metadata SET value = ?, updated_at = ? "
+                    "WHERE session_id = ? AND key = ? AND value = ?",
+                    statement, error) ||
+                !statement.bindText(1, value, error) ||
+                !statement.bindText(2, currentTimestamp(), error) ||
+                !statement.bindText(3, sessionId, error) ||
+                !statement.bindText(4, key, error) ||
+                !statement.bindText(5, expected, error) ||
+                !statement.run(error))
+            {
+                failOperation(result, error.describe());
+                outcome->message = error.describe();
+                return;
+            }
+
+            outcome->found = connection.changes() > 0;
+            if (outcome->found)
+                outcome->value = value;
+            outcome->succeeded = true;
+            result.succeeded = true;
+        },
+        owner, outcome);
+}
+
+Submitted<SessionMetadataListOutcome> SessionStore::listSessionMetadataByKey(const std::string& key,
+                                                                            const std::string& owner)
+{
+    auto outcome = std::make_shared<SessionMetadataListOutcome>();
+
+    return submitOperation(
+        [outcome, key](sqlite::Connection& connection, database::OperationResult& result)
+        {
+            sqlite::ErrorInfo error;
+            sqlite::Statement statement;
+
+            if (key.empty() ||
+                !connection.prepare(
+                    "SELECT m.session_id, s.status, m.value FROM session_metadata m "
+                    "JOIN sessions s ON s.id = m.session_id WHERE m.key = ? "
+                    "ORDER BY m.session_id",
+                    statement, error) ||
+                !statement.bindText(1, key, error))
+            {
+                const std::string message = key.empty() ? std::string("a metadata key is required")
+                                                        : error.describe();
+                failOperation(result, message);
+                outcome->message = message;
+                return;
+            }
+
+            while (statement.step(error))
+            {
+                SessionMetadataEntry entry;
+                entry.sessionId = statement.columnText(0);
+                entry.sessionStatus = statement.columnText(1);
+                entry.value = statement.columnText(2);
+                outcome->entries.push_back(std::move(entry));
+            }
+
+            if (error.code != 0)
+            {
+                failOperation(result, error.describe());
+                outcome->message = error.describe();
+                return;
+            }
+
+            outcome->succeeded = true;
+            result.succeeded = true;
+        },
+        owner, outcome);
+}
+
+Submitted<SessionMetadataListOutcome> SessionStore::listSessionsWithHistoryLackingMetadata(
+    const std::string& key, const std::string& owner)
+{
+    auto outcome = std::make_shared<SessionMetadataListOutcome>();
+
+    return submitOperation(
+        [outcome, key](sqlite::Connection& connection, database::OperationResult& result)
+        {
+            sqlite::ErrorInfo error;
+            sqlite::Statement statement;
+
+            if (key.empty() ||
+                !connection.prepare(
+                    "SELECT s.id, s.status FROM sessions s "
+                    "WHERE NOT EXISTS (SELECT 1 FROM session_metadata m "
+                    "WHERE m.session_id = s.id AND m.key = ?) "
+                    "AND EXISTS (SELECT 1 FROM session_records r WHERE r.session_id = s.id "
+                    "AND r.kind <> ? AND r.kind <> ?) "
+                    "ORDER BY s.id",
+                    statement, error) ||
+                !statement.bindText(1, key, error) ||
+                !statement.bindText(2, recordThinking, error) ||
+                !statement.bindText(3, recordEvent, error))
+            {
+                const std::string message = key.empty() ? std::string("a metadata key is required")
+                                                        : error.describe();
+                failOperation(result, message);
+                outcome->message = message;
+                return;
+            }
+
+            while (statement.step(error))
+            {
+                SessionMetadataEntry entry;
+                entry.sessionId = statement.columnText(0);
+                entry.sessionStatus = statement.columnText(1);
+                outcome->entries.push_back(std::move(entry));
+            }
+
+            if (error.code != 0)
+            {
+                failOperation(result, error.describe());
+                outcome->message = error.describe();
+                return;
+            }
+
+            outcome->succeeded = true;
+            result.succeeded = true;
+        },
+        owner, outcome);
+}
+
 Submitted<CommitCompletionOutcome> SessionStore::commitInferenceCompletion(
     const std::string& sessionId, const InferenceCompletion& completion,
     const std::string& owner)
@@ -970,16 +1118,50 @@ Submitted<CommitCompletionOutcome> SessionStore::commitInferenceCompletion(
             }
             deliveredIdsPayload += "]";
 
+            // The correlated measurement: provider-reported usage with the
+            // projection the request carried, cache reuse, prefill and the
+            // prefix comparison. Absence stays -1.
+            const RequestMeasurement& measured = completion.measurement;
+            const auto flag = [](bool value) { return value ? std::string("true") : std::string("false"); };
+            const std::string measurementPayload =
+                std::string("{\"usageReported\":") + flag(completion.usage.reported) +
+                ",\"promptTokens\":" + std::to_string(completion.usage.promptTokens) +
+                ",\"completionTokens\":" + std::to_string(completion.usage.completionTokens) +
+                ",\"contextRevision\":" + std::to_string(measured.contextRevision) +
+                ",\"contextLineage\":\"" + escapeJsonString(measured.contextLineage) + "\"" +
+                ",\"provider\":\"" + escapeJsonString(measured.provider) + "\"" +
+                ",\"model\":\"" + escapeJsonString(measured.model) + "\"" +
+                ",\"estimatedContextTokens\":" + std::to_string(measured.estimatedContextTokens) +
+                ",\"estimatedPromptTokens\":" + std::to_string(measured.estimatedPromptTokens) +
+                ",\"cachedTokens\":" + std::to_string(measured.cachedTokens) +
+                ",\"prefillTokens\":" + std::to_string(measured.prefillTokens) +
+                ",\"prefillMs\":" + std::to_string(measured.prefillMs) +
+                ",\"progressReported\":" + flag(measured.progressReported) +
+                ",\"progressTotal\":" + std::to_string(measured.progressTotal) +
+                ",\"progressCache\":" + std::to_string(measured.progressCache) +
+                ",\"progressProcessed\":" + std::to_string(measured.progressProcessed) +
+                ",\"progressTimeMs\":" + std::to_string(measured.progressTimeMs) +
+                ",\"previousAvailable\":" + flag(measured.previousAvailable) +
+                ",\"previousMessages\":" + std::to_string(measured.previousMessages) +
+                ",\"currentMessages\":" + std::to_string(measured.currentMessages) +
+                ",\"commonPrefixMessages\":" + std::to_string(measured.commonPrefixMessages) +
+                ",\"prefixPreserved\":" + flag(measured.prefixPreserved) +
+                ",\"toolsChanged\":" + flag(measured.toolsChanged) +
+                ",\"settingsChanged\":" + flag(measured.settingsChanged) +
+                ",\"firstDivergence\":\"" + escapeJsonString(measured.firstDivergence) + "\"}";
+
             if (completion.succeeded)
                 eventPayload = "{\"succeeded\":true,\"finishReason\":\"" +
                                escapeJsonString(completion.finishReason) +
-                               "\",\"deliveredToolResultIds\":" + deliveredIdsPayload + "}";
+                               "\",\"deliveredToolResultIds\":" + deliveredIdsPayload +
+                               ",\"measurement\":" + measurementPayload + "}";
             else
                 eventPayload = "{\"succeeded\":false,\"errorCode\":\"" +
                                escapeJsonString(completion.errorCode) +
                                "\",\"errorMessage\":\"" + escapeJsonString(completion.errorMessage) +
                                "\",\"errorExecuted\":" + (completion.errorExecuted ? "true" : "false") +
-                               ",\"deliveredToolResultIds\":" + deliveredIdsPayload + "}";
+                               ",\"deliveredToolResultIds\":" + deliveredIdsPayload +
+                               ",\"measurement\":" + measurementPayload + "}";
 
             // One committed tool invocation payload. The actual parsed argument
             // object is carried exactly as it was assembled; absence is reported
