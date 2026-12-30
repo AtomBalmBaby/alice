@@ -283,13 +283,132 @@ protocol::Value nativeReadArguments(const std::string& path,
     return arguments;
 }
 
-protocol::Value nativeSearchArguments(const std::string& pattern, const std::string& path)
+// The presentation modes the registered native search capability declares, as
+// the classifier names them. Only these are offered; no obsolete name is offered.
+constexpr const char* searchPresentationCompact = "compact";
+constexpr const char* searchPresentationCount = "count";
+
+protocol::Value nativeSearchArguments(const std::string& pattern, const std::string& path,
+                                     bool regex, bool caseSensitive,
+                                     const std::string& presentation)
 {
     protocol::Value arguments = protocol::Value::object();
     arguments.setMember("path", protocol::Value::text(path));
     arguments.setMember("pattern", protocol::Value::text(pattern));
 
+    if (regex)
+        arguments.setMember("regex", protocol::Value::boolean(true));
+
+    if (!caseSensitive)
+        arguments.setMember("case_sensitive", protocol::Value::boolean(false));
+
+    if (!presentation.empty())
+        arguments.setMember("presentation", protocol::Value::text(presentation));
+
     return arguments;
+}
+
+// One search command's recognized equivalence. Every recognized shape maps onto
+// a native capability operation that actually serves it.
+struct SearchRecognition
+{
+    bool recognized = false;
+    std::string pattern;
+    std::string path;
+    bool regex = false;
+    bool caseSensitive = true;
+    std::string presentation;
+};
+
+// Recognize the plain search shapes the improved native search capability
+// serves: ordinary source searching, line-numbered structural enumeration,
+// recursive cross-file searching and count-only searching. Recognition reads the
+// command's own literal words, so quoting and escaping are preserved and no
+// crude substring matching is used. Anything outside these shapes — inversion,
+// context flags, colour, include/exclude filters, occurrence limits, a pattern
+// file, or more than one target — establishes no equivalence, so the command
+// stays usable rather than being redirected to something that cannot do it.
+void recognizeSearchEquivalent(const std::vector<std::string>& arguments,
+                               SearchRecognition& output)
+{
+    bool recursive = false;
+    bool extended = false;
+    bool fixedStrings = false;
+    bool countOnly = false;
+    bool ignoreCase = false;
+
+    std::string pattern;
+    bool havePattern = false;
+    std::vector<std::string> targets;
+
+    for (std::size_t index = 0; index < arguments.size(); ++index)
+    {
+        const std::string& argument = arguments[index];
+
+        // The pattern supplied as its own option.
+        if (argument == "-e" || argument == "--regexp")
+        {
+            if (havePattern || index + 1 >= arguments.size())
+                return;
+
+            pattern = arguments[++index];
+            havePattern = true;
+            continue;
+        }
+
+        if (argument.size() > 1 && argument.front() == '-')
+        {
+            if (argument == "-n" || argument == "--line-number")
+            {
+                // Line-numbered enumeration: the compact presentation already
+                // carries every matching line's number.
+                continue;
+            }
+
+            if (argument == "-c" || argument == "--count")
+                countOnly = true;
+            else if (argument == "-r" || argument == "-R" || argument == "--recursive")
+                recursive = true;
+            else if (argument == "-E" || argument == "--extended-regexp")
+                extended = true;
+            else if (argument == "-F" || argument == "--fixed-strings")
+                fixedStrings = true;
+            else if (argument == "-i" || argument == "--ignore-case")
+                ignoreCase = true;
+            else
+                // A flag the native capability does not serve: no equivalence is
+                // claimed rather than guessed.
+                return;
+
+            continue;
+        }
+
+        if (havePattern)
+            targets.push_back(argument);
+        else
+        {
+            pattern = argument;
+            havePattern = true;
+        }
+    }
+
+    if (!havePattern || pattern.empty())
+        return;
+
+    // Exactly one target: the file, or the directory searched. A missing target
+    // searches standard input, which this capability does not serve, and two
+    // positional targets are not one search.
+    if (targets.size() != 1)
+        return;
+
+    output.recognized = true;
+    output.pattern = pattern;
+    output.path = targets[0];
+    output.regex = extended && !fixedStrings;
+    output.caseSensitive = !ignoreCase;
+    output.presentation = countOnly ? searchPresentationCount : searchPresentationCompact;
+
+    (void)recursive;
 }
 
 // The unambiguous single-source read one plain command segment establishes. Every
@@ -455,16 +574,24 @@ void claimNativeEquivalence(const std::vector<ShellToken>& segment,
         }
     }
 
-    if ((name == "grep" || name == "rg") && arguments.size() == 2 && policy.fileSearchEnabled)
+    if ((name == "grep" || name == "rg") && policy.fileSearchEnabled)
     {
-        // Any flag-shaped argument is not a high-confidence plain search.
-        for (const std::string& argument : arguments)
-            if (!argument.empty() && argument.front() == '-')
-                return;
+        // The recognized plain search shapes of the improved native search
+        // capability: ordinary searching, line-numbered enumeration, recursive
+        // cross-file searching and count-only searching. A substituted argument
+        // is never a plain literal search, so nothing is recognized over it.
+        SearchRecognition recognition;
+
+        recognizeSearchEquivalent(arguments, recognition);
+
+        if (!recognition.recognized)
+            return;
 
         claim.claimed = true;
         claim.operation = nativeSearchOperation;
-        claim.arguments = nativeSearchArguments(arguments[0], arguments[1]);
+        claim.arguments = nativeSearchArguments(recognition.pattern, recognition.path,
+                                                recognition.regex, recognition.caseSensitive,
+                                                recognition.presentation);
     }
 }
 
@@ -885,7 +1012,11 @@ CommandDecision evaluateCommand(const std::string& command,
 
     const std::string mechanism = claim.operation == nativeReadOperation
         ? "Native file reading is the preferred mechanism for source inspection."
-        : "Native file searching is the preferred mechanism for source discovery.";
+        : "Native file searching is the preferred mechanism for source discovery:"
+          " compact presentation returns line-numbered matching lines grouped under"
+          " each canonical file identity, count presentation returns matching-line"
+          " and occurrence counts per file, and a directory path searches recursively"
+          " across files while additionally respecting .gitignore rules.";
 
     if (policy.mode == NativePreferenceMode::Redirect)
     {

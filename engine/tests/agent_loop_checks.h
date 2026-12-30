@@ -1944,6 +1944,10 @@ void checkReasoningBudgetUnsupportedProvider();
 // Universal and external capability presentation checks.
 void checkUniversalResultPresentation();
 void checkExternalCapabilityPresentation();
+// Mission 12 managed-Bash presentation and retained-output checks.
+void checkBashPresentationBounded();
+void checkBashRetainedSearch();
+void checkBashRetainedPagination();
 
 // Recovery pagination and durable delivery-obligation checks.
 void checkRecoveryPaginationDoesNotRedispatch();
@@ -1955,4 +1959,3 @@ void checkProtectedCandidateRecoversPendingDelivery();
 }
 
 #endif // ALICE_ENGINE_AGENT_LOOP_CHECKS_H
-

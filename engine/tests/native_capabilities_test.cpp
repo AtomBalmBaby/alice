@@ -3986,10 +3986,19 @@ void checkBashPolicyRefusals()
     require(sed.arguments.member("start_line") != nullptr && sed.arguments.member("end_line") != nullptr,
             "the refusal carries the range arguments");
 
-    // A flag-shaped search is not a high-confidence equivalent: it is allowed,
-    // never silently rewritten.
-    require(policy::evaluateCommand("grep -r TODO engine/src").allowed,
-            "a flag-shaped search is not claimed equivalent");
+    // Mission 12, Stage 4 supersedes this disposition. Recursive cross-file
+    // searching is now directly served by the improved native search capability,
+    // so a recursive grep has a semantically adequate native equivalent and is
+    // redirected with the recommended capability and its equivalent arguments.
+    // This is the one existing assertion this mission changes: it is not weakened,
+    // and every shape the native capability does not serve — inversion, context
+    // flags and multiple targets — stays usable under every disposition.
+    const policy::CommandDecision recursiveGrep =
+        policy::evaluateCommand("grep -r TODO engine/src");
+
+    require(!recursiveGrep.allowed && recursiveGrep.operation == "file.search",
+            "recursive cross-file searching is claimed equivalent to the native"
+            " capability");
 
     // Capability level: the refusal is recorded with executed:false and nothing
     // runs. Nothing is fabricated about an outcome that never began.
@@ -5119,7 +5128,729 @@ void checkReadUniversalPresentation()
     std::filesystem::remove_all(root);
 }
 
+// ---------------------------------------------------------------------------
+// Mission 12: the three presentation modes of the one authoritative native
+// search implementation. All three are served by the same search execution: no
+// second search engine, no parallel filesystem traversal and no separate
+// counting engine exist. The model-facing byte cost of each mode is measured.
+// ---------------------------------------------------------------------------
+void checkSearchPresentationModes()
+{
+    std::cout << "native-file-search-presentation-modes\n";
 
+    const std::string root = isolatedRoot();
+    require(!root.empty(), "an isolated storage root was created");
+
+    if (root.empty())
+        return;
+
+    StateMachineList machines;
+
+    FileManipulationSettings writeSettings;
+    writeSettings.baseDirectory = root;
+
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
+
+    CollectingEmitter emitter;
+
+    InvocationOutcome writeOutcome;
+    ProtocolError writeError;
+    std::string writeCorrelationId;
+
+    // Three matching lines, one of which carries two occurrences on one line.
+    const std::string content =
+        "void example()\nvoid reconcile() const\nnothing here\nvoid tail() void\n";
+
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
+                            argumentsWith({ { "path", Value::text("notes.txt") },
+                                            { "content", Value::text(content) } }),
+                            writeCorrelationId, writeOutcome, writeError),
+            "the search fixture was written");
+
+    FileSearchSettings searchSettings;
+    searchSettings.baseDirectory = root;
+    searchSettings.transferChunkBytes = 64;
+
+    NativeFileSearchCapability searchCapability(machines, searchSettings);
+
+    CapabilityRegistry registry;
+    ProtocolError registrationError;
+
+    require(registry.registerLocal("native-engine", searchCapability.declaration(),
+                                   &searchCapability, registrationError),
+            "the file-search capability registers through the universal contract");
+
+    // Compact is the compiled default for model-facing source searches.
+    InvocationOutcome compactOutcome;
+    ProtocolError compactError;
+    std::string compactCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text("notes.txt") },
+                                            { "pattern", Value::text("void") } }),
+                            compactCorrelationId, compactOutcome, compactError),
+            "the compact search invocation settled");
+
+    const InvocationOutcome compact = settledOutcomeFor(compactCorrelationId, emitter);
+
+    require(compact.succeeded, "the compact search succeeded");
+
+    std::string compactMode;
+    const Value* modeValue = compact.result.member("presentation_mode");
+
+    require(modeValue != nullptr && modeValue->isString() && modeValue->asString(compactMode),
+            "the search reports the presentation mode it actually used");
+    require(compactMode == "compact", "compact is the default model-facing presentation");
+
+    const std::string compactPresentation = compact.presentation;
+
+    std::size_t pathOccurrences = 0;
+
+    for (std::size_t at = 0;
+         (at = compactPresentation.find("notes.txt", at)) != std::string::npos; at += 1)
+        ++pathOccurrences;
+
+    require(pathOccurrences == 1, "the canonical file identity appears exactly once");
+
+    require(compactPresentation.find("1: void example()") != std::string::npos &&
+            compactPresentation.find("2: void reconcile() const") != std::string::npos &&
+            compactPresentation.find("4: void tail() void") != std::string::npos,
+            "every matching line appears exactly once as line-numbered content");
+
+    require(compactPresentation.find("3 matches returned.") != std::string::npos,
+            "the compact summary reports its matching-line count truthfully");
+
+    require(compactPresentation.find("match_count") == std::string::npos &&
+            compactPresentation.find("byte_offset") == std::string::npos,
+            "no JSON framing or unrelated metadata accompanies the compact presentation");
+
+    // Detailed carries source coordinates and byte offsets alongside content.
+    InvocationOutcome detailedOutcome;
+    ProtocolError detailedError;
+    std::string detailedCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text("notes.txt") },
+                                            { "pattern", Value::text("void") },
+                                            { "presentation", Value::text("detailed") } }),
+                            detailedCorrelationId, detailedOutcome, detailedError),
+            "the detailed search invocation settled");
+
+    const InvocationOutcome detailed = settledOutcomeFor(detailedCorrelationId, emitter);
+
+    require(detailed.succeeded, "the detailed search succeeded");
+
+    require(detailed.presentation.find("  line 1, byte 0, 14 bytes: void example()")
+            != std::string::npos,
+            "the detailed presentation carries the first match's source coordinates");
+
+    require(detailed.presentation.find("  line 2, byte 15, 22 bytes: void reconcile() const")
+            != std::string::npos,
+            "the detailed presentation carries the second match's byte offsets");
+
+    require(detailed.presentation.size() > compactPresentation.size(),
+            "the detailed presentation is measurably the more expensive one");
+
+    // The structured rows carry the byte offsets independently of the compact
+    // presentation, so detailed information stays retrievable.
+    const Value* rows = compact.result.member("matches");
+
+    require(rows != nullptr && rows->isArray() && rows->size() == 3,
+            "the structured evidence carries exactly the three matching rows");
+
+    if (rows != nullptr && rows->isArray() && rows->size() >= 1)
+    {
+        std::int64_t offset = -1;
+        std::int64_t length = -1;
+
+        const Value* first = rows->element(0);
+
+        require(first != nullptr && first->member("byte_offset") != nullptr &&
+                first->member("byte_offset")->asInteger(offset) && offset == 0,
+                "the first structured row carries its byte offset");
+
+        require(first != nullptr && first->member("byte_length") != nullptr &&
+                first->member("byte_length")->asInteger(length) && length == 14,
+                "the first structured row carries its byte length");
+    }
+
+    // Count returns counts without returning every matching source line.
+    InvocationOutcome countOutcome;
+    ProtocolError countError;
+    std::string countCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text("notes.txt") },
+                                            { "pattern", Value::text("void") },
+                                            { "presentation", Value::text("count") } }),
+                            countCorrelationId, countOutcome, countError),
+            "the count search invocation settled");
+
+    const InvocationOutcome counted = settledOutcomeFor(countCorrelationId, emitter);
+
+    require(counted.succeeded, "the count search succeeded");
+
+    std::int64_t matchLines = -1;
+    std::int64_t occurrences = -1;
+    std::int64_t filesScanned = -1;
+
+    const Value* linesValue = counted.result.member("match_lines");
+    const Value* occurrenceValue = counted.result.member("match_occurrences");
+    const Value* filesValue = counted.result.member("files_scanned");
+
+    require(linesValue != nullptr && linesValue->asInteger(matchLines),
+            "the count search reports matching-line counts");
+    require(occurrenceValue != nullptr && occurrenceValue->asInteger(occurrences),
+            "the count search reports individual match occurrences");
+    require(filesValue != nullptr && filesValue->asInteger(filesScanned),
+            "the count search reports the files it scanned");
+
+    require(matchLines == 3, "three matching lines are counted");
+    require(occurrences == 4,
+            "four individual occurrences are counted, distinguished from matching lines");
+    require(filesScanned == 1, "one file was scanned");
+
+    require(counted.presentation.find("3 matching lines and 4 match occurrences")
+            != std::string::npos,
+            "the count presentation reports counts and distinguishes them from lines");
+
+    require(counted.presentation.find("void example()") == std::string::npos,
+            "the count presentation does not return every matching source line");
+
+    // Count mode never constructs a match presentation merely to count it.
+    std::string countText;
+    const Value* countTextValue = counted.result.member("text");
+
+    require(countTextValue != nullptr && countTextValue->asString(countText) &&
+            countText.empty(),
+            "count mode constructs no readable match presentation to count from");
+
+    const Value* countRows = counted.result.member("matches");
+
+    require(countRows != nullptr && countRows->isArray() && countRows->size() == 0,
+            "count mode constructs no structured match rows to count from");
+
+    require(counted.presentation.find("These counts cover the whole scanned set.")
+            != std::string::npos,
+            "complete counting is stated truthfully");
+
+    // An unknown presentation mode is refused rather than accommodated.
+    InvocationOutcome unknownOutcome;
+    ProtocolError unknownError;
+    std::string unknownCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text("notes.txt") },
+                                            { "pattern", Value::text("void") },
+                                            { "presentation", Value::text("verbose") } }),
+                            unknownCorrelationId, unknownOutcome, unknownError),
+            "the unknown-mode search invocation settled");
+
+    const InvocationOutcome unknown = settledOutcomeFor(unknownCorrelationId, emitter);
+
+    require(!unknown.succeeded &&
+            unknown.error.failure == ProtocolFailure::InvalidArgument,
+            "an unknown presentation mode is refused rather than accommodated");
+
+    // A representative larger search, so the comparison shows how each mode
+    // scales rather than comparing three tiny results.
+    std::string manyLines;
+
+    for (int index = 1; index <= 300; ++index)
+        manyLines += "void anchor" + std::to_string(index) + "()\n";
+
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
+                            argumentsWith({ { "path", Value::text("many.txt") },
+                                            { "content", Value::text(manyLines) } }),
+                            writeCorrelationId, writeOutcome, writeError),
+            "the larger fixture was written");
+
+    InvocationOutcome largeCompactOutcome;
+    ProtocolError largeCompactError;
+    std::string largeCompactCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text("many.txt") },
+                                            { "pattern", Value::text("void anchor") } }),
+                            largeCompactCorrelationId, largeCompactOutcome, largeCompactError),
+            "the larger compact search settled");
+
+    const InvocationOutcome largeCompact =
+        settledOutcomeFor(largeCompactCorrelationId, emitter);
+
+    require(largeCompact.succeeded, "the larger compact search succeeded");
+
+    InvocationOutcome largeDetailedOutcome;
+    ProtocolError largeDetailedError;
+    std::string largeDetailedCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text("many.txt") },
+                                            { "pattern", Value::text("void anchor") },
+                                            { "presentation", Value::text("detailed") } }),
+                            largeDetailedCorrelationId, largeDetailedOutcome, largeDetailedError),
+            "the larger detailed search settled");
+
+    const InvocationOutcome largeDetailed =
+        settledOutcomeFor(largeDetailedCorrelationId, emitter);
+
+    require(largeDetailed.succeeded, "the larger detailed search succeeded");
+
+    InvocationOutcome largeCountOutcome;
+    ProtocolError largeCountError;
+    std::string largeCountCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text("many.txt") },
+                                            { "pattern", Value::text("void anchor") },
+                                            { "presentation", Value::text("count") } }),
+                            largeCountCorrelationId, largeCountOutcome, largeCountError),
+            "the larger count search settled");
+
+    const InvocationOutcome largeCounted =
+        settledOutcomeFor(largeCountCorrelationId, emitter);
+
+    require(largeCounted.succeeded, "the larger count search succeeded");
+
+    require(largeCounted.presentation.size() < largeCompact.presentation.size() &&
+            largeCounted.presentation.size() < largeDetailed.presentation.size(),
+            "count presentation is the cheapest for a large search, measured not"
+            " assumed");
+
+    std::int64_t largeMatchLines = -1;
+    const Value* largeLines = largeCounted.result.member("match_lines");
+
+    require(largeLines != nullptr && largeLines->asInteger(largeMatchLines) &&
+            largeMatchLines == 300,
+            "the larger count reports its truthful matching-line total");
+
+    // The measured model-facing byte cost of each mode, reported not estimated:
+    // a small representative search and a larger one, so the scaling is observable.
+    std::cout << "  measured presentation bytes (3 matches): compact="
+              << compactPresentation.size()
+              << " detailed=" << detailed.presentation.size()
+              << " count=" << counted.presentation.size() << '\n';
+
+    std::cout << "  measured presentation bytes (300 matches): compact="
+              << largeCompact.presentation.size()
+              << " detailed=" << largeDetailed.presentation.size()
+              << " count=" << largeCounted.presentation.size() << '\n';
+
+    std::filesystem::remove_all(root);
+}
+
+// Mission 12: count-mode accounting across files, per-file counts, preserved
+// requested context lines, and truthful reporting when a search is cancelled
+// rather than completed: a cancelled search claims no counts.
+void checkSearchCountAccounting()
+{
+    std::cout << "native-file-search-count-accounting\n";
+
+    const std::string root = isolatedRoot();
+    require(!root.empty(), "an isolated storage root was created");
+
+    if (root.empty())
+        return;
+
+    StateMachineList machines;
+
+    FileManipulationSettings writeSettings;
+    writeSettings.baseDirectory = root;
+
+    NativeFileManipulationCapability writeCapability(machines, writeSettings);
+
+    CollectingEmitter emitter;
+
+    InvocationOutcome outcome;
+    ProtocolError error;
+    std::string correlationId;
+
+    // Three files: two with matching lines, one occurrence repeated on a single
+    // line, and one whose matches are separated by a non-matching line.
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
+                            argumentsWith({ { "path", Value::text("alpha.txt") },
+                                            { "content", Value::text("void a()\nvoid b() void\n") } }),
+                            correlationId, outcome, error),
+            "the alpha fixture was written");
+
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
+                            argumentsWith({ { "path", Value::text("beta.txt") },
+                                            { "content", Value::text("void c()\n") } }),
+                            correlationId, outcome, error),
+            "the beta fixture was written");
+
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
+                            argumentsWith({ { "path", Value::text("gamma.txt") },
+                                            { "content",
+                                              Value::text("void first()\nmarker\nvoid second()\n") } }),
+                            correlationId, outcome, error),
+            "the gamma fixture was written");
+
+    FileSearchSettings searchSettings;
+    searchSettings.baseDirectory = root;
+    searchSettings.transferChunkBytes = 64;
+
+    NativeFileSearchCapability searchCapability(machines, searchSettings);
+
+    // Recursive cross-file counting with per-file accounting.
+    InvocationOutcome recursiveOutcome;
+    ProtocolError recursiveError;
+    std::string recursiveCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text(".") },
+                                            { "pattern", Value::text("void") },
+                                            { "glob", Value::text("*.txt") },
+                                            { "presentation", Value::text("count") } }),
+                            recursiveCorrelationId, recursiveOutcome, recursiveError),
+            "the recursive count search settled");
+
+    const InvocationOutcome recursive = settledOutcomeFor(recursiveCorrelationId, emitter);
+
+    require(recursive.succeeded, "the recursive count search succeeded");
+
+    std::int64_t matchLines = -1;
+    std::int64_t occurrences = -1;
+    std::int64_t filesScanned = -1;
+
+    const Value* linesValue = recursive.result.member("match_lines");
+    const Value* occurrenceValue = recursive.result.member("match_occurrences");
+    const Value* filesValue = recursive.result.member("files_scanned");
+
+    require(linesValue != nullptr && linesValue->asInteger(matchLines) && matchLines == 5,
+            "the aggregate matching-line count covers every scanned file");
+    require(occurrenceValue != nullptr && occurrenceValue->asInteger(occurrences) &&
+            occurrences == 6,
+            "the aggregate occurrence count is distinguished from matching lines");
+    require(filesValue != nullptr && filesValue->asInteger(filesScanned) && filesScanned == 3,
+            "every scanned file is reported");
+
+    const Value* perFile = recursive.result.member("per_file");
+
+    require(perFile != nullptr && perFile->isArray() && perFile->size() == 3,
+            "per-file counts are reported for a multi-file search");
+
+    // Requested context lines are preserved, and their relationship to the
+    // matching lines is explicit: every row carries its own line number.
+    InvocationOutcome contextOutcome;
+    ProtocolError contextError;
+    std::string contextCorrelationId;
+
+    require(invokeFileSearch(machines, searchCapability, emitter,
+                            argumentsWith({ { "path", Value::text("gamma.txt") },
+                                            { "pattern", Value::text("void") },
+                                            { "context_lines", Value::integer(1) } }),
+                            contextCorrelationId, contextOutcome, contextError),
+            "the context search settled");
+
+    const InvocationOutcome contextual = settledOutcomeFor(contextCorrelationId, emitter);
+
+    require(contextual.succeeded, "the context search succeeded");
+
+    require(contextual.presentation.find("2: marker") != std::string::npos,
+            "the requested context line is preserved in the compact presentation");
+
+    require(contextual.presentation.find("3: void second()") != std::string::npos,
+            "the matching line after the context carries its own line number");
+
+    std::size_t gammaIdentities = 0;
+
+    for (std::size_t at = 0;
+         (at = contextual.presentation.find("gamma.txt", at)) != std::string::npos; at += 1)
+        ++gammaIdentities;
+
+    require(gammaIdentities == 1,
+            "the canonical file identity appears exactly once with its context lines");
+
+    // A cancelled count search claims no counts: it reports what actually
+    // happened rather than fabricating a total. Its fixture is written only now,
+    // so the counts above cover exactly the three fixtures.
+    require(invokeAndSettle(machines, writeCapability, emitter, "file.write",
+                            argumentsWith({ { "path", Value::text("large.txt") },
+                                            { "content",
+                                              Value::text(std::string(200, 'v') + "\n"
+                                                           + std::string(200, 'w') + "\n") } }),
+                            correlationId, outcome, error),
+            "the cancellation fixture was written");
+
+    FileSearchSettings slowSettings;
+    slowSettings.baseDirectory = root;
+    slowSettings.transferChunkBytes = 16;
+
+    NativeFileSearchCapability slowCapability(machines, slowSettings);
+
+    InvocationRequest request;
+    request.operation = "file.search";
+    request.arguments = argumentsWith({ { "path", Value::text("large.txt") },
+                                        { "pattern", Value::text("v") },
+                                        { "presentation", Value::text("count") } });
+    ProtocolError cancelError;
+    request.correlationId = "mission-12-cancelled-count";
+    request.emitter = &emitter;
+
+    const InvocationOutcome admitted = slowCapability.invoke(request, cancelError);
+    require(admitted.deferred, "the cancellable count search was admitted");
+
+    require(emitter.cancel("mission-12-cancelled-count"),
+            "the cancellation request reached the count execution");
+
+    require(progressUntil(machines, [&emitter] {
+        for (const SettledRecord& record : emitter.settled())
+            if (record.correlationId == "mission-12-cancelled-count")
+                return true;
+
+        return false;
+    }, 4000), "the cancelled count search settled");
+
+    if (!emitter.settled().empty())
+    {
+        const SettledRecord& record = emitter.settled().back();
+
+        require(record.outcome.error.failure == ProtocolFailure::Cancelled,
+                "the settlement reports the cancellation that actually happened");
+        require(!record.outcome.succeeded, "a cancelled count search reports no success");
+        require(record.outcome.presentation.empty(),
+                "a cancelled count search claims no counts");
+    }
+
+    std::filesystem::remove_all(root);
+}
+// Mission 12, Stage 4: the native-preference classifier recognizes the search
+// operations the improved native capability now serves directly — ordinary
+// source searching, line-numbered structural enumeration, recursive cross-file
+// searching and count-only searching — and names the recommended capability
+// with its equivalent arguments. Only operations with a semantically adequate
+// native equivalent are redirected. Nothing is silently substituted or executed
+// as a different operation, shell quoting and escaping are unchanged, no crude
+// substring matching is used, and legitimate shell-only operations stay usable.
+void checkBashNativeSearchPreferenceRecognition()
+{
+    std::cout << "bash-native-search-preference-recognition\n";
+
+    policy::NativePreferencePolicy redirectPolicy;
+    redirectPolicy.mode = policy::NativePreferenceMode::Redirect;
+
+    // Ordinary source searching through grep.
+    const policy::CommandDecision plain =
+        policy::evaluateCommand("grep TODO engine/src", redirectPolicy);
+
+    require(!plain.allowed && plain.operation == "file.search",
+            "an ordinary grep search is redirected to the native capability");
+
+    require(plain.arguments.serialize().find("\"path\":\"engine/src\"") != std::string::npos &&
+            plain.arguments.serialize().find("\"pattern\":\"TODO\"") != std::string::npos,
+            "the redirect names the capability's equivalent arguments");
+
+    require(plain.arguments.serialize().find("\"presentation\":\"compact\"") != std::string::npos,
+            "the equivalent arguments carry the compact presentation");
+
+    // Line-numbered structural enumeration: the compact presentation is
+    // line-numbered, so the enumeration is served.
+    const policy::CommandDecision numbered =
+        policy::evaluateCommand("grep -n TODO engine/src", redirectPolicy);
+
+    require(!numbered.allowed && numbered.operation == "file.search",
+            "line-numbered structural enumeration is redirected");
+
+    // Count-only searching.
+    const policy::CommandDecision counted =
+        policy::evaluateCommand("grep -c TODO engine/src", redirectPolicy);
+
+    require(!counted.allowed && counted.operation == "file.search",
+            "count-only searching is redirected");
+
+    require(counted.arguments.serialize().find("\"presentation\":\"count\"")
+            != std::string::npos,
+            "the count-only equivalent carries the count presentation");
+
+    // Recursive cross-file searching.
+    const policy::CommandDecision recursive =
+        policy::evaluateCommand("grep -r TODO engine/src", redirectPolicy);
+
+    require(!recursive.allowed && recursive.operation == "file.search",
+            "recursive cross-file searching is redirected");
+
+    // Regular-expression and case-sensitivity semantics.
+    const policy::CommandDecision extended =
+        policy::evaluateCommand("grep -E ^class engine/src", redirectPolicy);
+
+    require(!extended.allowed && extended.operation == "file.search" &&
+            extended.arguments.serialize().find("\"regex\":true") != std::string::npos,
+            "an extended-regexp search is redirected with regex semantics");
+
+    const policy::CommandDecision insensitive =
+        policy::evaluateCommand("grep -i TODO engine/src", redirectPolicy);
+
+    require(!insensitive.allowed && insensitive.operation == "file.search" &&
+            insensitive.arguments.serialize().find("\"case_sensitive\":false")
+            != std::string::npos,
+            "a case-insensitive search is redirected with case-insensitive semantics");
+
+    const policy::CommandDecision fixed =
+        policy::evaluateCommand("grep -F 'a|b' engine/src", redirectPolicy);
+
+    require(!fixed.allowed && fixed.operation == "file.search" &&
+            fixed.arguments.serialize().find("\"regex\":true") == std::string::npos,
+            "a fixed-string search is redirected as literal matching, not regex"
+            " and the quoted alternation is one literal word, never a pipeline");
+
+    // A quoted alternation is one literal word, never a pipeline.
+    const policy::CommandDecision quoted =
+        policy::evaluateCommand("grep \"TODO|FIXME\" engine/src", redirectPolicy);
+
+    require(!quoted.allowed && quoted.operation == "file.search",
+            "a quoted alternation is one literal pattern and is redirected, not a"
+            " pipeline");
+
+    // Shapes the native capability does not serve establish no equivalence and
+    // stay usable: inversion, context flags, colour and more than one target.
+    require(policy::evaluateCommand("grep -v TODO engine/src", redirectPolicy).allowed,
+            "an inverted search stays usable: the native capability does not serve it");
+
+    require(policy::evaluateCommand("grep -C2 TODO engine/src", redirectPolicy).allowed,
+            "a context-flagged search stays usable: the native capability does not"
+            " serve it");
+
+    require(policy::evaluateCommand("grep TODO engine/src engine/include", redirectPolicy).allowed,
+            "a multi-target search stays usable rather than being redirected");
+
+    // A command whose text merely names a native-equivalent utility is not
+    // prohibited: only the command segment's own program decides.
+    require(policy::evaluateCommand("printf 'grep TODO engine/src'", redirectPolicy).allowed,
+            "a command merely naming a native-equivalent utility is not prohibited");
+
+    // A disabled native search capability is never claimed as equivalent.
+    policy::NativePreferencePolicy disabledPolicy;
+    disabledPolicy.mode = policy::NativePreferenceMode::Redirect;
+    disabledPolicy.fileSearchEnabled = false;
+
+    require(policy::evaluateCommand("grep -c TODO engine/src", disabledPolicy).allowed,
+            "a disabled native search capability is never claimed equivalent");
+
+    // The Off disposition admits the equivalent command with no intervention.
+    policy::NativePreferencePolicy offPolicy;
+    offPolicy.mode = policy::NativePreferenceMode::Off;
+
+    require(policy::evaluateCommand("grep -c TODO engine/src", offPolicy).allowed,
+            "the Off disposition admits the equivalent command with no intervention");
+
+    // The Advisory disposition executes the command as requested and carries
+    // corrective guidance naming the capability and its equivalent arguments.
+    policy::NativePreferencePolicy advisoryPolicy;
+    advisoryPolicy.mode = policy::NativePreferenceMode::Advisory;
+
+    const policy::CommandDecision advised =
+        policy::evaluateCommand("grep -c TODO engine/src", advisoryPolicy);
+
+    require(advised.allowed && !advised.guidance.empty() &&
+            advised.guidance.find("count") != std::string::npos,
+            "the Advisory disposition carries guidance naming the count presentation"
+            " and nothing is substituted");
+
+    // The refusal is truthful: nothing was executed and the reason is stated.
+    require(plain.reason.find("No command") != std::string::npos,
+            "the redirect refusal states that no command was executed");
+}
+
+
+}
+
+
+// Regression (session-1798665620275-yenyfd): a session whose persistent shell has
+// ended must not become a dead end. Its instance reaches the finished state when
+// its shell is gone, so a command admitted into that instance would be queued into
+// an instance whose execution thread has terminated and would never settle: the
+// invocation stays outstanding until an operator kills it. The next command after
+// the shell ends re-establishes the session and settles with its actual output.
+void checkBashSessionShellDeathRecovers()
+{
+    std::cout << "bash-session-shell-death-recovers\n";
+
+    StateMachineList machines;
+
+    NativeBashSettings settings;
+    settings.deadlinePolicy.defaultDeadline = std::chrono::milliseconds(60000);
+
+    NativeBashCapability capability(machines, settings);
+
+    CollectingEmitter emitter;
+    ProtocolError error;
+
+    const std::string sessionId = "mission-7-shell-death";
+
+    // `exit` ends the session's own persistent shell: the dispatch settles with
+    // the shell's actual exit status, and no reuse boundary is established.
+    InvocationRequest ending;
+    ending.operation = "bash.run";
+    ending.arguments = argumentsWith({ { "command", Value::text("exit") } });
+    ending.correlationId = "tool-worker-death-1";
+    ending.sessionId = sessionId;
+    ending.emitter = &emitter;
+
+    require(capability.invoke(ending, error).deferred,
+            "the command that ends the shell was admitted");
+
+    require(progressUntil(machines, [&emitter] {
+        return settledFor("tool-worker-death-1", emitter) > 0;
+    }, 4000), "the command that ended the shell settled");
+
+    // Its instance reaches the finished state once its shell is gone.
+    require(progressUntil(machines, [&capability, &sessionId] {
+        InvocationRequest status;
+        status.operation = "bash.session.status";
+        status.receiver = sessionId;
+        status.arguments = argumentsWith({ { "sessionId", Value::text(sessionId) } });
+
+        ProtocolError statusError;
+        InvocationOutcome outcome = capability.invoke(status, statusError);
+
+        if (!outcome.succeeded)
+            return false;
+
+        const Value* state = outcome.result.member("state");
+
+        if (state == nullptr || !state->isString())
+            return false;
+
+        std::string stateText;
+        state->asString(stateText);
+
+        // The instance names its own finished state: no execution thread runs on
+        // it, so nothing queued there could ever settle.
+        return stateText == "finished";
+    }, 4000), "the session instance finished when its shell ended");
+
+    // The command after the shell ends is admitted and settles through a
+    // re-established session: it is never queued into a finished instance.
+    InvocationRequest recovering;
+    recovering.operation = "bash.run";
+    recovering.arguments = argumentsWith({ { "command", Value::text("echo recovered") } });
+    recovering.correlationId = "tool-worker-death-2";
+    recovering.sessionId = sessionId;
+    recovering.emitter = &emitter;
+
+    require(capability.invoke(recovering, error).deferred,
+            "the command after the shell ended was admitted");
+
+    require(progressUntil(machines, [&emitter] {
+        return settledFor("tool-worker-death-2", emitter) > 0;
+    }, 8000), "the command after the shell ended settled rather than outstanding");
+
+    InvocationOutcome recovered = settledOutcomeFor("tool-worker-death-2", emitter);
+
+    require(recovered.succeeded, "the re-established session executed its command");
+
+    std::string output;
+    const Value* outputMember = recovered.result.member("output");
+
+    require(outputMember != nullptr && outputMember->asString(output),
+            "the re-established command reports its captured stdout");
+
+    require(output.find("recovered") != std::string::npos,
+            "the re-established command's actual output is reported");
+
+    require(capability.sessionCount() == 1,
+            "the session identity is one session, not a duplicate of a dead one");
 }
 
 int main(int argc, char** argv)
@@ -5208,6 +5939,14 @@ int main(int argc, char** argv)
         checkNowLiveOutputIncrements();
     else if (check == "bash-session-concurrency-bound")
         checkBashSessionConcurrencyBound();
+    else if (check == "native-file-search-presentation-modes")
+        checkSearchPresentationModes();
+    else if (check == "native-file-search-count-accounting")
+        checkSearchCountAccounting();
+    else if (check == "bash-native-search-preference-recognition")
+        checkBashNativeSearchPreferenceRecognition();
+    else if (check == "bash-session-shell-death-recovers")
+        checkBashSessionShellDeathRecovers();
     else
     {
         std::cout << "unknown check: " << check << '\n';

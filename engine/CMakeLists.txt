@@ -522,6 +522,8 @@ set(NATIVE_CAPABILITY_CHECKS
     native-file-search-aggregate-bound-and-continuation
     native-file-search-provider-representation
     native-file-search-universal-presentation
+    native-file-search-presentation-modes
+    native-file-search-count-accounting
     native-file-read-universal-presentation
     capability-file-namespace-catalog
     bash-policy-refusals
@@ -532,7 +534,9 @@ set(NATIVE_CAPABILITY_CHECKS
     bash-session-close-settles-queued
     model-catalog-policy-guidance
     bash-now-live-output-increments
-    bash-session-concurrency-bound)
+    bash-session-concurrency-bound
+    bash-session-shell-death-recovers
+    bash-native-search-preference-recognition)
 
 foreach(check IN LISTS NATIVE_CAPABILITY_CHECKS)
     add_test(NAME ${check} COMMAND engine_native_capabilities_test ${check})
@@ -784,6 +788,9 @@ set(AGENT_LOOP_CHECKS
     agent-loop-rejected-tool-corrective
     agent-loop-universal-result-presentation
     agent-loop-external-capability-presentation
+    agent-loop-bash-presentation-bounded
+    agent-loop-bash-retained-search
+    agent-loop-bash-retained-pagination
     agent-loop-recovery-pagination-settlement
     agent-loop-durable-withholding
     agent-loop-failed-reconstruction-block

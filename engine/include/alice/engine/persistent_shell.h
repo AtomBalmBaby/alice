@@ -46,13 +46,18 @@ struct ShellSessionSettings
     // Bounded increment of output read per pumping opportunity, per stream.
     std::size_t transferChunkBytes = 64u * 1024u;
 
-    // Bound on each stream's retained output per dispatch. Output beyond it
-    // is drained so the command is never obstructed, but it is not retained,
-    // and the outcome states the discarded byte count truthfully. The
-    // durable retention bound is separate from any model-facing delivery
-    // limit: retrieval pages are bounded by the reading operation, not here.
+    // Bound on each stream's retained output per dispatch, applied
+    // independently to stdout and stderr. Output beyond it is drained so the
+    // command is never obstructed, but it is not retained, and the outcome
+    // states the discarded byte count truthfully: discarded bytes are not
+    // retained and are never claimed as retrievable. Zero states unbounded
+    // retention: every byte read is retained.
+    //
+    // This durable retention bound is a boundary of its own. The model-facing
+    // presentation bound is applied independently by the session worker, so
+    // increasing durable retention never increases the size of what reaches the
+    // inference context.
     std::size_t maximumOutputBytes = 1u * 1024u * 1024u;
-
     // The dispatch deadline, set per dispatch from the one authoritative
     // deadline policy. Zero removes it.
     std::chrono::milliseconds dispatchDeadline{ 0 };

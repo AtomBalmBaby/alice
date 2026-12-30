@@ -117,6 +117,12 @@ int main(int argc, char** argv)
         checkUniversalResultPresentation();
     else if (check == "agent-loop-external-capability-presentation")
         checkExternalCapabilityPresentation();
+    else if (check == "agent-loop-bash-presentation-bounded")
+        checkBashPresentationBounded();
+    else if (check == "agent-loop-bash-retained-pagination")
+        checkBashRetainedPagination();
+    else if (check == "agent-loop-bash-retained-search")
+        checkBashRetainedSearch();
     else if (check == "agent-loop-recovery-pagination-settlement")
         checkRecoveryPaginationDoesNotRedispatch();
     else if (check == "agent-loop-durable-withholding")

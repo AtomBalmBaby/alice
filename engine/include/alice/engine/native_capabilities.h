@@ -60,6 +60,7 @@
 #include "alice/engine/state_machine.h"
 #include "alice/engine/state_machine_list.h"
 #include "alice/engine/tool_workers.h"
+#include "alice/engine/native_capability_support.h"
 
 namespace alice::engine::capabilities
 {
@@ -348,6 +349,18 @@ private:
 // The capability identity. Hierarchical, not a flat function name.
 constexpr const char* bashNamespace = "bash";
 
+// The committed evidence of one execution, read by its identity through the
+// existing persistence boundary: the separately retained stdout and stderr and
+// their truthful discarded counts. Discarded bytes are not retained and are
+// never reported as retrievable.
+struct CommittedExecutionEvidence
+{
+    std::string stdoutData;
+    std::string stderrData;
+    std::uint64_t stdoutDiscarded = 0;
+    std::uint64_t stderrDiscarded = 0;
+};
+
 // Explicit resource boundaries of the managed bash execution.
 struct NativeBashSettings
 {
@@ -355,11 +368,32 @@ struct NativeBashSettings
     std::size_t transferChunkBytes = 64u * 1024u;
 
     // Bound on each stream's retained output per command: the durable output
-    // retention bound. Output beyond it is drained so the command is never
-    // obstructed, and its discarded byte count is reported truthfully. It is
-    // separate from any model-facing delivery limit: retrieval pages carry
-    // their own bounded page size.
+    // retention bound, applied independently to stdout and stderr. Output beyond
+    // it is drained so the command is never obstructed, and its discarded byte
+    // count is reported truthfully: discarded bytes are not retained and are
+    // never claimed as retrievable. Zero states unbounded retention.
+    //
+    // It is separately configured from every model-facing delivery bound, so
+    // increasing durable retention never increases model-facing output.
     std::size_t maximumOutputBytes = 1u * 1024u * 1024u;
+
+    // The independently configurable model-facing presentation bound of one
+    // settled command (Mission 12). It is a delivery boundary of its own, separate
+    // from the durable retention bound above: increasing durable retention never
+    // increases what reaches the inference context, and preview omission is not
+    // durable deletion.
+    ::alice::engine::workers::BashPresentationSettings presentation;
+
+    // The model-facing page bound of the retained-output retrieval operations.
+    // It caps one retrieval page for reading and the presented text of one
+    // search, and reports when it did; it is separate from the durable retention
+    // bound and from the settled-command presentation bound.
+    std::size_t outputReadPageBytes = 64u * 1024u;
+
+    // The bounded number of matching lines the retained-output search presents.
+    // The search scans the whole retained stream and reports the truthful total,
+    // so a bounded page is never described as the total number of matches.
+    std::size_t outputSearchMatches = 1000u;
 
     // Bounded number of simultaneously held persistent bash sessions. A session
     // beyond it is refused explicitly rather than accommodated.
@@ -460,11 +494,11 @@ private:
                                            protocol::ProtocolError& error);
 
     // The evidence retrieval shared by the reading and searching operations:
-    // the committed stdout and stderr of one execution, by its identity. It
-    // never re-executes the command; a result that was never committed stays
-    // missing.
+    // the committed stdout and stderr of one execution, by its identity, with
+    // their truthful discarded counts. It never re-executes the command; a
+    // result that was never committed stays missing.
     bool retrieveCommittedStreams(const protocol::InvocationRequest& request,
-                                  std::string& stdoutData, std::string& stderrData,
+                                  CommittedExecutionEvidence& evidence,
                                   std::string& stream, protocol::ProtocolError& error);
 
     // Bounded synchronous observation of one submitted store operation on the
@@ -536,6 +570,51 @@ private:
 // command.
 // ---------------------------------------------------------------------------
 
+// The presentation modes of one native source search (Mission 12). All three are
+// served by the one authoritative native search implementation: no second search
+// engine, no parallel filesystem traversal and no separate counting engine exist.
+//
+//  - Detailed: the existing structured match presentation and metadata, with
+//    canonical path, line number, byte offset and byte length where available.
+//  - Compact: matching source lines presented efficiently as "<line>: <content>"
+//    grouped under their canonical file identities, with a truthful count
+//    summary. The preferred default for model-facing source searches.
+//  - Count: counts without returning every matching source line. Matching-line
+//    counts are distinguished from individual match occurrence counts, and
+//    complete versus incomplete search status is reported.
+enum class SearchPresentation
+{
+    Detailed,
+    Compact,
+    Count
+};
+
+// Resolve one declared presentation name. An unknown name is refused at the
+// boundary rather than accommodated with a guess.
+bool searchPresentationFromName(std::string_view name, SearchPresentation& output);
+
+// One structured match row: canonical file identity, line number, its byte
+// offsets in the scanned text and the matching content. Structured match
+// evidence stays queryable through WAS independently of the compact
+// presentation.
+struct SearchMatch
+{
+    std::string path;
+    long long line = 0;
+    std::size_t byteOffset = 0;
+    std::size_t byteLength = 0;
+    std::string content;
+};
+
+// Per-file count-mode accounting: a canonical file identity with its matching
+// line count and its individual occurrence count.
+struct FileMatchCount
+{
+    std::string path;
+    std::int64_t matchLines = 0;
+    std::int64_t occurrences = 0;
+};
+
 // Explicit resource boundaries of the native file-search capability.
 struct FileSearchSettings
 {
@@ -566,6 +645,12 @@ struct FileSearchSettings
     // the bound stops the search, reports truncation and leaves a
     // continuation cursor.
     std::size_t maximumResultBytes = 64u * 1024u;
+    // The default model-facing presentation mode for a source search (Mission
+    // 12), resolved from the engine-wide configuration file section. Compact is
+    // the preferred default for model-facing source searches: line-numbered
+    // content grouped under canonical file identities, rather than verbose
+    // structured framing. Detailed and Count remain available per invocation.
+    std::string defaultPresentation = "compact";
 
     bool validate(std::string& message) const;
 };
@@ -658,14 +743,20 @@ private:
     // Search one file's lines for matches, honouring case sensitivity and the
     // context-line count. Match content is appended to the accumulated result.
     void searchFile(const std::string& canonicalPath, long long afterLine);
-    void appendContext(const std::string& canonicalPath, const std::vector<std::string>& lines,
+    void appendContext(const std::string& canonicalPath, const SourceDocument& document,
                        long long firstLine, long long lastLine);
 
     // Present one match under the byte bounds, advancing the continuation
     // cursor. Returns false when the aggregate serialized bound stopped the
     // search at this position.
     bool presentMatch(const std::string& canonicalPath, long long lineNumber,
+                      std::size_t byteOffset, std::size_t byteLength,
                       const std::string& content);
+
+    // Count one matching line without constructing any match presentation: the
+    // genuine count-mode accounting. Count mode never builds a massive detailed
+    // presentation merely to count it.
+    void countLine(const std::string& canonicalPath, std::size_t occurrences);
 
     const StateMachineList& machines_;
     FileSearchSettings settings_;
@@ -688,6 +779,8 @@ private:
     std::string afterFile_;       // continuation cursor file: resume the search after it
     bool includeBinary_ = false;  // explicit operator control: search binary files too
     bool includeIgnored_ = false; // explicit operator control: search ignored files too
+    // The presentation mode actually used for this execution (Mission 12).
+    SearchPresentation presentationMode_ = SearchPresentation::Compact;
 
     std::regex expression_;       // compiled pattern when regex_
 
@@ -699,9 +792,17 @@ private:
     std::size_t resumeIndex_ = 0;
     long long resumeAfterLine_ = 0;
 
-    // Accumulated structured matches: canonical path, line number, content.
-    std::vector<std::pair<std::string, long long>> matchLines_;
-    std::vector<std::string> matchContents_;
+    // Accumulated structured matches: canonical path, line number, byte offsets
+    // in the scanned text and the matching content. Structured match evidence
+    // stays queryable through WAS independently of the compact presentation.
+    std::vector<SearchMatch> matches_;
+
+    // Count-mode accounting: genuine counts over the whole scanned set, never
+    // derived from a truncated presentation page.
+    std::int64_t totalMatchLines_ = 0;
+    std::int64_t totalOccurrences_ = 0;
+    std::int64_t scannedFiles_ = 0;
+    std::vector<FileMatchCount> fileCounts_;
 
     // Result bounding state, reported truthfully.
     bool truncated_ = false;             // a byte bound actually cut the result
