@@ -813,7 +813,6 @@ private:
 
 struct AgentFixture
 {
-    StateMachineList machines;
     ThreadedRegistry workers;
     // One outgoing inference queue per session, associated with that session's
     // agent loop and provider connection.
@@ -852,6 +851,13 @@ struct AgentFixture
     // Distinct observation identities so helper observations never consume
     // completions addressed to the engine's own state machines.
     std::uint64_t observationCounter_ = 0;
+    // Destruction order matters: members are destroyed in reverse declaration
+    // order. The state machine list holds the protocol sessions, whose
+    // destructors retire their remote registrations through the capability
+    // registry and detach through the protocol context. Those must therefore
+    // outlive the list, so the list is declared last and destroyed last —
+    // after every registry, context and capability it references.
+    StateMachineList machines;
 
     // The session's outgoing inference queue, established with that session's
     // agent loop and provider connection (Mission 11.1, §6).

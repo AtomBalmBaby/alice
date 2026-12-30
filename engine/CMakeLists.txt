@@ -134,10 +134,16 @@ add_library(alice_engine_core
     src/persistent_shell.cpp
     src/execution_deadlines.cpp
     src/execution_monitor.cpp
+    src/native_capability_support.cpp
+    src/native_bash_capability.cpp
     src/native_capabilities.cpp
+    src/git_status_capability.cpp
     src/capability_composition.cpp
+    src/native_file_manipulation_capability.cpp
     src/engine_settings.cpp
+    src/native_file_read_capability.cpp
     src/project_registry.cpp
+    src/native_file_search_capability.cpp
     src/sse_parser.cpp
     src/http_stream.cpp
     src/openai_compatible_provider.cpp
