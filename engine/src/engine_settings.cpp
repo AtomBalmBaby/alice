@@ -71,6 +71,11 @@ std::string defaultEngineConfigurationDocument()
         "      \"maximumLineSpan\": 20\n"
         "    }\n"
         "  },\n"
+        "  \"bash\": {\n"
+        "    \"nativePreference\": \"redirect\",\n"
+        "    \"nativeFileReadEnabled\": true,\n"
+        "    \"nativeFileSearchEnabled\": true\n"
+        "  },\n"
         "  \"session\": {\n"
         "    \"resumeOnEngineRestart\": false\n"
         "  },\n"
@@ -447,6 +452,20 @@ int resolveStartupConfiguration(const ProductionEnginePaths& paths,
                                                              output.readFragmentation, fragmentationMessage))
         {
             reject(output, "repetition.readFragmentation is invalid: " + fragmentationMessage
+                           + "; correct the file");
+            return 1;
+        }
+
+        // Resolve the engine-wide native-capability preference policy. A present value
+        // of the wrong kind, or a disposition outside the documented set, is reported,
+        // never silently defaulted over.
+        std::string preferenceMessage;
+
+        if (!output.nativePreference.loadFromConfiguration(output.engineConfiguration,
+                                                           output.nativePreference,
+                                                           preferenceMessage))
+        {
+            reject(output, "bash.nativePreference is invalid: " + preferenceMessage
                            + "; correct the file");
             return 1;
         }

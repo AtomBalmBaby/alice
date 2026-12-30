@@ -50,6 +50,7 @@
 
 #include "production_startup.h"
 #include "alice/engine/configuration.h"
+#include "alice/engine/command_policy.h"
 
 namespace alice::engine
 {
@@ -229,6 +230,13 @@ struct StartupConfiguration
     // defaults (enabled, 3 calls, 20-line span) stand when the settings are
     // absent, preserving existing behaviour.
     ReadFragmentationPolicy readFragmentation;
+
+    // The engine-wide native-capability preference policy resolved from the
+    // engine-wide configuration's "bash" section (Mission 11). Bash is the universal
+    // fallback for operations the enabled native capabilities do not adequately
+    // serve. The compiled default (Redirect) stands when the settings are absent, so
+    // an existing operator configuration is preserved and never overwritten.
+    policy::NativePreferencePolicy nativePreference;
 
     SessionRestorationPolicy sessionRestoration;
 

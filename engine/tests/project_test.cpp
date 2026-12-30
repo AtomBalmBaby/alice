@@ -728,6 +728,86 @@ void checkReadFragmentationConfiguration()
             "the out-of-bound rejection carries an actionable diagnostic");
 }
 
+// Mission 11 Stage 4: the engine-wide native-capability preference policy. The
+// compiled default disposition is Redirect for clearly equivalent source-inspection
+// operations; an operator's configured disposition is preserved; an unknown
+// disposition or a value of the wrong kind is reported, never silently defaulted
+// over; the operator's file is never overwritten by the default document.
+void checkNativePreferenceConfiguration()
+{
+    std::cout << "project-config-native-preference\n";
+
+    HomeFixture home("native-preference");
+
+    std::filesystem::create_directories(home.root + "/.alice");
+
+    ProductionEnginePaths paths;
+    StartupConfiguration startup;
+
+    // Absent settings: the compiled default disposition stands.
+    require(establishEngineConfiguration(paths, startup) == 0,
+            "startup establishes the engine-wide configuration");
+    require(startup.nativePreference.modeName() == "redirect",
+            "the compiled default native-capability disposition is Redirect");
+    require(startup.nativePreference.fileReadEnabled && startup.nativePreference.fileSearchEnabled,
+            "the enabled native reading and searching capabilities are the defaults");
+
+    require(std::filesystem::exists(startup.engineConfigurationPath),
+            "the engine-wide configuration file was created when absent");
+    require(readFile(startup.engineConfigurationPath).find("nativePreference") != std::string::npos,
+            "the default document carries the native-capability preference settings");
+
+    // An operator's configured disposition and capability availability are preserved.
+    const std::string configuration =
+        "{\n"
+        "  \"bash\": {\n"
+        "    \"nativePreference\": \"advisory\",\n"
+        "    \"nativeFileReadEnabled\": false,\n"
+        "    \"nativeFileSearchEnabled\": true\n"
+        "  }\n"
+        "}\n";
+
+    require(writeFile(home.root + "/.alice/alice.json", configuration),
+            "the operator's engine-wide configuration file was written");
+
+    StartupConfiguration configured;
+
+    require(establishEngineConfiguration(paths, configured) == 0,
+            "the operator's engine-wide configuration resolves");
+    require(configured.nativePreference.modeName() == "advisory",
+            "the operator's configured disposition is preserved");
+    require(!configured.nativePreference.fileReadEnabled,
+            "the operator's disabled native reading capability is preserved");
+    require(configured.nativePreference.fileSearchEnabled,
+            "the operator's enabled native searching capability is preserved");
+    require(readFile(home.root + "/.alice/alice.json") == configuration,
+            "the operator's engine-wide configuration is preserved unchanged");
+
+    // A disposition outside the documented set is reported, never accommodated.
+    require(writeFile(home.root + "/.alice/alice.json",
+                        "{ \"bash\": { \"nativePreference\": \"always\" } }"),
+            "the unknown disposition was written");
+
+    StartupConfiguration unknown;
+
+    require(establishEngineConfiguration(paths, unknown) == 1,
+            "an unknown native-capability disposition is rejected");
+    require(!unknown.diagnostics.empty(),
+            "the rejection carries an actionable diagnostic");
+
+    // A value of the wrong kind is reported, never coerced.
+    require(writeFile(home.root + "/.alice/alice.json",
+                        "{ \"bash\": { \"nativeFileReadEnabled\": \"yes\" } }"),
+            "the wrong-typed capability value was written");
+
+    StartupConfiguration wrongType;
+
+    require(establishEngineConfiguration(paths, wrongType) == 1,
+            "a wrong-typed native-capability value is rejected");
+    require(!wrongType.diagnostics.empty(),
+            "the wrong-typed rejection carries an actionable diagnostic");
+}
+
 // ---------------------------------------------------------------------------
 // 4. Explicitly isolated engine storage.
 // ---------------------------------------------------------------------------
@@ -1490,6 +1570,8 @@ int main(int argc, char** argv)
         checkConfigInvalidRejection();
     else if (check == "project-config-read-fragmentation")
         checkReadFragmentationConfiguration();
+    else if (check == "project-config-native-preference")
+        checkNativePreferenceConfiguration();
     else if (check == "project-storage-isolation")
         checkStorageIsolation();
     else if (check == "project-register-two-worktrees")

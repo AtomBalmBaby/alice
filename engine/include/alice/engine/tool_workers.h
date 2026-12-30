@@ -255,6 +255,12 @@ struct BashWorkItem
     // Explicit session working-directory control for this command. Empty
     // leaves the session's working directory as it stands.
     std::string cwdOverride;
+
+    // The corrective native-capability guidance of the Advisory disposition (Mission
+    // 11). Empty in every other disposition. It accompanies the command's real
+    // output through the model-facing presentation; the command itself is never
+    // rewritten, substituted or refused by it.
+    std::string nativePreferenceGuidance;
 };
 
 // Implementation-specific states of one persistent Bash session worker.

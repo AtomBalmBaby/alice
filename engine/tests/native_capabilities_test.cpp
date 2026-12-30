@@ -4035,6 +4035,168 @@ void checkBashPolicyRefusals()
     require(capability.refusedExecutionCount() == 2, "the two refusals are accounted");
 }
 
+// Mission 11 Stage 4: the operator-configurable native-capability preference policy.
+// Bash is the universal fallback for operations the enabled native capabilities do
+// not adequately serve, and it is never the default mechanism for ordinary file
+// inspection. Equivalent source reads receive one disposition regardless of the
+// target filename; quoted and escaped arguments are read as shell syntax, so a
+// quoted pipe is not a pipeline while an actual pipeline stays refused; a native
+// capability that is not enabled is never offered; a legitimate shell-only operation
+// stays usable in every disposition; and a redirect refusal executes nothing.
+void checkBashNativePreferencePolicy()
+{
+    std::cout << "bash-native-preference-policy\n";
+
+    const policy::NativePreferencePolicy redirect;   // the compiled default
+
+    require(redirect.modeName() == "redirect", "the compiled default disposition is Redirect");
+
+    // One disposition regardless of the target filename: a single-line read and a
+    // multi-line read of two different files are equally unambiguous equivalents.
+    const policy::CommandDecision cmakeRead =
+        policy::evaluateCommand("sed -n '41p' engine/CMakeLists.txt", redirect);
+    const policy::CommandDecision testRead =
+        policy::evaluateCommand("sed -n '41p' engine/tests/native_capabilities_test.cpp", redirect);
+    const policy::CommandDecision rangedRead =
+        policy::evaluateCommand("sed -n '40,62p' engine/CMakeLists.txt", redirect);
+
+    require(!cmakeRead.allowed && !testRead.allowed && !rangedRead.allowed,
+            "equivalent sed source reads are refused consistently regardless of the target"
+            " filename");
+    require(cmakeRead.operation == "file.read" && testRead.operation == "file.read",
+            "the refusal names the registered file.read capability");
+    require(cmakeRead.arguments.member("start_line") != nullptr &&
+            cmakeRead.arguments.member("end_line") != nullptr,
+            "a single-line source read carries both of its range bounds");
+    require(rangedRead.arguments.member("start_line") != nullptr &&
+            rangedRead.arguments.member("end_line") != nullptr,
+            "a multi-line source read carries its actually requested range");
+
+    // A quoted regular-expression alternative is one literal character, not a shell
+    // pipeline: crude character or substring matching would refuse it wrongly.
+    const policy::CommandDecision quotedSearch =
+        policy::evaluateCommand("grep \"TODO|FIXME\" engine/src", redirect);
+
+    require(!quotedSearch.allowed && quotedSearch.operation == "file.search",
+            "a quoted regular-expression alternative is not a pipeline");
+    require(quotedSearch.arguments.member("pattern") != nullptr &&
+            quotedSearch.arguments.member("path") != nullptr,
+            "the search refusal carries its usable arguments");
+
+    // An actual pipeline remains refused under every configured disposition.
+    require(!policy::evaluateCommand("grep TODO engine/src | grep -v TODO", redirect).allowed,
+            "an actual pipeline remains refused under Redirect");
+
+    policy::NativePreferencePolicy off;
+    off.mode = policy::NativePreferenceMode::Off;
+
+    require(off.modeName() == "off", "the Off disposition is reported");
+    require(!policy::evaluateCommand("grep TODO engine/src | grep -v TODO", off).allowed,
+            "an actual pipeline remains refused under Off");
+    require(policy::evaluateCommand("sed -n '41p' engine/CMakeLists.txt", off).allowed,
+            "the Off disposition admits the equivalent command with no intervention");
+
+    policy::NativePreferencePolicy advisory;
+    advisory.mode = policy::NativePreferenceMode::Advisory;
+
+    require(advisory.modeName() == "advisory", "the Advisory disposition is reported");
+
+    const policy::CommandDecision advised =
+        policy::evaluateCommand("sed -n '41p' engine/CMakeLists.txt", advisory);
+
+    require(advised.allowed, "the Advisory disposition admits the command for execution");
+    require(advised.operation == "file.read",
+            "the Advisory disposition still establishes the native equivalent");
+    require(advised.guidance.find("file.read") != std::string::npos,
+            "the Advisory guidance names the recommended enabled native capability");
+    require(advised.guidance.find("arguments") != std::string::npos,
+            "the Advisory guidance carries the equivalent arguments");
+
+    // A native capability that is not enabled is never offered as the alternative,
+    // so the command stays usable rather than being redirected to something absent.
+    policy::NativePreferencePolicy unavailable;
+    unavailable.mode = policy::NativePreferenceMode::Redirect;
+    unavailable.fileReadEnabled = false;
+
+    require(policy::evaluateCommand("sed -n '41p' engine/CMakeLists.txt", unavailable).allowed,
+            "an unavailable native reading capability is never claimed as equivalent");
+
+    // A legitimate shell-specific operation stays usable in every disposition, and no
+    // command is prohibited merely because its text names a native-equivalent utility.
+    require(policy::evaluateCommand("ls -l /tmp", redirect).allowed,
+            "a directory listing remains usable under Redirect");
+    require(policy::evaluateCommand("git status", off).allowed,
+            "a shell-only operation remains usable under Off");
+    require(policy::evaluateCommand("printf 'cat notes.txt'", redirect).allowed,
+            "a command whose text names a native-equivalent utility is not prohibited");
+
+    // Capability level: no command execution follows a redirect refusal.
+    StateMachineList machines;
+
+    NativeBashSettings settings;
+    settings.deadlinePolicy.defaultDeadline = std::chrono::milliseconds(5000);
+
+    NativeBashCapability capability(machines, settings);
+
+    CollectingEmitter emitter;
+    ProtocolError error;
+
+    InvocationRequest request;
+    request.operation = "bash.run";
+    request.arguments = argumentsWith(
+        { { "command", Value::text("sed -n '41p' engine/CMakeLists.txt") } });
+    request.correlationId = "verifier:" + std::to_string(++sequence);
+    request.emitter = &emitter;
+
+    InvocationOutcome outcome = capability.invoke(request, error);
+
+    require(!outcome.deferred && !outcome.succeeded,
+            "no command execution follows a redirect refusal");
+    require(!outcome.error.executed, "the refusal states that no command was executed");
+    require(outcome.error.message.find("file.read") != std::string::npos,
+            "the refusal names the recommended enabled native capability");
+    require(emitter.settled().empty(), "nothing settled for a command that never ran");
+    require(capability.refusedExecutionCount() == 1, "the redirect refusal is accounted");
+
+    // Capability level: the Advisory disposition executes the command and its
+    // corrective guidance reaches the model-facing presentation alongside the real
+    // output. Nothing is translated or substituted.
+    NativeBashSettings advisorySettings;
+    advisorySettings.deadlinePolicy.defaultDeadline = std::chrono::milliseconds(5000);
+    advisorySettings.nativePreference = advisory;
+
+    StateMachineList advisoryMachines;
+    NativeBashCapability advisoryCapability(advisoryMachines, advisorySettings);
+
+    CollectingEmitter advisoryEmitter;
+    ProtocolError advisoryError;
+
+    InvocationRequest advisoryRequest;
+    advisoryRequest.operation = "bash.run";
+    advisoryRequest.arguments = argumentsWith(
+        { { "command", Value::text("sed -n '41p' nonexistent-alice-native-probe.txt") } });
+    advisoryRequest.correlationId = "verifier:" + std::to_string(++sequence);
+    advisoryRequest.emitter = &advisoryEmitter;
+
+    InvocationOutcome advisoryOutcome = advisoryCapability.invoke(advisoryRequest, advisoryError);
+
+    require(advisoryOutcome.deferred, "the Advisory disposition admitted the command");
+
+    require(progressUntil(advisoryMachines, [&advisoryEmitter, &advisoryRequest] {
+                return settledFor(advisoryRequest.correlationId, advisoryEmitter) > 0;
+            }, 10000),
+            "the Advisory command was actually executed and settled");
+
+    const InvocationOutcome settled =
+        settledOutcomeFor(advisoryRequest.correlationId, advisoryEmitter);
+
+    require(settled.succeeded, "the executed command settled as a real execution");
+    require(settled.presentation.find("file.read") != std::string::npos,
+            "the corrective native-capability guidance reaches the model-facing result");
+    require(advisoryCapability.refusedExecutionCount() == 0,
+            "the Advisory disposition refused nothing");
+}
+
 // Mission 7, Stage 2: the genuine persistent shell session. Working directory,
 // environment and shell state persist between invocations; stdout and stderr
 // are captured independently; the actual exit status is reported; and no
@@ -5030,6 +5192,8 @@ int main(int argc, char** argv)
         checkFileNamespaceCatalog();
     else if (check == "bash-policy-refusals")
         checkBashPolicyRefusals();
+    else if (check == "bash-native-preference-policy")
+        checkBashNativePreferencePolicy();
     else if (check == "bash-session-persistent-state")
         checkBashSessionPersistentState();
     else if (check == "bash-session-concurrent-independent")

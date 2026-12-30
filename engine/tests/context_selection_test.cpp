@@ -686,6 +686,103 @@ void checkRepresentativeFragmentedReadEvidence()
             "is double-counted");
 }
 
+// Mission 11 delivery continuity: incremental maintenance never excludes an eligible
+// undelivered tool result because its content repeats another result. build() applies
+// the same essential protection to a required delivery pair, so extending must apply
+// it too: dropping the result would orphan the pair, turn it into a missing required
+// delivery and force a wholesale reconstruction whose rendering diverges from the
+// transmitted prefix. Ordinary incremental extension delivers it instead.
+void checkRequiredResultNeverExcludedAsRedundant()
+{
+    std::cout << "selection-required-result-never-excluded-as-redundant\n";
+
+    const ContextBuildResult initial = ContextBuilder::build(
+        sessionId, fragmentedReadEvidence(), {}, {}, defaultPolicy(),
+        generousBudget(), false, std::string(), {});
+
+    require(initial.succeeded, "the active projection is established");
+
+    std::string retainedContent;
+
+    for (const ContextItem& item : initial.context.items())
+        if (item.kind == recordToolResult)
+        {
+            retainedContent = item.content;
+            break;
+        }
+
+    require(!retainedContent.empty(),
+            "the active projection retains a tool result whose content is repeated");
+
+    // A newly settled pair whose result content exactly repeats the retained one,
+    // named by the authoritative delivery obligation.
+    std::vector<SessionRecord> appended;
+    appended.push_back(readInvocation(30, "engine/tests/agent_loop_test.cpp", 1, 60));
+    appended.push_back(readResult(31, "invocation-30", "engine/tests/agent_loop_test.cpp",
+                                1, 60, "hash-A", retainedContent));
+
+    const std::unordered_set<std::string> requiredDelivery{ "invocation-30" };
+
+    const ContextBuildResult extended = ContextBuilder::extend(
+        sessionId, initial.context, appended, generousBudget(), requiredDelivery,
+        defaultPolicy());
+
+    require(extended.succeeded, "incremental maintenance succeeds while carrying the obligation");
+
+    bool resultRetained = false;
+    bool invocationRetained = false;
+    bool obligationExcluded = false;
+
+    for (const ContextItem& item : extended.context.items())
+    {
+        if (item.recordId == "result-31")
+            resultRetained = true;
+
+        if (item.recordId == "invocation-30")
+            invocationRetained = true;
+    }
+
+    for (const ContextItem& item : extended.context.excluded())
+        if (item.recordId == "result-31" || item.recordId == "invocation-30")
+            obligationExcluded = true;
+
+    require(resultRetained,
+            "an eligible undelivered result is retained even though its content repeats a"
+            " retained result");
+    require(invocationRetained,
+            "its canonical invocation is retained with it, so the correlation stays intact");
+    require(!obligationExcluded,
+            "the delivery obligation is never excluded, so no reconstruction is required to"
+            " deliver it");
+
+    // The previously transmitted prefix and its lineage are unchanged: ordinary
+    // extension delivered the obligation with no candidate reconstruction or promotion.
+    bool prefixPreserved =
+        initial.context.items().size() <= extended.context.items().size();
+
+    for (std::size_t index = 0;
+         prefixPreserved && index < initial.context.items().size(); ++index)
+        if (extended.context.items()[index].recordId != initial.context.items()[index].recordId)
+            prefixPreserved = false;
+    require(prefixPreserved, "the previously transmitted prefix is preserved");
+    require(extended.context.lineage() == initial.context.lineage(),
+            "the lineage is unchanged, so no reconstructed context replaced the active one");
+
+    // Without the delivery obligation the same duplicate is still excluded: the
+    // redundancy strategy is preserved for information carrying no obligation.
+    const ContextBuildResult unconstrained = ContextBuilder::extend(
+        sessionId, initial.context, appended, generousBudget(), {}, defaultPolicy());
+
+    bool duplicateExcluded = false;
+
+    for (const ContextItem& item : unconstrained.context.excluded())
+        if (item.exclusionCategory == "redundant_tool_result")
+            duplicateExcluded = true;
+
+    require(unconstrained.succeeded && duplicateExcluded,
+            "a duplicate result carrying no delivery obligation is still excluded as redundant");
+}
+
 }
 
 int main(int argc, char** argv)
@@ -710,6 +807,8 @@ int main(int argc, char** argv)
         checkIncrementalMaintenanceAppliesExclusions();
     else if (check == "live-evidence-fragmented-read-accounting")
         checkRepresentativeFragmentedReadEvidence();
+    else if (check == "selection-required-result-never-excluded-as-redundant")
+        checkRequiredResultNeverExcludedAsRedundant();
     else
     {
         std::cerr << "unknown check: " << check << '\n';

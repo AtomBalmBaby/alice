@@ -9,6 +9,7 @@
 
 #include "alice/engine/tool_repetition.h"
 #include "alice/engine/json.h"
+#include "alice/engine/command_policy.h"
 
 #include <algorithm>
 #include <chrono>
@@ -273,6 +274,63 @@ bool requestedRangeFromNode(const json::Node& node, std::int64_t& startLine, std
     return true;
 }
 
+// The source acquisition one committed invocation establishes, whichever tool
+// performed it: a native file read carries its own path and range arguments; a
+// managed Bash command that is an unambiguous single-source read establishes the
+// acquisition its own command names, recognized through the one authoritative
+// command classifier. The canonical source identity and the actually requested
+// range are the same quantities either way, so the fragmented-source-read detection
+// recognises the activity regardless of the tool used to perform it. Absence stays
+// absence: an invocation that establishes no source acquisition reports none.
+bool sourceAcquisitionOf(const std::string& operation, const std::string& argumentsJson,
+                         std::string& path, std::int64_t& startLine, std::int64_t& endLine)
+{
+    json::Document document;
+    std::string message;
+
+    if (!json::Document::parse(argumentsJson, document, message))
+        return false;
+
+    if (operation == "file.read")
+    {
+        path = canonicalPathFromNode(document.root());
+
+        if (path.empty())
+            return false;
+
+        return requestedRangeFromNode(document.root(), startLine, endLine);
+    }
+
+    if (operation.rfind("bash.", 0) == 0)
+    {
+        if (document.root().type() != json::Type::Object)
+            return false;
+
+        const json::Node* command = document.root().member("command");
+
+        if (command == nullptr || !command->isString())
+            return false;
+
+        std::string text;
+
+        if (!command->asString(text, message))
+            return false;
+
+        const policy::SourceAcquisition acquisition = policy::recognizeSourceAcquisition(text);
+
+        if (!acquisition.established || acquisition.path.empty())
+            return false;
+
+        path = std::filesystem::path(acquisition.path).lexically_normal().string();
+        startLine = acquisition.startLine;
+        endLine = acquisition.endLine;
+
+        return true;
+    }
+
+    return false;
+}
+
 }
 
 ToolRepetitionGuard::ToolRepetitionGuard(commander::MissionCommanderRegistry* commanders)
@@ -451,40 +509,32 @@ ReadFragmentationDecision ToolRepetitionGuard::decideReadFragmentation(
     if (!policy.enabled)
         return decision;
 
-    // Only the file-reading operation is examined. A proposal against any other
-    // operation never triggers read-fragmentation detection.
-    if (operation != "file.read")
-        return decision;
+    // The acquisition is recognized whichever tool performed it: a native file read,
+    // or a managed Bash command that is an unambiguous single-source read. A proposal
+    // that establishes no source acquisition never triggers detection.
+    std::string proposedPath;
+    std::int64_t proposalStart = 1;
+    std::int64_t proposalEnd = -1;
 
-    const std::string proposedPath = canonicalReadPath(arguments);
+    if (!sourceAcquisitionOf(operation, arguments.serialize(), proposedPath,
+                            proposalStart, proposalEnd))
+        return decision;
 
     if (proposedPath.empty())
         return decision;
 
-    // The proposal's own requested range. A read that requests no end line reads
-    // to the end of the file and makes the combined span unbounded, so it never
+    // The proposal's own requested range. An acquisition that requests no end line
+    // reaches the end of the file and makes the combined span unbounded, so it never
     // triggers; absence stays absence and is never invented.
-    json::Document proposalDocument;
-    std::string proposalMessage;
-
-    if (!json::Document::parse(arguments.serialize(), proposalDocument, proposalMessage) ||
-        proposalDocument.root().type() != json::Type::Object)
-        return decision;
-
-    std::int64_t proposalStart = 1;
-    std::int64_t proposalEnd = -1;
-
-    if (!requestedRangeFromNode(proposalDocument.root(), proposalStart, proposalEnd))
-        return decision;
-
     if (proposalEnd < 1)
         return decision;
 
-    // The run is the proposal plus the preceding consecutive file.read
-    // executions against the same canonical file, examined newest first within
-    // the retrieved window. A non-file.read execution, a different file, or an
-    // unparseable argument text interrupts the run: consecutive means no
-    // interruption.
+    // The run is the proposal plus the preceding consecutive source acquisitions
+    // against the same canonical file, examined newest first within the retrieved
+    // window. The tool that performed an acquisition does not matter: a native
+    // file.read and a recognized Bash source read participate in the same detection.
+    // An execution that establishes no source acquisition, a different file, or an
+    // unbounded range interrupts the run: consecutive means no interruption.
     std::int64_t lowestStart = proposalStart;
     std::int64_t highestEnd = proposalEnd;
 
@@ -494,25 +544,18 @@ ReadFragmentationDecision ToolRepetitionGuard::decideReadFragmentation(
     {
         const session::RecentExecution& execution = recent[index - 1];
 
-        if (execution.operation != "file.read")
-            break;
+        std::string executionPath;
+        std::int64_t start = 1;
+        std::int64_t end = -1;
 
-        const std::string executionPath = canonicalReadPathJson(execution.arguments);
+        if (!sourceAcquisitionOf(execution.operation, execution.arguments,
+                                executionPath, start, end))
+            break;
 
         if (executionPath != proposedPath)
             break;
 
-        json::Document document;
-        std::string message;
-
-        if (!json::Document::parse(execution.arguments, document, message) ||
-            document.root().type() != json::Type::Object)
-            break;
-
-        std::int64_t start = 1;
-        std::int64_t end = -1;
-
-        if (!requestedRangeFromNode(document.root(), start, end) || end < 1)
+        if (end < 1)
             break;
 
         run.push_back(&execution);
@@ -549,8 +592,9 @@ ReadFragmentationDecision ToolRepetitionGuard::decideReadFragmentation(
         decision.precedingSeqs.push_back((*it)->seq);
     }
 
-    decision.reason = "consecutive file.read invocations against the same file "
-                      "span only a few lines; read more lines per call";
+    decision.reason = "consecutive source acquisitions against the same file span"
+                      " only a few lines; acquire a coherent source region in one"
+                      " invocation rather than repeatedly reading small ranges";
 
     return decision;
 }

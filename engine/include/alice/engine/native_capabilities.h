@@ -51,6 +51,7 @@
 #include <memory>
 #include <mutex>
 #include "alice/engine/project_registry.h"
+#include "alice/engine/command_policy.h"
 #include "alice/engine/protocol.h"
 #include "alice/engine/protocol_capabilities.h"
 #include "alice/engine/execution_deadlines.h"
@@ -399,6 +400,15 @@ struct NativeBashSettings
     // resolver leaves retrieval reported by its absence.
     std::function<std::shared_ptr<session::SessionStore>(const std::string& sessionId)>
         storeResolver;
+
+    // The operator-configurable native-capability preference policy applied before
+    // any command is admitted (Mission 11). Bash is the universal fallback for
+    // operations the enabled native capabilities do not adequately serve, and is
+    // never the default mechanism for ordinary file inspection and manipulation.
+    // The compiled default is Redirect for clearly equivalent source-inspection
+    // operations; a legitimate shell-specific operation stays available in every
+    // disposition.
+    ::alice::engine::policy::NativePreferencePolicy nativePreference;
 
     bool validate(std::string& message) const;
 };

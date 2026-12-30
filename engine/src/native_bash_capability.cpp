@@ -434,7 +434,7 @@ protocol::InvocationOutcome NativeBashCapability::runCommand(const protocol::Inv
     // never rewrites the command and never substitutes an operation. A refusal
     // names the restriction and, for a native equivalent, the registered
     // capability and its usable arguments.
-    const policy::CommandDecision decision = policy::evaluateCommand(command);
+    const policy::CommandDecision decision = policy::evaluateCommand(command, settings_.nativePreference);
 
     if (!decision.allowed)
     {
@@ -590,6 +590,10 @@ protocol::InvocationOutcome NativeBashCapability::runCommand(const protocol::Inv
     item.emitter = request.emitter;
     item.correlationId = request.correlationId;
     item.cwdOverride = cwdOverride;
+    // The corrective native-capability guidance of the Advisory disposition, when
+    // one was established: the command executes as requested and the guidance
+    // accompanies its real output. Nothing is translated or substituted.
+    item.nativePreferenceGuidance = decision.guidance;
 
     if (!session->submitWork(item))
     {

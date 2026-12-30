@@ -525,6 +525,7 @@ set(NATIVE_CAPABILITY_CHECKS
     native-file-read-universal-presentation
     capability-file-namespace-catalog
     bash-policy-refusals
+    bash-native-preference-policy
     bash-session-persistent-state
     bash-session-concurrent-independent
     bash-queued-command-cancel
@@ -890,6 +891,7 @@ set(SELECTION_CHECKS
     selection-historical-source-never-presented-as-current
     selection-per-strategy-savings-not-double-counted
     incremental-maintenance-applies-exclusions
+    selection-required-result-never-excluded-as-redundant
     live-evidence-fragmented-read-accounting)
 
 foreach(check IN LISTS SELECTION_CHECKS)
@@ -1083,7 +1085,8 @@ set(TOOL_REPETITION_CHECKS
     repetition-read-fragmentation-disabled
     repetition-read-fragmentation-thresholds
     repetition-read-fragmentation-ordinary-reads-unaffected
-    repetition-read-fragmentation-session-isolation)
+    repetition-read-fragmentation-session-isolation
+    repetition-read-fragmentation-bash-source)
 
 foreach(check IN LISTS TOOL_REPETITION_CHECKS)
     add_test(NAME ${check} COMMAND engine_tool_repetition_test ${check})
@@ -1154,6 +1157,7 @@ set(PROJECT_CHECKS
     project-config-invalid-rejection
     project-config-read-fragmentation
     project-storage-isolation
+    project-config-native-preference
     project-register-two-worktrees
     project-identity-persistence
     project-session-association-persistence

@@ -447,6 +447,12 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     // bounded, non-blocking increments keyed by invocation identity.
     bashSettings.nowTracker = &nowTracker;
 
+    // The operator-configurable native-capability preference policy resolved from the
+    // engine-wide configuration (Mission 11). It is applied before any command is
+    // admitted, so Bash stays the universal fallback rather than the default
+    // mechanism for ordinary file inspection.
+    bashSettings.nativePreference = startup.nativePreference;
+
     // Committed execution evidence retrieval resolves through the existing
     // readiness publication, exactly as the file capability's
     // stale-fingerprint recovery does. No second evidence database exists.

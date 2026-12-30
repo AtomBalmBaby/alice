@@ -231,18 +231,36 @@ bool parsePositiveInteger(const std::string& text, std::int64_t& value)
     return true;
 }
 
-// Parses a sed print-only range script: "a,bp" with both bounds present.
+// Parses a sed print-only script into its actually requested inclusive line
+// range: "Np" is one line and "N,Mp" is a range. Both bounds are positive integers
+// and the start does not exceed the end. Any other address form — a line address
+// expression, a substitution command, a flag — is not a plain read and is never
+// recognized.
 bool parsePrintRange(const std::string& script, std::int64_t& start, std::int64_t& end)
 {
-    const std::size_t comma = script.find(',');
-
-    if (comma == std::string::npos || script.empty() || script.back() != 'p')
+    if (script.empty() || script.back() != 'p')
         return false;
 
-    const std::string startText = script.substr(0, comma);
-    const std::string endText = script.substr(comma + 1, script.size() - comma - 2);
+    const std::string address = script.substr(0, script.size() - 1);
 
-    return parsePositiveInteger(startText, start) && parsePositiveInteger(endText, end);
+    if (address.empty())
+        return false;
+
+    const std::size_t comma = address.find(',');
+
+    if (comma == std::string::npos)
+    {
+        if (!parsePositiveInteger(address, start))
+            return false;
+
+        end = start;
+        return true;
+    }
+
+    if (!parsePositiveInteger(address.substr(0, comma), start))
+        return false;
+
+    return parsePositiveInteger(address.substr(comma + 1), end);
 }
 
 // The registered native capability addresses the classifier names. These are
@@ -274,12 +292,13 @@ protocol::Value nativeSearchArguments(const std::string& pattern, const std::str
     return arguments;
 }
 
-// A high-confidence native equivalence claim over one plain command segment.
-// Every argument must be a literal word — never a substitution — and the
-// argument shape must match the registered capability's usable arguments
-// exactly. Nothing outside these shapes is claimed equivalent.
-void claimNativeEquivalence(const std::vector<ShellToken>& segment,
-                            CommandDecision& decision)
+// The unambiguous single-source read one plain command segment establishes. Every
+// argument must be a literal word — never a substitution — and the argument shape
+// must match a recognized acquisition exactly. Nothing outside these shapes is
+// recognized, and no command is recognized merely because its text contains the
+// name of a native-equivalent utility. A range bound that could not be established
+// reliably stays zero: absence is never invented.
+void recognizeReadEquivalent(const std::vector<ShellToken>& segment, SourceAcquisition& acquisition)
 {
     if (segment.empty())
         return;
@@ -293,8 +312,8 @@ void claimNativeEquivalence(const std::vector<ShellToken>& segment,
 
     for (std::size_t i = 1; i < segment.size(); ++i)
     {
-        // A substitution is never a plain literal argument: the claim is not
-        // made over it.
+        // A substitution is never a plain literal argument: nothing is recognized
+        // over it.
         if (segment[i].kind != ShellToken::Kind::Word)
             return;
 
@@ -305,38 +324,40 @@ void claimNativeEquivalence(const std::vector<ShellToken>& segment,
 
     if (name == "cat" && arguments.size() == 1)
     {
-        decision.allowed = false;
-        decision.operation = nativeReadOperation;
-        decision.arguments = nativeReadArguments(arguments[0], 0, 0);
-        decision.reason = "reading a whole file is served by the registered "
-                          + std::string(nativeReadOperation) + " capability with arguments "
-                          + decision.arguments.serialize()
-                          + ". Native file reading is the preferred mechanism for source "
-                            "inspection. The command was not run.";
+        // The whole file: the requested range is unbounded.
+        acquisition.established = true;
+        acquisition.path = arguments[0];
+        acquisition.startLine = 1;
+        acquisition.endLine = 0;
         return;
     }
 
-    if ((name == "head" || name == "tail") && arguments.size() == 3 &&
-        arguments[0] == "-n")
+    if (name == "head" && arguments.size() == 3 && arguments[0] == "-n")
     {
         std::int64_t count = 0;
 
         if (!parsePositiveInteger(arguments[1], count) || count == 0)
             return;
 
-        decision.allowed = false;
-        decision.operation = nativeReadOperation;
+        acquisition.established = true;
+        acquisition.path = arguments[2];
+        acquisition.startLine = 1;
+        acquisition.endLine = count;
+        return;
+    }
 
-        if (name == "head")
-            decision.arguments = nativeReadArguments(arguments[2], 0, count);
-        else
-            decision.arguments = nativeReadArguments(arguments[2], count, 0);
+    if (name == "tail" && arguments.size() == 3 && arguments[0] == "-n")
+    {
+        std::int64_t count = 0;
 
-        decision.reason = "reading a file range is served by the registered "
-                          + std::string(nativeReadOperation) + " capability with arguments "
-                          + decision.arguments.serialize()
-                          + ". Native file reading is the preferred mechanism for source "
-                            "inspection. The command was not run.";
+        if (!parsePositiveInteger(arguments[1], count) || count == 0)
+            return;
+
+        // The last N lines are requested, but their absolute position depends on the
+        // file's length, which this command does not establish. The range stays
+        // unbounded rather than invented.
+        acquisition.established = true;
+        acquisition.path = arguments[2];
         return;
     }
 
@@ -348,36 +369,181 @@ void claimNativeEquivalence(const std::vector<ShellToken>& segment,
         if (!parsePrintRange(arguments[1], start, end) || start > end)
             return;
 
-        decision.allowed = false;
-        decision.operation = nativeReadOperation;
-        decision.arguments = nativeReadArguments(arguments[2], start, end);
-        decision.reason = "reading a file range is served by the registered "
-                          + std::string(nativeReadOperation) + " capability with arguments "
-                          + decision.arguments.serialize()
-                          + ". Native file reading is the preferred mechanism for source "
-                            "inspection. The command was not run.";
+        acquisition.established = true;
+        acquisition.path = arguments[2];
+        acquisition.startLine = start;
+        acquisition.endLine = end;
         return;
     }
+}
 
-    if ((name == "grep" || name == "rg") && arguments.size() == 2)
+// The registered native operation and its usable arguments one plain segment
+// establishes. A native operation that is not enabled is never claimed, so the
+// command stays usable rather than being redirected to a capability the engine
+// does not hold.
+struct NativeClaim
+{
+    bool claimed = false;
+    std::string operation;
+    protocol::Value arguments;
+};
+
+void claimNativeEquivalence(const std::vector<ShellToken>& segment,
+                           const NativePreferencePolicy& policy, NativeClaim& claim)
+{
+    if (segment.empty())
+        return;
+
+    const ShellToken& program = segment.front();
+
+    if (program.kind != ShellToken::Kind::Word)
+        return;
+
+    std::vector<std::string> arguments;
+
+    for (std::size_t i = 1; i < segment.size(); ++i)
+    {
+        if (segment[i].kind != ShellToken::Kind::Word)
+            return;
+
+        arguments.push_back(segment[i].text);
+    }
+
+    const std::string& name = program.text;
+
+    if (policy.fileReadEnabled)
+    {
+        if (name == "cat" && arguments.size() == 1)
+        {
+            claim.claimed = true;
+            claim.operation = nativeReadOperation;
+            claim.arguments = nativeReadArguments(arguments[0], 0, 0);
+            return;
+        }
+
+        if ((name == "head" || name == "tail") && arguments.size() == 3 &&
+            arguments[0] == "-n")
+        {
+            std::int64_t count = 0;
+
+            if (!parsePositiveInteger(arguments[1], count) || count == 0)
+                return;
+
+            claim.claimed = true;
+            claim.operation = nativeReadOperation;
+
+            if (name == "head")
+                claim.arguments = nativeReadArguments(arguments[2], 0, count);
+            else
+                claim.arguments = nativeReadArguments(arguments[2], count, 0);
+
+            return;
+        }
+
+        if (name == "sed" && arguments.size() == 3 && arguments[0] == "-n")
+        {
+            std::int64_t start = 0;
+            std::int64_t end = 0;
+
+            if (!parsePrintRange(arguments[1], start, end) || start > end)
+                return;
+
+            claim.claimed = true;
+            claim.operation = nativeReadOperation;
+            claim.arguments = nativeReadArguments(arguments[2], start, end);
+            return;
+        }
+    }
+
+    if ((name == "grep" || name == "rg") && arguments.size() == 2 && policy.fileSearchEnabled)
     {
         // Any flag-shaped argument is not a high-confidence plain search.
         for (const std::string& argument : arguments)
             if (!argument.empty() && argument.front() == '-')
                 return;
 
-        decision.allowed = false;
-        decision.operation = nativeSearchOperation;
-        decision.arguments = nativeSearchArguments(arguments[0], arguments[1]);
-        decision.reason = "source discovery is served by the registered "
-                          + std::string(nativeSearchOperation) + " capability with arguments "
-                          + decision.arguments.serialize()
-                          + ". Native file searching is the preferred mechanism for source "
-                            "discovery. The command was not run.";
-        return;
+        claim.claimed = true;
+        claim.operation = nativeSearchOperation;
+        claim.arguments = nativeSearchArguments(arguments[0], arguments[1]);
     }
 }
 
+}
+
+std::string NativePreferencePolicy::modeName() const
+{
+    switch (mode)
+    {
+        case NativePreferenceMode::Off:
+            return "off";
+        case NativePreferenceMode::Advisory:
+            return "advisory";
+        case NativePreferenceMode::Redirect:
+            return "redirect";
+    }
+
+    return "redirect";
+}
+
+bool NativePreferencePolicy::loadFromConfiguration(
+    const configuration::Configuration& configuration, NativePreferencePolicy& output,
+    std::string& message)
+{
+    message.clear();
+
+    output.mode = NativePreferenceMode::Redirect;
+    output.fileReadEnabled = true;
+    output.fileSearchEnabled = true;
+
+    std::string disposition;
+
+    if (!configuration.optionalString("bash.nativePreference", "redirect", disposition,
+                                     message))
+        return false;
+
+    if (disposition == "off")
+        output.mode = NativePreferenceMode::Off;
+    else if (disposition == "advisory")
+        output.mode = NativePreferenceMode::Advisory;
+    else if (disposition == "redirect")
+        output.mode = NativePreferenceMode::Redirect;
+    else
+    {
+        message = "bash.nativePreference must be one of off, advisory or redirect";
+        return false;
+    }
+
+    if (!configuration.optionalBoolean("bash.nativeFileReadEnabled", true,
+                                      output.fileReadEnabled, message))
+        return false;
+
+    if (!configuration.optionalBoolean("bash.nativeFileSearchEnabled", true,
+                                      output.fileSearchEnabled, message))
+        return false;
+
+    return true;
+}
+
+// The single-source acquisition one command establishes, recognized identically for
+// every configured disposition and for every target filename. Only one plain
+// command with no shell operator establishes one source acquisition: a pipeline,
+// a chain, a redirection or an unclassifiable command establishes none.
+SourceAcquisition recognizeSourceAcquisition(const std::string& command)
+{
+    SourceAcquisition acquisition;
+
+    const CommandAnalysis analysis = analyzeCommand(command);
+
+    if (!analysis.classified)
+        return acquisition;
+
+    for (const ShellToken& token : analysis.tokens)
+        if (token.kind == ShellToken::Kind::Operator)
+            return acquisition;
+
+    recognizeReadEquivalent(analysis.tokens, acquisition);
+
+    return acquisition;
 }
 
 CommandAnalysis analyzeCommand(const std::string& text)
@@ -620,7 +786,8 @@ CommandAnalysis analyzeCommand(const std::string& text)
     return analysis;
 }
 
-CommandDecision evaluateCommand(const std::string& command)
+CommandDecision evaluateCommand(const std::string& command,
+                               const NativePreferencePolicy& policy)
 {
     CommandDecision decision;
 
@@ -691,9 +858,11 @@ CommandDecision evaluateCommand(const std::string& command)
         return decision;
     }
 
-    // Native preference enforcement. A high-confidence equivalent over one
-    // plain segment is refused with the registered capability and its usable
-    // arguments; the command itself is never rewritten or substituted.
+    // Native capability preference. The equivalence claim is established over one
+    // plain command segment and the configured disposition decides what happens
+    // with it. Nothing is silently translated and executed as a different
+    // operation, and no repetition threshold precedes a redirect of an unambiguous
+    // native-equivalent operation.
     std::vector<ShellToken> segment;
 
     for (const ShellToken& token : analysis.tokens)
@@ -704,7 +873,38 @@ CommandDecision evaluateCommand(const std::string& command)
         segment.push_back(token);
     }
 
-    claimNativeEquivalence(segment, decision);
+    NativeClaim claim;
+
+    claimNativeEquivalence(segment, policy, claim);
+
+    if (!claim.claimed)
+        return decision;
+
+    decision.operation = claim.operation;
+    decision.arguments = claim.arguments;
+
+    const std::string mechanism = claim.operation == nativeReadOperation
+        ? "Native file reading is the preferred mechanism for source inspection."
+        : "Native file searching is the preferred mechanism for source discovery.";
+
+    if (policy.mode == NativePreferenceMode::Redirect)
+    {
+        decision.allowed = false;
+        decision.reason = "Native capability preference: this command is an unambiguous"
+            " equivalent of the registered " + claim.operation + " capability. No command"
+            " was executed. " + mechanism + " Use " + claim.operation + " with arguments "
+            + claim.arguments.serialize() + ".";
+        return decision;
+    }
+
+    if (policy.mode == NativePreferenceMode::Advisory)
+    {
+        decision.guidance = "Native capability preference: this command is an unambiguous"
+            " equivalent of the registered " + claim.operation + " capability. The command"
+            " was executed as requested; nothing was translated or substituted. "
+            + mechanism + " " + claim.operation + " with arguments "
+            + claim.arguments.serialize() + " is its native equivalent.";
+    }
 
     return decision;
 }

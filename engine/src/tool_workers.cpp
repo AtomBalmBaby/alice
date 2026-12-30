@@ -832,7 +832,8 @@ void BashSessionWorker::settleQueued(const std::string& reason, bool executed)
 // streams, the truthful retention state and the retained-output retrieval
 // identity. The authoritative structured result is never altered by it.
 std::string presentCommandOutcome(const ::alice::engine::execution::DispatchOutcome& outcome,
-                                  const std::string& executionId)
+                                   const std::string& executionId,
+                                   const std::string& nativePreferenceGuidance)
 {
     std::string presentation;
 
@@ -861,6 +862,12 @@ std::string presentCommandOutcome(const ::alice::engine::execution::DispatchOutc
     if (!executionId.empty())
         presentation += "\nRetained output retrieval: bash.execution.output.read with "
                         "executionId=" + executionId;
+
+    // The Advisory disposition's corrective native-capability guidance accompanies
+    // the real output. The command was executed as requested; nothing was
+    // translated or substituted, and the guidance never alters the structured result.
+    if (!nativePreferenceGuidance.empty())
+        presentation += "\n" + nativePreferenceGuidance;
 
     return presentation;
 }
@@ -1122,7 +1129,7 @@ void BashSessionWorker::execute()
                     }
 
                     settledOutcome.presentation =
-                        presentCommandOutcome(outcome, running);
+                        presentCommandOutcome(outcome, running, currentWork_.nativePreferenceGuidance);
 
                     break;
                 }

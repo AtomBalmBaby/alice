@@ -306,17 +306,40 @@ void checkProtectedCandidateRecoversPendingDelivery()
 
     fixture.makeConnection(sessionId);
     std::shared_ptr<AgentLoop> loop = fixture.makeLoop(sessionId);
-    require(fixture.drive([&] {
+    const bool delivered = fixture.drive([&] {
                 return server.connectionsHandled() >= 1 &&
                        fixture.deliveredCount(sessionId) >= 1 &&
                        !server.requestBodies().empty();
-            }, 60000),
-            "the protected candidate delivered the previously excluded result");
+            }, 60000);
 
+    // A failed prerequisite is reported as a meaningful diagnostic rather than as
+    // undefined behaviour: the actual delivery state is stated before the
+    // requirement is evaluated, and the request-body inspection is guarded so an
+    // unarranged request never reaches an unguarded container access.
+    if (!delivered)
+    {
+        const AgentStatus status = loop->status();
+
+        std::cout << "  no provider-bound request was arranged:"
+                  << " blockingReason=" << (status.blockingReason.empty() ? "<none>" : status.blockingReason)
+                  << "; contextFailure=" << (status.blockingContextFailure.empty() ? "<none>" : status.blockingContextFailure)
+                  << "; observedSeq=" << status.observedSeq
+                  << "; coveredSeq=" << status.coveredSeq
+                  << "; activeRevision=" << status.activeContextRevision
+                  << "; outstandingRequest=" << (status.outstandingRequestId.empty() ? "<none>" : status.outstandingRequestId)
+                  << "; constructions=" << fixture.contextManager->constructionCount();
+        std::cout << std::endl;
+    }
+
+    require(delivered, "the protected candidate delivered the previously excluded result");
     require(!server.requestBodies().empty(), "the recovered request body exists");
-    const std::vector<Value> messages = requestMessages(server.requestBodies().front());
-    require(hasToolResult(messages, "call-pending"),
-            "the protected projection retained the canonical tool result relationship");
+
+    if (!server.requestBodies().empty())
+    {
+        const std::vector<Value> messages = requestMessages(server.requestBodies().front());
+        require(hasToolResult(messages, "call-pending"),
+                "the protected projection retained the canonical tool result relationship");
+    }
     require(fixture.drive([&] {
                 return loop->status().pendingResultIds.empty();
             }, 30000),

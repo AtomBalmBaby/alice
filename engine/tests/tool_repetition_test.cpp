@@ -356,6 +356,142 @@ void checkReadFragmentationOverlapping()
     require(decision.lineSpan == 8, "the combined inclusive span is eight lines (1 to 8)");
 }
 
+// One committed managed Bash execution whose command is an unambiguous single-source
+// read, exactly as the bounded retrieval returns it: the effective operation and the
+// committed argument text carrying the command.
+RecentExecution bashReadExecution(const std::string& invocationId, std::int64_t seq,
+                                 const std::string& path, std::int64_t startLine,
+                                 std::int64_t endLine)
+{
+    RecentExecution execution;
+    execution.invocationId = invocationId;
+    execution.seq = seq;
+    execution.operation = "bash.run";
+    execution.status = "succeeded";
+    execution.content = "source content";
+    execution.resultId = invocationId + ":result";
+
+    Value arguments = Value::object();
+    arguments.setMember("command", Value::text("sed -n '" + std::to_string(startLine) +
+                                              "," + std::to_string(endLine) + "p' " + path));
+    execution.arguments = arguments.serialize();
+
+    return execution;
+}
+
+Value bashCommandArguments(const std::string& command)
+{
+    Value arguments = Value::object();
+    arguments.setMember("command", Value::text(command));
+    return arguments;
+}
+
+// Mission 11 Stage 4: recognized single-line and narrow-range Bash source
+// acquisitions participate in the same fragmented-source-read detection as native
+// file reads. The canonical source identity and the actually requested ranges
+// decide, regardless of the tool used; no separate repetition guard exists.
+void checkReadFragmentationBashSource()
+{
+    std::cout << "repetition-read-fragmentation-bash-source\n";
+
+    const std::string path = "/tmp/alice-note.txt";
+    const ReadFragmentationPolicy policy = defaultFragmentationPolicy();
+
+    // Three consecutive recognized Bash source reads (1-3, 4-6, then the proposal
+    // 7-9) against one file trigger: the run holds three calls and the combined
+    // inclusive span is nine lines.
+    std::vector<RecentExecution> bashWindow = {
+        bashReadExecution("bash-inv-1", 1, path, 1, 3),
+        bashReadExecution("bash-inv-2", 2, path, 4, 6)
+    };
+
+    const ReadFragmentationDecision bashRun = ToolRepetitionGuard::decideReadFragmentation(
+        "bash.run", bashCommandArguments("sed -n '7,9p' " + path), bashWindow, policy);
+
+    require(bashRun.detected, "three consecutive Bash source reads trigger the detection");
+    require(bashRun.callCount == 3, "the triggering run holds three calls including the proposal");
+    require(bashRun.lineSpan == 9, "the combined inclusive line span is nine lines");
+    require(bashRun.path == path, "the detection names the canonical source identity");
+    require(bashRun.precedingInvocationIds.size() == 2 &&
+            bashRun.precedingInvocationIds[0] == "bash-inv-1" &&
+            bashRun.precedingInvocationIds[1] == "bash-inv-2",
+            "the preceding matching executions are referenced oldest first");
+
+    // A single-line acquisition participates: the proposal 6-6 against a run of
+    // 1-3 and 4-6 gives the combined span 1 to 6, six lines.
+    const ReadFragmentationDecision singleLine = ToolRepetitionGuard::decideReadFragmentation(
+        "bash.run", bashCommandArguments("sed -n '6p' " + path), bashWindow, policy);
+
+    require(singleLine.detected && singleLine.lineSpan == 6,
+            "a single-line Bash source acquisition participates in the same detection");
+
+    // Cross-capability: native file reads and recognized Bash source reads against
+    // one canonical file participate in the same run.
+    std::vector<RecentExecution> mixedWindow = {
+        bashReadExecution("bash-inv-1", 1, path, 1, 3),
+        readExecution("inv-2", 2, path, 4, 6)
+    };
+
+    const ReadFragmentationDecision mixed = ToolRepetitionGuard::decideReadFragmentation(
+        "file.read", readRangeArguments(path, 7, 9), mixedWindow, policy);
+
+    require(mixed.detected && mixed.callCount == 3,
+            "native reads and recognized Bash source acquisitions form one run");
+
+    // A different file does not trigger.
+    std::vector<RecentExecution> otherFile = {
+        bashReadExecution("bash-inv-1", 1, "/tmp/alice-other.txt", 1, 3),
+        bashReadExecution("bash-inv-2", 2, "/tmp/alice-other.txt", 4, 6)
+    };
+
+    require(!ToolRepetitionGuard::decideReadFragmentation(
+        "bash.run", bashCommandArguments("sed -n '7,9p' " + path), otherFile, policy).detected,
+            "Bash source reads of a different file do not trigger");
+
+    // A Bash command that establishes no source acquisition interrupts the run, so
+    // the run does not reach the configured call count.
+    std::vector<RecentExecution> interrupted = {
+        bashReadExecution("bash-inv-1", 1, path, 1, 3),
+        bashReadExecution("bash-inv-2", 2, path, 4, 6)
+    };
+
+    Value unrelated = Value::object();
+    unrelated.setMember("command", Value::text("ls -l /tmp"));
+
+    RecentExecution interruption;
+    interruption.invocationId = "bash-inv-3";
+    interruption.seq = 3;
+    interruption.operation = "bash.run";
+    interruption.status = "succeeded";
+    interruption.content = "directory listing";
+    interruption.resultId = "bash-inv-3:result";
+    interruption.arguments = unrelated.serialize();
+
+    interrupted.push_back(interruption);
+
+    require(!ToolRepetitionGuard::decideReadFragmentation(
+        "bash.run", bashCommandArguments("sed -n '7,9p' " + path), interrupted, policy).detected,
+            "a Bash command that is not a source acquisition interrupts the run");
+
+    // A whole-file acquisition makes the span unbounded and never triggers.
+    require(!ToolRepetitionGuard::decideReadFragmentation(
+        "bash.run", bashCommandArguments("cat " + path), bashWindow, policy).detected,
+            "a whole-file Bash acquisition never triggers fragmented detection");
+
+    // A Bash command that is not a source acquisition never triggers at all.
+    require(!ToolRepetitionGuard::decideReadFragmentation(
+        "bash.run", bashCommandArguments("ls -l /tmp"), bashWindow, policy).detected,
+            "a non-source Bash command never triggers fragmented detection");
+
+    // A disabled policy suppresses the detection entirely.
+    ReadFragmentationPolicy disabled = policy;
+    disabled.enabled = false;
+
+    require(!ToolRepetitionGuard::decideReadFragmentation(
+        "bash.run", bashCommandArguments("sed -n '7,9p' " + path), bashWindow, disabled).detected,
+            "a disabled policy suppresses Bash source-read detection");
+}
+
 // Widely separated reads (1-3, 100-102, then the proposal 50-52) do not trigger:
 // the combined span from the lowest start to the highest end is 102 lines,
 // above the twenty-line maximum.
@@ -1657,6 +1793,8 @@ int main(int argc, char** argv)
         checkReadFragmentationAdjacent();
     else if (check == "repetition-read-fragmentation-overlapping")
         checkReadFragmentationOverlapping();
+    else if (check == "repetition-read-fragmentation-bash-source")
+        checkReadFragmentationBashSource();
     else if (check == "repetition-read-fragmentation-separated")
         checkReadFragmentationSeparated();
     else if (check == "repetition-read-fragmentation-different-files")

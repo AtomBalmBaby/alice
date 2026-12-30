@@ -213,3 +213,77 @@ Promotion of a reconstructed context is therefore only a **recovery mechanism** 
 This trace confirms the narrowly scoped correction in Section 8 addresses the requirement **at its source**: extending the essential-protection of required delivery pairs to incremental maintenance (`extend()`) removes the need to promote a reconstructed context for delivery, so ordinary tool settlement — including refusal-before-execution — delivers required results while preserving prefix continuity. The delivery-completeness promotion path was authorized and correctly intended (delivery liveness); the defect is that it fires whenever `extend()`'s guard-less redundancy check drops a required result, which is common in a long decomposition session, so promotion is not actually rare.
 
 _(Trace added 2026-12-30 as a follow-up investigation; documentation remains held uncommitted for operator acceptance.)_
+
+---
+
+## 12. Correction implemented (Mission 11 integration mission)
+
+### 12.1 The source correction
+
+`ContextBuilder::extend()` applied its redundant-result exclusion with **no** required-delivery protection for the result itself, while the essential-pair rule protected only the invocation. `ContextBuilder::build()` marks a required delivery pair essential and never excludes it. That asymmetry is exactly the cause Sections 4 and 5 established.
+
+`engine/src/session_context.cpp`, in the incremental redundant-result pass:
+
+```cpp
+if (!item.parentId.empty() && requiredDeliveryIds.count(item.parentId) != 0)
+    continue;
+```
+
+Consequences, each against the required correction:
+
+- An eligible undelivered result is **never** excluded because its content duplicates another result.
+- Its canonical invocation is retained with it, so invocation/result correlation stays intact and the pair is never orphaned.
+- The incrementally reconciled active context carries the newly settled obligation, so `arrangeDelivery` computes an empty `missingResultIds` and the delivery-completeness promotion is **not reached**. Routine tool settlement — including refusal-before-execution — delivers through ordinary incremental extension.
+- The previously transmitted prefix and the context lineage are unchanged, so provider prefix-cache reuse survives.
+- Operator-withheld and deleted dispositions, truthful delivery accounting and exactly-once settlement are unchanged: `eligibleUndeliveredResultIds()` still excludes withheld and deleted identities, and settlement still occurs only from a succeeded outcome's own delivery evidence.
+
+### 12.2 What is deliberately not changed
+
+- Incremental extension does **not** retroactively apply the complete candidate exclusion policy to previously transmitted messages. `extend()` still applies only `excludeRedundantToolResults`; `consolidated_source_range` and supersession remain full-reconstruction strategies. Retention decisions need not be identical between extension and reconstruction — the shared rules that must be consistent are the essential-delivery rules.
+- The TODO-rendering asymmetry of occurrence 1 is left as it stands: it is a rendering difference between extension and reconstruction, not an essential-delivery defect, and this correction removes the promotion that made it reachable.
+- The delivery-completeness promotion path introduced by `8b6f137` is preserved as the authorized recovery mechanism for a genuinely missing historical delivery obligation. It is no longer reached on routine settlement.
+
+### 12.3 Historical recovery necessity (established, documented)
+
+A required pair excluded **inside** the covered range cannot be re-added by incremental extension: `extend()` only appends records beyond `coveredSeq`. A prefix-preserving append is also not permitted by the provider's message protocol — a tool-role message must follow the assistant message carrying its `tool_call`, so appending the missing result at the tail would be an invalid request. Reconstruction is therefore genuinely necessary for that specific case, and it is now rare: reached only when a required pair was already excluded before this correction, never on routine settlement. Missing-result recovery is not an unrestricted alternative compaction mechanism.
+
+### 12.4 Verification
+
+New regression `selection-required-result-never-excluded-as-redundant` (`engine/tests/context_selection_test.cpp`, CTest entry over the real `ContextBuilder::build`/`extend` over committed record evidence):
+
+- an eligible undelivered result whose content byte-duplicates a retained result is retained by incremental extension;
+- its canonical invocation is retained with it;
+- the obligation pair is never excluded, so no reconstruction is required to deliver it;
+- the previously transmitted prefix is preserved item-for-item and the lineage is unchanged;
+- a duplicate result carrying **no** delivery obligation is still excluded as `redundant_tool_result`, so the existing redundancy strategy is preserved.
+
+Existing coverage retained unchanged and passing: `incremental-maintenance-applies-exclusions`, `selection-outstanding-delivery-obligations-preserved`, `selection-correlation-integrity`, `prefix-continuity-tool-cycle`, `prefix-continuity-comparison`, `prefix-continuity-tracker`, `agent-loop-excluded-result-blocks-delivery`, `agent-loop-failed-reconstruction-block`, `agent-loop-durable-withholding`, `agent-loop-recovery-pagination-settlement`.
+
+### 12.5 Stage 3 — the remaining recovery and delivery-liveness defect
+
+`agent-loop-protected-context-recovers-delivery` (CTest #335) did **not** resolve from the Section 12.1 correction. Its actual failure was established by instrumenting the precondition, which reported:
+
+```text
+blockingReason=delivery is blocked because no valid projection includes every eligible undelivered
+              tool result;
+contextFailure=essential information alone (2139 estimated tokens) exceeds the effective content
+              ceiling (1660 tokens) once the request overhead and provider calibration are
+              accounted for
+```
+
+The delivery obligation was established correctly; the defect was that a delivery-protected candidate **could not be built**, so the obligation could never be discharged and delivery stalled permanently. `ContextBuilder::build()` treated ordinary recent interaction inside the window as indispensable for the fit gate, so it crowded out the required delivery and failed the whole reconstruction.
+
+Correction (`engine/src/session_context.cpp`, `ContextBuilder::build`): the fit gate now applies to **indispensable** information only — synthetic projections, the operator's latest direction, unresolved invocations, committed provider-rejection records and required delivery obligations. Ordinary recent interaction inside the window remains essential for exclusion classification but is included newest-first while it fits and yields its room when the ceiling is reached; a yielded exclusion never orphans a tool pair (its correlated partner yields with it unless that partner is itself indispensable). This matches the indispensable notion `ContextBuilder::extend()` already applies.
+
+- Genuinely undelivered results are distinguished from already delivered ones: `requiredDeliveryIds` comes from `eligibleUndeliveredResultIds()`, which excludes settled, withheld and deleted identities.
+- No duplicate execution or duplicate delivery is introduced; settlement remains exactly once from the outcome's own evidence.
+- Unrestricted historical replay is not reinstated.
+- Stop, Pause, Resume and Cancel semantics are unchanged.
+
+The regression's scenario and assertions are preserved. Its failed precondition now produces a meaningful diagnostic instead of undefined behaviour: the delivery state is reported before the requirement is evaluated and the request-body inspection is guarded, so an unarranged request never reaches an unguarded `.front()`.
+
+Verified: `agent-loop-protected-context-recovers-delivery` passes (0.35 s, previously a 60.4 s subprocess abort), and `agent-loop-external-capability-presentation` (#330 at the baseline revision) remains fixed.
+
+### 12.6 Disposition
+
+The correction and its regression are held **uncommitted** for operator acceptance. The complete native regression suite reports **468 entries, 100% passed, 0 failed, exit 0** at Git revision `b224f0e` plus the held working-tree changes; the web regression entries (14) are included in that suite and pass. No push was performed and `main` was not merged.

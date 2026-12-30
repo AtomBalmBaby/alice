@@ -1028,6 +1028,7 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
     // redundancy stays excluded. Ordinary historic information is provisional
     // and decided by the fit pass newest-first.
     std::vector<bool> essential(items.size(), false);
+    std::vector<bool> indispensable(items.size(), false);
     std::vector<bool> provisional(items.size(), false);
     std::vector<std::string> seenResultFingerprints;
 
@@ -1052,6 +1053,17 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
              requiredDeliveryIds.count(item.parentId) != 0);
 
         essential[position] = synthetic || inWindow || isLastUser || unresolvedInvocation ||
+                             requiredDelivery ||
+                             item.kind == session::recordMissionInstruction ||
+                             item.kind == session::recordRejectedToolInvocation;
+
+        // Delivery liveness, the operator's latest direction and the committed
+        // provider-recovery direction are indispensable: dropping any of them
+        // violates a delivery or recovery rule. Synthetic projections are always
+        // rendered. Ordinary recent interaction inside the window is essential for
+        // exclusion classification, but it is not indispensable: it yields its room
+        // to a required delivery instead of blocking a reconstruction outright.
+        indispensable[position] = synthetic || isLastUser || unresolvedInvocation ||
                              requiredDelivery ||
                              item.kind == session::recordMissionInstruction ||
                              item.kind == session::recordRejectedToolInvocation;
@@ -1324,30 +1336,114 @@ ContextBuildResult ContextBuilder::build(const std::string& sessionId,
     const bool enforced = admissionCeiling > 0;
     const std::int64_t ceiling = enforced ? budget.effectiveContentCeiling() : 0;
 
-    std::int64_t essentialTotal = 0;
+    // The fit gate applies to indispensable information only. Ordinary recent
+    // interaction inside the window is not indispensable, so it never blocks a
+    // reconstruction that must carry a required delivery obligation; it is
+    // included newest-first while it fits and yields its room when it does not.
 
-    for (size_t position = 0; position < items.size(); ++position)
-        if (essential[position])
-            essentialTotal += items[position].estimatedTokens;
+    std::int64_t indispensableTotal = 0;
+    std::vector<std::size_t> yieldingPositions;
 
-    if (enforced && essentialTotal > ceiling)
+    for (std::size_t position = 0; position < items.size(); ++position)
+    {
+        if (!essential[position])
+            continue;
+
+        if (indispensable[position])
+            indispensableTotal += items[position].estimatedTokens;
+        else
+            yieldingPositions.push_back(position);
+    }
+
+    if (enforced && indispensableTotal > ceiling)
     {
         result.failure.essentialInformationCannotFit = true;
-        result.failure.message = "essential information alone (" + std::to_string(essentialTotal) + " estimated tokens) exceeds the effective content ceiling (" + std::to_string(ceiling) + " tokens) once the request overhead and provider calibration are accounted for. Raise the configured budget or reduce the essential information; the context is never silently exceeded";
+        result.failure.message = "essential information alone (" + std::to_string(indispensableTotal) + " estimated tokens) exceeds the effective content ceiling (" + std::to_string(ceiling) + " tokens) once the request overhead and provider calibration are accounted for. Raise the configured budget or reduce the essential information; the context is never silently exceeded";
         return result;
     }
 
-    // Include ordinary historic information newest-first while it fits.
-    std::vector<size_t> provisionalPositions;
+    // Essential information that is not indispensable — ordinary recent interaction
+    // inside the window — is included newest-first while it fits and yields its
+    // room when the ceiling is reached. A yielded exclusion never orphans a tool
+    // pair: its correlated partner yields with it unless that partner is itself
+    // indispensable.
+    std::unordered_map<std::string, std::size_t> yieldedPositionById;
+    std::unordered_map<std::string, std::size_t> resultPositionByInvocationId;
 
-    for (size_t position = 0; position < items.size(); ++position)
+    for (std::size_t position = 0; position < items.size(); ++position)
+    {
+        yieldedPositionById[items[position].recordId] = position;
+
+        if (items[position].kind == session::recordToolResult &&
+            !items[position].parentId.empty())
+            resultPositionByInvocationId[items[position].parentId] = position;
+    }
+
+    std::sort(yieldingPositions.begin(), yieldingPositions.end(),
+              [&items](std::size_t left, std::size_t right) { return items[left].seq > items[right].seq; });
+
+    std::int64_t consumed = indispensableTotal;
+
+    for (const std::size_t position : yieldingPositions)
+    {
+        ContextItem& item = items[position];
+
+        if (item.origin != ItemOrigin::Included)
+            continue;
+
+        if (enforced && consumed + item.estimatedTokens > ceiling)
+        {
+            item.origin = ItemOrigin::Excluded;
+            item.exclusionCategory = "budget_ceiling";
+            item.exclusionReason = "the effective content ceiling is reached; ordinary recent "
+                                   "interaction yields its room to the required delivery "
+                                   "obligations, and excluded information remains accessible "
+                                   "through the database";
+
+            std::size_t partner = 0;
+            bool located = false;
+
+            if (item.kind == session::recordToolInvocation)
+            {
+                const auto found = resultPositionByInvocationId.find(item.recordId);
+                located = found != resultPositionByInvocationId.end();
+
+                if (located)
+                    partner = found->second;
+            }
+            else if (!item.parentId.empty())
+            {
+                const auto found = yieldedPositionById.find(item.parentId);
+                located = found != yieldedPositionById.end();
+
+                if (located)
+                    partner = found->second;
+            }
+
+            if (located && !indispensable[partner] &&
+                items[partner].origin == ItemOrigin::Included)
+            {
+                items[partner].origin = ItemOrigin::Excluded;
+                items[partner].exclusionCategory = "budget_ceiling";
+                items[partner].exclusionReason = item.exclusionReason;
+                provisional[partner] = false;
+            }
+
+            continue;
+        }
+
+        consumed += item.estimatedTokens;
+    }
+
+    // Include ordinary historic information newest-first while it fits.
+    std::vector<std::size_t> provisionalPositions;
+
+    for (std::size_t position = 0; position < items.size(); ++position)
         if (provisional[position])
             provisionalPositions.push_back(position);
 
     std::sort(provisionalPositions.begin(), provisionalPositions.end(),
-              [&items](size_t left, size_t right) { return items[left].seq > items[right].seq; });
-
-    std::int64_t consumed = essentialTotal;
+              [&items](std::size_t left, std::size_t right) { return items[left].seq > items[right].seq; });
 
     for (const size_t position : provisionalPositions)
     {
@@ -1558,6 +1654,17 @@ ContextBuildResult ContextBuilder::extend(const std::string& sessionId,
         // it: correlation integrity outranks the exclusion.
         if (!item.parentId.empty() &&
             retainedResultInvocations.count(item.parentId) != 0)
+            continue;
+
+        // Mission 11 delivery continuity: a result that is an eligible undelivered
+        // delivery obligation is never excluded because its content repeats another
+        // result. ContextBuilder::build() applies the same essential protection to a
+        // required delivery pair, so incremental maintenance must apply it too:
+        // excluding it here would orphan the pair, turn the result into a missing
+        // required delivery and force a wholesale reconstruction whose rendering
+        // diverges from the transmitted prefix. Ordinary incremental extension
+        // delivers it instead, and the previously transmitted prefix is preserved.
+        if (!item.parentId.empty() && requiredDeliveryIds.count(item.parentId) != 0)
             continue;
 
         const std::string fingerprint = contentFingerprint(item.content);
