@@ -61,10 +61,19 @@ void checkBashPolicyRefusals()
     require(sed.arguments.member("start_line") != nullptr && sed.arguments.member("end_line") != nullptr,
             "the refusal carries the range arguments");
 
-    // A flag-shaped search is not a high-confidence equivalent: it is allowed,
-    // never silently rewritten.
-    require(policy::evaluateCommand("grep -r TODO engine/src").allowed,
-            "a flag-shaped search is not claimed equivalent");
+    // Mission 12, Stage 4 supersedes this disposition. Recursive cross-file
+    // searching is now directly served by the improved native search capability,
+    // so a recursive grep has a semantically adequate native equivalent and is
+    // redirected with the recommended capability and its equivalent arguments.
+    // This is the one existing assertion this mission changes: it is not weakened,
+    // and every shape the native capability does not serve — inversion, context
+    // flags and multiple targets — stays usable under every disposition.
+    const policy::CommandDecision recursiveGrep =
+        policy::evaluateCommand("grep -r TODO engine/src");
+
+    require(!recursiveGrep.allowed && recursiveGrep.operation == "file.search",
+            "recursive cross-file searching is claimed equivalent to the native"
+            " capability");
 
     // Capability level: the refusal is recorded with executed:false and nothing
     // runs. Nothing is fabricated about an outcome that never began.

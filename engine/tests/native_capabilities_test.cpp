@@ -62,6 +62,10 @@ void checkNowLiveOutputIncrements();
 void checkBashSessionConcurrencyBound();
 void checkSearchUniversalPresentation();
 void checkReadUniversalPresentation();
+void checkSearchPresentationModes();
+void checkSearchCountAccounting();
+void checkBashNativeSearchPreferenceRecognition();
+void checkBashSessionShellDeathRecovers();
 
 // The dispatching entry point lives inside the namespace so it reaches the check
 // declarations and the shared failure counter exactly as in the single-file form.
@@ -130,6 +134,10 @@ int mainImpl(int argc, char** argv)
         checkSearchProviderRepresentation();
     else if (check == "native-file-search-universal-presentation")
         checkSearchUniversalPresentation();
+    else if (check == "native-file-search-presentation-modes")
+        checkSearchPresentationModes();
+    else if (check == "native-file-search-count-accounting")
+        checkSearchCountAccounting();
     else if (check == "native-file-read-universal-presentation")
         checkReadUniversalPresentation();
     else if (check == "capability-file-namespace-catalog")
@@ -152,6 +160,10 @@ int mainImpl(int argc, char** argv)
         checkNowLiveOutputIncrements();
     else if (check == "bash-session-concurrency-bound")
         checkBashSessionConcurrencyBound();
+    else if (check == "bash-session-shell-death-recovers")
+        checkBashSessionShellDeathRecovers();
+    else if (check == "bash-native-search-preference-recognition")
+        checkBashNativeSearchPreferenceRecognition();
     else
     {
         std::cout << "unknown check: " << check << '\n';

@@ -210,6 +210,80 @@ struct ProviderSelectionPolicy
                                ProviderSelectionPolicy& output, std::string& message);
 };
 
+// Managed Bash output retention and model-facing presentation (Mission 12).
+// Resolved from the engine-wide configuration's "bash" section through the
+// existing configuration vocabulary, with the compiled defaults preserved when
+// the settings are absent and an operator file never overwritten.
+//
+// These are three independent boundaries, each separately configurable:
+// durable retention, the settled-command preview and the retained-output
+// retrieval page. Increasing durable retention never increases what reaches the
+// inference context, and preview omission is not durable deletion.
+//
+// The documented keys:
+//   bash.retainedOutputBytes        — durable retention per stream, in bytes.
+//                                     Zero states unbounded retention.
+//   bash.presentation.stdoutBytes    — stdout preview bound, in bytes.
+//   bash.presentation.stderrBytes    — stderr preview bound, in bytes.
+//   bash.outputPresentationBytes     — retained-output retrieval/search page bound.
+//   bash.outputSearchMatches         — matching lines a retained-output search
+//                                     presents; the search still reports the
+//                                     truthful total over the whole stream.
+//
+// A present value of the wrong kind, or one outside its documented bound, is
+// reported and fails startup resolution: it is never silently defaulted over.
+struct BashOutputPolicy
+{
+    // Durable retention per stream, in bytes. Zero states unbounded retention.
+    std::int64_t retainedOutputBytes = 1048576;
+
+    // Model-facing preview bound for stdout, in bytes. Zero presents no stdout;
+    // the whole retained stdout stays retrievable by execution identity.
+    std::int64_t stdoutPresentationBytes = 4096;
+
+    // Model-facing preview bound for stderr, in bytes. Zero presents no stderr.
+    std::int64_t stderrPresentationBytes = 4096;
+
+    // Model-facing page bound of the retained-output retrieval operations, in
+    // bytes. It must be positive.
+    std::int64_t outputPresentationBytes = 65536;
+
+    // The bounded number of matching lines a retained-output search presents.
+    // It must be positive.
+    std::int64_t outputSearchMatches = 1000;
+
+    bool loadFromConfiguration(const configuration::Configuration& configuration,
+                               BashOutputPolicy& output, std::string& message);
+};
+
+// The native source-search presentation defaults (Mission 12). Resolved from the
+// engine-wide configuration's "file" section through the existing configuration
+// vocabulary, with the compiled defaults preserved when the settings are absent.
+//
+// The documented keys:
+//   file.searchPresentation  — one of detailed, compact or count. Default compact:
+//                        the preferred model-facing default for source searches.
+//   file.searchResultBytes   — aggregate byte bound of the serialized result.
+//   file.searchLineBytes     — byte bound of one presented matching line.
+//
+// A present value of the wrong kind, an unknown presentation mode, or a value
+// outside its documented bound is reported and fails startup resolution: it is
+// never silently defaulted over.
+struct FileSearchPolicy
+{
+    // The default model-facing presentation mode.
+    std::string searchPresentation = "compact";
+
+    // Aggregate byte bound of the serialized search result.
+    std::int64_t searchResultBytes = 65536;
+
+    // Byte bound of one presented matching line.
+    std::int64_t searchLineBytes = 4096;
+
+    bool loadFromConfiguration(const configuration::Configuration& configuration,
+                               FileSearchPolicy& output, std::string& message);
+};
+
 struct StartupConfiguration
 {
     // The engine-wide configuration file in effect: ~/.alice/alice.json by default.
@@ -237,6 +311,14 @@ struct StartupConfiguration
     // serve. The compiled default (Redirect) stands when the settings are absent, so
     // an existing operator configuration is preserved and never overwritten.
     policy::NativePreferencePolicy nativePreference;
+    // The engine-wide managed-Bash output retention and model-facing presentation
+    // policy resolved from the engine-wide configuration's "bash" section
+    // (Mission 12). The compiled defaults stand when the settings are absent, so
+    // an existing operator configuration is preserved.
+    BashOutputPolicy bashOutput;
+    // The engine-wide native source-search presentation defaults resolved from
+    // the engine-wide configuration's "file" section (Mission 12).
+    FileSearchPolicy fileSearch;
 
     SessionRestorationPolicy sessionRestoration;
 

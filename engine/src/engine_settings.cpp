@@ -14,6 +14,7 @@
 
 #include "alice/engine/tcp_transport.h"
 #include "alice/engine/session_context.h"
+#include "alice/engine/native_capabilities.h"
 
 namespace alice::engine
 {
@@ -62,7 +63,10 @@ std::string defaultEngineConfigurationDocument()
     return
         "{\n"
         "  \"file\": {\n"
-        "    \"allowStaleFingerprintRecovery\": true\n"
+        "    \"allowStaleFingerprintRecovery\": true,\n"
+        "    \"searchPresentation\": \"compact\",\n"
+        "    \"searchResultBytes\": 65536,\n"
+        "    \"searchLineBytes\": 4096\n"
         "  },\n"
         "  \"repetition\": {\n"
         "    \"readFragmentation\": {\n"
@@ -74,7 +78,14 @@ std::string defaultEngineConfigurationDocument()
         "  \"bash\": {\n"
         "    \"nativePreference\": \"redirect\",\n"
         "    \"nativeFileReadEnabled\": true,\n"
-        "    \"nativeFileSearchEnabled\": true\n"
+        "    \"nativeFileSearchEnabled\": true,\n"
+        "    \"retainedOutputBytes\": 1048576,\n"
+        "    \"presentation\": {\n"
+        "      \"stdoutBytes\": 4096,\n"
+        "      \"stderrBytes\": 4096\n"
+        "    },\n"
+        "    \"outputPresentationBytes\": 65536,\n"
+        "    \"outputSearchMatches\": 1000\n"
         "  },\n"
         "  \"session\": {\n"
         "    \"resumeOnEngineRestart\": false\n"
@@ -154,6 +165,129 @@ bool ReadFragmentationPolicy::loadFromConfiguration(const configuration::Configu
 
     return true;
 }
+bool BashOutputPolicy::loadFromConfiguration(const configuration::Configuration& configuration,
+                                            BashOutputPolicy& output, std::string& message)
+{
+    message.clear();
+
+    output.retainedOutputBytes = 1048576;
+    output.stdoutPresentationBytes = 4096;
+    output.stderrPresentationBytes = 4096;
+    output.outputPresentationBytes = 65536;
+    output.outputSearchMatches = 1000;
+
+    // An absent setting takes the documented default: the default argument is the
+    // documented value itself, so absence never replaces it with a zero bound.
+    if (!configuration.optionalInteger("bash.retainedOutputBytes",
+                                       output.retainedOutputBytes, output.retainedOutputBytes,
+                                       message))
+        return false;
+
+    if (!configuration.optionalInteger("bash.presentation.stdoutBytes",
+                                       output.stdoutPresentationBytes,
+                                       output.stdoutPresentationBytes, message))
+        return false;
+
+    if (!configuration.optionalInteger("bash.presentation.stderrBytes",
+                                       output.stderrPresentationBytes,
+                                       output.stderrPresentationBytes, message))
+        return false;
+
+    if (!configuration.optionalInteger("bash.outputPresentationBytes",
+                                       output.outputPresentationBytes,
+                                       output.outputPresentationBytes, message))
+        return false;
+
+    if (!configuration.optionalInteger("bash.outputSearchMatches",
+                                       output.outputSearchMatches,
+                                       output.outputSearchMatches, message))
+        return false;
+
+    // A present value outside its documented bound is reported, never silently
+    // accommodated: a bound that cannot be applied is a configuration error.
+    if (output.retainedOutputBytes < 0)
+    {
+        message = "bash.retainedOutputBytes must not be negative; zero states "
+                    "unbounded retention";
+        return false;
+    }
+
+    if (output.stdoutPresentationBytes < 0)
+    {
+        message = "bash.presentation.stdoutBytes must not be negative";
+        return false;
+    }
+
+    if (output.stderrPresentationBytes < 0)
+    {
+        message = "bash.presentation.stderrBytes must not be negative";
+        return false;
+    }
+
+    if (output.outputPresentationBytes < 1)
+    {
+        message = "bash.outputPresentationBytes must be at least 1";
+        return false;
+    }
+
+    if (output.outputSearchMatches < 1)
+    {
+        message = "bash.outputSearchMatches must be at least 1";
+        return false;
+    }
+
+    return true;
+}
+bool FileSearchPolicy::loadFromConfiguration(const configuration::Configuration& configuration,
+                                            FileSearchPolicy& output, std::string& message)
+{
+    message.clear();
+
+    output.searchPresentation = "compact";
+    output.searchResultBytes = 65536;
+    output.searchLineBytes = 4096;
+
+    if (!configuration.optionalString("file.searchPresentation",
+                                     output.searchPresentation,
+                                     output.searchPresentation, message))
+        return false;
+
+    if (!configuration.optionalInteger("file.searchResultBytes",
+                                     output.searchResultBytes,
+                                     output.searchResultBytes, message))
+        return false;
+
+    if (!configuration.optionalInteger("file.searchLineBytes",
+                                     output.searchLineBytes,
+                                     output.searchLineBytes, message))
+        return false;
+
+    // An unknown presentation mode is reported, never accommodated with a guess:
+    // a search that cannot present its result is a configuration error.
+    capabilities::SearchPresentation mode;
+
+    if (!capabilities::searchPresentationFromName(output.searchPresentation, mode))
+    {
+        message = "file.searchPresentation must be one of detailed, compact or count";
+        return false;
+    }
+
+    if (output.searchResultBytes < 1)
+    {
+        message = "file.searchResultBytes must be at least 1";
+        return false;
+    }
+
+    if (output.searchLineBytes < 1)
+    {
+        message = "file.searchLineBytes must be at least 1";
+        return false;
+    }
+
+    return true;
+}
+
+
 
 bool SessionRestorationPolicy::loadFromConfiguration(const configuration::Configuration& configuration,
                                                      SessionRestorationPolicy& output, std::string& message)
@@ -467,6 +601,30 @@ int resolveStartupConfiguration(const ProductionEnginePaths& paths,
         {
             reject(output, "bash.nativePreference is invalid: " + preferenceMessage
                            + "; correct the file");
+            return 1;
+        }
+        // Resolve the engine-wide managed-Bash output retention and presentation
+        // policy. A present value of the wrong kind, or one outside its documented
+        // bound, is reported, never silently defaulted over.
+        std::string bashOutputMessage;
+
+        if (!output.bashOutput.loadFromConfiguration(output.engineConfiguration,
+                                                   output.bashOutput, bashOutputMessage))
+        {
+            reject(output, "the managed-Bash output retention and presentation policy is"
+                           " invalid: " + bashOutputMessage + "; correct the file");
+            return 1;
+        }
+        // Resolve the engine-wide native source-search presentation defaults. A
+        // present value of the wrong kind, an unknown presentation mode or a value
+        // outside its documented bound is reported, never silently defaulted over.
+        std::string fileSearchMessage;
+
+        if (!output.fileSearch.loadFromConfiguration(output.engineConfiguration,
+                                                   output.fileSearch, fileSearchMessage))
+        {
+            reject(output, "the native source-search presentation defaults are invalid:"
+                           " " + fileSearchMessage + "; correct the file");
             return 1;
         }
 

@@ -400,6 +400,14 @@ int runProductionEngine(const ProductionEnginePaths& paths)
         fileSearchSettings.baseDirectory = paths.storageRoot;
 
     fileSearchSettings.workspaceResolver = &workspaceResolver;
+    // Mission 12: the operator-configurable native search presentation defaults.
+    // Compact is the preferred model-facing default for source searches; the
+    // serialized result bound and the presented line bound stay configured.
+    fileSearchSettings.defaultPresentation = startup.fileSearch.searchPresentation;
+    fileSearchSettings.maximumResultBytes =
+        static_cast<std::size_t>(startup.fileSearch.searchResultBytes);
+    fileSearchSettings.maximumLineBytes =
+        static_cast<std::size_t>(startup.fileSearch.searchLineBytes);
 
     auto fileSearchCapability = std::make_unique<capabilities::NativeFileSearchCapability>(
         machines, fileSearchSettings);
@@ -452,6 +460,25 @@ int runProductionEngine(const ProductionEnginePaths& paths)
     // admitted, so Bash stays the universal fallback rather than the default
     // mechanism for ordinary file inspection.
     bashSettings.nativePreference = startup.nativePreference;
+    // Mission 12: the three independently configurable managed-Bash output
+    // boundaries. Durable retention, the settled-command preview and the
+    // retained-output retrieval page are each separate: increasing durable
+    // retention never increases what reaches the inference context, and preview
+    // omission is not durable deletion.
+    bashSettings.maximumOutputBytes =
+        static_cast<std::size_t>(startup.bashOutput.retainedOutputBytes);
+
+    bashSettings.presentation.stdoutBytes =
+        static_cast<std::size_t>(startup.bashOutput.stdoutPresentationBytes);
+
+    bashSettings.presentation.stderrBytes =
+        static_cast<std::size_t>(startup.bashOutput.stderrPresentationBytes);
+
+    bashSettings.outputReadPageBytes =
+        static_cast<std::size_t>(startup.bashOutput.outputPresentationBytes);
+
+    bashSettings.outputSearchMatches =
+        static_cast<std::size_t>(startup.bashOutput.outputSearchMatches);
 
     // Committed execution evidence retrieval resolves through the existing
     // readiness publication, exactly as the file capability's

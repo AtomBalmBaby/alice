@@ -219,6 +219,26 @@ private:
     bool refusedBeforeExecution_ = false;
 };
 
+// The independently configurable model-facing presentation bound of one settled
+// command execution (Mission 12). This is a delivery boundary, never a retention
+// boundary: a preview cut removes nothing durable, the complete retained streams
+// remain retrievable through the retained-output operations regardless of it, and
+// raising durable retention never raises the model-facing output size.
+struct BashPresentationSettings
+{
+    // Bound on the presented stdout preview, in bytes. Zero presents no stdout;
+    // the whole retained stdout stays retrievable by execution identity.
+    std::size_t stdoutBytes = 4096;
+
+    // Bound on the presented stderr preview, in bytes. Zero presents no stderr;
+    // the whole retained stderr stays retrievable by execution identity.
+    std::size_t stderrBytes = 4096;
+
+    // Any non-negative byte bound is a legitimate operator choice: zero states
+    // "present nothing" and the streams stay retrievable by identity. No bound
+    // here is arbitrary; it is the operator's configured delivery budget.
+};
+
 // ---------------------------------------------------------------------------
 // The persistent Bash session worker.
 // ---------------------------------------------------------------------------
@@ -312,7 +332,8 @@ public:
                       const ::alice::engine::execution::ShellSessionSettings&
                           shellSettings = ::alice::engine::execution::ShellSessionSettings{},
                       session::NowTracker* nowTracker = nullptr,
-                      std::size_t maximumQueueDepth = 64);
+                      std::size_t maximumQueueDepth = 64,
+                      const BashPresentationSettings& presentationSettings = BashPresentationSettings{});
 
     ~BashSessionWorker() override;
 
@@ -377,6 +398,9 @@ private:
     std::chrono::milliseconds pollInterval_;
     session::NowTracker* nowTracker_ = nullptr;
     std::size_t maximumQueueDepth_;
+    // The independently configurable model-facing presentation bound of a settled
+    // command. It bounds delivery only; it never bounds durable retention.
+    BashPresentationSettings presentationSettings_;
 
     // The session's one genuine persistent shell process. It owns the shell,
     // its dispatches, its independently captured streams, its deadline, its

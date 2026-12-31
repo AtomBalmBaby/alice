@@ -184,9 +184,11 @@ bool sampleIsBinary(const std::string& content)
 
 // The exact serialized byte cost one presented match adds to the result: its
 // rendered plain-text line, JSON-escaped with the newline pair becoming a
-// two-character escape, and its structured metadata entry. JSON serialization
-// overhead is accounted exactly, not estimated.
+// two-character escape, and its structured metadata entry carrying its source
+// coordinates. JSON serialization overhead is accounted exactly, not estimated,
+// so the aggregate bound holds against the actual serialized representation.
 std::size_t matchSerializedCost(const std::string& path, long long line,
+                                std::size_t byteOffset, std::size_t byteLength,
                                 const std::string& content)
 {
     const std::string rendered = path + ":" + std::to_string(line) + ": " + content + "\n";
@@ -194,6 +196,10 @@ std::size_t matchSerializedCost(const std::string& path, long long line,
     protocol::Value match = protocol::Value::object();
     match.setMember("path", protocol::Value::text(path));
     match.setMember("line", protocol::Value::integer(line));
+    match.setMember("byte_offset",
+                     protocol::Value::integer(static_cast<std::int64_t>(byteOffset)));
+    match.setMember("byte_length",
+                     protocol::Value::integer(static_cast<std::int64_t>(byteLength)));
 
     return escapeJsonString(rendered).size() + match.serialize().size() + 1;
 }
@@ -352,6 +358,74 @@ bool equalsIgnoringCase(const std::string& left, const std::string& right)
 
     return true;
 }
+// Case-insensitive left-to-right occurrence counting over one line: the
+// occurrence counterpart of equalsIgnoringCase for the configured literal
+// matching.
+std::size_t countOccurrencesIgnoringCase(const std::string& haystack,
+                                         const std::string& needle,
+                                         std::size_t& firstOffset)
+{
+    std::size_t count = 0;
+    firstOffset = std::string::npos;
+
+    if (needle.empty() || needle.size() > haystack.size())
+        return 0;
+
+    for (std::size_t from = 0; from <= haystack.size() - needle.size(); ++from)
+        if (equalsIgnoringCase(haystack.substr(from, needle.size()), needle))
+        {
+            if (count == 0)
+                firstOffset = from;
+
+            ++count;
+        }
+
+    return count;
+}
+
+// The name of one presentation mode, as the model-facing result states it.
+std::string presentationName(SearchPresentation mode)
+{
+    switch (mode)
+    {
+        case SearchPresentation::Detailed:
+            return "detailed";
+
+        case SearchPresentation::Compact:
+            return "compact";
+
+        case SearchPresentation::Count:
+            return "count";
+    }
+
+    return "compact";
+}
+
+// The number of individual occurrences of the pattern in one line. For a regular
+// expression every individual match is counted; for a literal, needle occurrences
+// are counted left to right, honouring the configured case sensitivity. This is
+// genuine counting over the line's own bytes: no match presentation is
+// constructed to produce it.
+std::size_t countLineOccurrences(bool regex, const std::regex& expression,
+                                 const std::string& pattern, bool caseSensitive,
+                                 const std::string& line)
+{
+    if (regex)
+    {
+        std::size_t count = 0;
+
+        for (std::sregex_iterator at(line.begin(), line.end(), expression);
+             at != std::sregex_iterator(); ++at)
+            ++count;
+
+        return count;
+    }
+
+    std::size_t offset = std::string::npos;
+
+    return caseSensitive ? countOccurrences(line, pattern, offset)
+                         : countOccurrencesIgnoringCase(line, pattern, offset);
+}
 
 }
 
@@ -389,7 +463,41 @@ bool FileSearchSettings::validate(std::string& message) const
         return false;
     }
 
+    // The configured default presentation must be one of the three declared
+    // modes: an unusable configuration is reported, never accommodated.
+    SearchPresentation mode;
+
+    if (!searchPresentationFromName(defaultPresentation, mode))
+    {
+        message = "the configured search presentation must be one of detailed,"
+                    " compact or count";
+        return false;
+    }
+
     return true;
+}
+
+bool searchPresentationFromName(std::string_view name, SearchPresentation& output)
+{
+    if (name == "detailed")
+    {
+        output = SearchPresentation::Detailed;
+        return true;
+    }
+
+    if (name == "compact")
+    {
+        output = SearchPresentation::Compact;
+        return true;
+    }
+
+    if (name == "count")
+    {
+        output = SearchPresentation::Count;
+        return true;
+    }
+
+    return false;
 }
 
 FileSearchWorker::FileSearchWorker(const StateMachineList& machines,
@@ -522,6 +630,20 @@ void FileSearchWorker::validate()
     includeBinary_ = booleanArgument(arguments_, "include_binary", false);
     includeIgnored_ = booleanArgument(arguments_, "include_ignored", false);
     afterFile_ = stringArgument(arguments_, "after_file", std::string());
+    // The presentation mode of this execution (Mission 12): requested per
+    // invocation, or the configured default when absent. An unknown mode is
+    // refused at the boundary rather than accommodated with a guess.
+    const std::string requestedPresentation =
+        stringArgument(arguments_, "presentation", settings_.defaultPresentation);
+
+    if (!searchPresentationFromName(requestedPresentation, presentationMode_))
+    {
+        outcome_.succeeded = false;
+        outcome_.error = failure(protocol::ProtocolFailure::InvalidArgument,
+                                  "the presentation must be one of detailed, compact or"
+                                  " count", false, true);
+        return;
+    }
 
     if (contextLines_ < 0 || (limit_ < 0) || (afterLine_ < 0))
     {
@@ -670,6 +792,18 @@ void FileSearchWorker::enumerate()
 
             if (isSkippedTraversalName(name))
                 continue;
+            // A symlink is not traversed as project source: its link target is not
+            // part of the searched tree, so the recursive traversal and the shell
+            // recursive-search equivalent agree on what is searched. A symlink
+            // supplied directly as the target is still searched: it is an explicit
+            // request, resolved exactly as supplied.
+            std::error_code symlinkError;
+            const std::filesystem::file_status entryStatus = entry.symlink_status(symlinkError);
+
+            if (!symlinkError && entryStatus.type() == std::filesystem::file_type::symlink)
+            {
+                continue;
+            }
 
             std::error_code entryError;
 
@@ -856,7 +990,18 @@ void FileSearchWorker::searchFile(const std::string& canonicalPath, long long af
         if (!matched)
             continue;
 
-        if (!presentMatch(canonicalPath, lineNumber, document.lines[index]))
+        // Count mode performs genuine counting over the scanned lines and never
+        // constructs a match presentation merely to count it.
+        if (presentationMode_ == SearchPresentation::Count)
+        {
+            countLine(canonicalPath,
+                      countLineOccurrences(regex_, expression_, pattern_, caseSensitive_,
+                                           document.lines[index]));
+            continue;
+        }
+
+        if (!presentMatch(canonicalPath, lineNumber, document.starts[index],
+                          document.lines[index].size(), document.lines[index]))
         {
             resultBounded_ = true;
             return;
@@ -865,9 +1010,9 @@ void FileSearchWorker::searchFile(const std::string& canonicalPath, long long af
         // Surrounding context lines are captured as evidence too, so a model
         // reading one match sees its surroundings without a second read.
         if (contextLines_ > 0)
-            appendContext(canonicalPath, document.lines, lineNumber, lineNumber);
+            appendContext(canonicalPath, document, lineNumber, lineNumber);
 
-        if (limit_ > 0 && static_cast<long long>(matchLines_.size()) >= limit_)
+        if (limit_ > 0 && static_cast<long long>(matches_.size()) >= limit_)
         {
             limitReached_ = true;
             truncated_ = true;
@@ -877,6 +1022,7 @@ void FileSearchWorker::searchFile(const std::string& canonicalPath, long long af
 }
 
 bool FileSearchWorker::presentMatch(const std::string& canonicalPath, long long lineNumber,
+                                    std::size_t byteOffset, std::size_t byteLength,
                                     const std::string& content)
 {
     // The continuation cursor advances to this position whether or not the
@@ -902,7 +1048,8 @@ bool FileSearchWorker::presentMatch(const std::string& canonicalPath, long long 
     // the fixed result members plus every presented match, with its exact
     // JSON serialization overhead. It stops the search independently of the
     // match-count limit and reports truncation truthfully.
-    const std::size_t cost = matchSerializedCost(canonicalPath, lineNumber, presented);
+    const std::size_t cost = matchSerializedCost(canonicalPath, lineNumber, byteOffset,
+                                                byteLength, presented);
 
     if (envelopeBaseBytes_ + serializedEstimate_ + cost > settings_.maximumResultBytes)
     {
@@ -914,7 +1061,9 @@ bool FileSearchWorker::presentMatch(const std::string& canonicalPath, long long 
                 ? settings_.maximumResultBytes - envelopeBaseBytes_ - serializedEstimate_
                 : 0;
 
-        const std::size_t minimalCost = matchSerializedCost(canonicalPath, lineNumber, std::string());
+        const std::size_t minimalCost =
+            matchSerializedCost(canonicalPath, lineNumber, byteOffset, byteLength,
+                                std::string());
 
         if (remaining >= minimalCost)
         {
@@ -924,14 +1073,25 @@ bool FileSearchWorker::presentMatch(const std::string& canonicalPath, long long 
             {
                 presented = presented.substr(0, text::truncateAtCharacterBoundary(presented, budget));
 
-                const std::size_t attemptCost = matchSerializedCost(canonicalPath, lineNumber, presented);
+                const std::size_t attemptCost =
+                    matchSerializedCost(canonicalPath, lineNumber, byteOffset,
+                                        byteLength, presented);
 
-                if (envelopeBaseBytes_ + serializedEstimate_ + attemptCost <= settings_.maximumResultBytes)
+                if (envelopeBaseBytes_ + serializedEstimate_ + attemptCost
+                    <= settings_.maximumResultBytes)
                 {
                     truncated_ = true;
                     serializedEstimate_ += attemptCost;
-                    matchLines_.push_back({ canonicalPath, lineNumber });
-                    matchContents_.push_back(std::move(presented));
+
+                    SearchMatch match;
+                    match.path = canonicalPath;
+                    match.line = lineNumber;
+                    match.byteOffset = byteOffset;
+                    match.byteLength = byteLength;
+                    match.content = std::move(presented);
+
+                    matches_.push_back(std::move(match));
+
                     resultBounded_ = true;
                     return false;
                 }
@@ -950,33 +1110,66 @@ bool FileSearchWorker::presentMatch(const std::string& canonicalPath, long long 
 
     serializedEstimate_ += cost;
 
-    matchLines_.push_back({ canonicalPath, lineNumber });
-    matchContents_.push_back(std::move(presented));
+    SearchMatch match;
+    match.path = canonicalPath;
+    match.line = lineNumber;
+    match.byteOffset = byteOffset;
+    match.byteLength = byteLength;
+    match.content = std::move(presented);
+
+    matches_.push_back(std::move(match));
 
     return true;
 }
 
+// Genuine count-mode accounting: the matching line and its individual
+// occurrences are counted over the scanned bytes. No match presentation is
+// constructed, so counting never depends on a bounded result page.
+void FileSearchWorker::countLine(const std::string& canonicalPath, std::size_t occurrences)
+{
+    ++totalMatchLines_;
+    totalOccurrences_ += static_cast<std::int64_t>(occurrences);
+
+    for (FileMatchCount& entry : fileCounts_)
+        if (entry.path == canonicalPath)
+        {
+            ++entry.matchLines;
+            entry.occurrences += static_cast<std::int64_t>(occurrences);
+            return;
+        }
+
+    FileMatchCount entry;
+    entry.path = canonicalPath;
+    entry.matchLines = 1;
+    entry.occurrences = static_cast<std::int64_t>(occurrences);
+
+    fileCounts_.push_back(entry);
+}
+
 void FileSearchWorker::appendContext(const std::string& canonicalPath,
-                                     const std::vector<std::string>& lines,
+                                     const SourceDocument& document,
                                      long long firstLine, long long lastLine)
 {
     // Context lines around the match are appended as additional evidence rows
-    // with their own line numbers, under the same byte bounds, so the
-    // structured result stays directly queryable and the readable text stays
-    // line-numbered.
+    // with their own line numbers, coordinates and byte offsets, under the same
+    // byte bounds, so the structured result stays directly queryable and the
+    // readable text stays line-numbered. A context row's relationship to its
+    // matching line is explicit rather than implied.
     const long long from = firstLine - contextLines_ < 1 ? 1 : firstLine - contextLines_;
     const long long to = lastLine + contextLines_;
 
     for (long long line = from; line <= to; ++line)
     {
-        if (line < 1 || line > static_cast<long long>(lines.size()))
+        if (line < 1 || line > static_cast<long long>(document.lines.size()))
             continue;
+
+        const std::size_t index = static_cast<std::size_t>(line) - 1;
 
         // Skip lines already captured to avoid duplication.
         bool alreadyCaptured = false;
 
-        for (std::size_t index = 0; index < matchLines_.size(); ++index)
-            if (matchLines_[index].first == canonicalPath && matchLines_[index].second == line)
+        for (const SearchMatch& match : matches_)
+            if (match.path == canonicalPath && match.line == line)
             {
                 alreadyCaptured = true;
                 break;
@@ -985,7 +1178,8 @@ void FileSearchWorker::appendContext(const std::string& canonicalPath,
         if (alreadyCaptured)
             continue;
 
-        if (!presentMatch(canonicalPath, line, lines[static_cast<std::size_t>(line) - 1]))
+        if (!presentMatch(canonicalPath, line, document.starts[index],
+                          document.lines[index].size(), document.lines[index]))
             return;
     }
 }
@@ -1026,6 +1220,7 @@ void FileSearchWorker::progress()
         const long long fileAfterLine = index == resumeIndex_ ? resumeAfterLine_ : 0;
 
         ++candidateIndex_;
+        ++scannedFiles_;
 
         searchFile(canonicalPath, fileAfterLine);
 
@@ -1061,44 +1256,60 @@ void FileSearchWorker::progress()
 
 void FileSearchWorker::assemble()
 {
-    // Human-readable plain text presentation for the model: every match is a
-    // "<path>:<line>: <content>" line. The matching content is presented
-    // exactly once, here, and never duplicated into the structured evidence.
-    std::string rendered;
-    rendered.reserve(matchLines_.size() * 24 + 1);
-
-    for (std::size_t index = 0; index < matchLines_.size(); ++index)
-    {
-        rendered += matchLines_[index].first;
-        rendered += ":";
-        rendered += std::to_string(matchLines_[index].second);
-        rendered += ": ";
-        rendered += matchContents_[index];
-        rendered += "\n";
-    }
-
-    // Structured, directly queryable WAS metadata: each row carries its
-    // canonical path and line number, never a second copy of the content.
+    // Structured, directly queryable WAS evidence: canonical path, line number
+    // and the byte offsets of the matching line in the scanned text. The
+    // matching content is presented exactly once, in the model-facing
+    // presentation, and is never duplicated into the structured rows.
     protocol::Value matches = protocol::Value::array(std::vector<protocol::Value>());
 
-    for (std::size_t index = 0; index < matchLines_.size(); ++index)
+    for (const SearchMatch& match : matches_)
     {
-        protocol::Value match = protocol::Value::object();
-        match.setMember("path", protocol::Value::text(matchLines_[index].first));
-        match.setMember("line", protocol::Value::integer(matchLines_[index].second));
-        matches.push(std::move(match));
+        protocol::Value row = protocol::Value::object();
+
+        row.setMember("path", protocol::Value::text(match.path));
+        row.setMember("line", protocol::Value::integer(match.line));
+        row.setMember("byte_offset",
+                      protocol::Value::integer(static_cast<std::int64_t>(match.byteOffset)));
+        row.setMember("byte_length",
+                      protocol::Value::integer(static_cast<std::int64_t>(match.byteLength)));
+
+        matches.push(std::move(row));
+    }
+
+    // The compatible human-readable plain text: every presented row rendered as
+    // path, line and content. Count mode constructs no such presentation: it
+    // counts genuine search results, never a massive detailed rendering.
+    std::string rendered;
+
+    if (presentationMode_ != SearchPresentation::Count)
+    {
+        rendered.reserve(matches_.size() * 24 + 1);
+
+        for (const SearchMatch& match : matches_)
+        {
+            rendered += match.path;
+            rendered += ":";
+            rendered += std::to_string(match.line);
+            rendered += ": ";
+            rendered += match.content;
+            rendered += "\n";
+        }
     }
 
     // Truthful continuation state: the cursor a follow-up search supplies as
     // after_file and after_line to continue without repeating the whole
-    // search. It is the last match position considered, so an oversized line
+    // search. It is the last position considered, so an oversized line
     // advances it and continuation never stalls.
     protocol::Value result = protocol::Value::object();
+
     result.setMember("path", protocol::Value::text(target_));
     result.setMember("pattern", protocol::Value::text(pattern_));
     result.setMember("regex", protocol::Value::boolean(regex_));
     result.setMember("case_sensitive", protocol::Value::boolean(caseSensitive_));
-    result.setMember("match_count", protocol::Value::integer(static_cast<std::int64_t>(matchLines_.size())));
+    result.setMember("presentation_mode",
+                     protocol::Value::text(presentationName(presentationMode_)));
+    result.setMember("match_count",
+                     protocol::Value::integer(static_cast<std::int64_t>(matches_.size())));
     result.setMember("matches", std::move(matches));
     result.setMember("text", protocol::Value::text(std::move(rendered)));
     result.setMember("complete", protocol::Value::boolean(!truncated_));
@@ -1106,35 +1317,127 @@ void FileSearchWorker::assemble()
     result.setMember("after_file", protocol::Value::text(cursorPath_));
     result.setMember("after_line", protocol::Value::integer(cursorLine_));
 
-    // The concise model-facing presentation supplied through the universal
-    // capability contract: each file's path once, then its matching lines as
-    // "<line>: <content>", grouped by filename; then the truthful summary and
-    // the actionable continuation. The structured result above retains the
-    // complete queryable evidence; the provider-facing delivery carries only
-    // this presentation, never the structured matches array alongside it.
-    std::string presentation;
-
-    std::size_t index = 0;
-
-    while (index < matchLines_.size())
+    // Count-mode accounting over the whole scanned set. A count derived from a
+    // bounded result page is never reported as the total number of matches.
+    if (presentationMode_ == SearchPresentation::Count)
     {
-        const std::string& path = matchLines_[index].first;
+        result.setMember("match_lines", protocol::Value::integer(totalMatchLines_));
+        result.setMember("match_occurrences", protocol::Value::integer(totalOccurrences_));
+        result.setMember("files_scanned", protocol::Value::integer(scannedFiles_));
 
-        presentation += path;
-        presentation += "\n";
+        protocol::Value perFile = protocol::Value::array(std::vector<protocol::Value>());
 
-        while (index < matchLines_.size() && matchLines_[index].first == path)
+        for (const FileMatchCount& entry : fileCounts_)
         {
-            presentation += std::to_string(matchLines_[index].second);
-            presentation += ": ";
-            presentation += matchContents_[index];
-            presentation += "\n";
-            ++index;
+            protocol::Value row = protocol::Value::object();
+
+            row.setMember("path", protocol::Value::text(entry.path));
+            row.setMember("match_lines", protocol::Value::integer(entry.matchLines));
+            row.setMember("match_occurrences",
+                          protocol::Value::integer(entry.occurrences));
+
+            perFile.push(std::move(row));
         }
+
+        result.setMember("per_file", std::move(perFile));
     }
 
-    presentation += std::to_string(static_cast<std::int64_t>(matchLines_.size()));
-    presentation += matchLines_.size() == 1 ? " match returned." : " matches returned.";
+    // The model-facing presentation supplied through the universal capability
+    // contract. The structured result above retains the complete queryable
+    // evidence; the provider-facing delivery carries only this presentation,
+    // never the structured matches array alongside it.
+    std::string presentation;
+
+    if (presentationMode_ == SearchPresentation::Count)
+    {
+        // Counts without returning every matching source line. Matching-line
+        // counts and individual occurrence counts are stated separately.
+        presentation = std::to_string(totalMatchLines_)
+                     + (totalMatchLines_ == 1 ? " matching line" : " matching lines")
+                     + " and " + std::to_string(totalOccurrences_)
+                     + (totalOccurrences_ == 1 ? " match occurrence"
+                           : " match occurrences")
+                     + " across " + std::to_string(scannedFiles_)
+                     + (scannedFiles_ == 1 ? " scanned file" : " scanned files") + ".";
+
+        for (const FileMatchCount& entry : fileCounts_)
+        {
+            presentation += "\n";
+            presentation += entry.path;
+            presentation += ": ";
+            presentation += std::to_string(entry.matchLines);
+            presentation += (entry.matchLines == 1 ? " matching line, "
+                                                  : " matching lines, ");
+            presentation += std::to_string(entry.occurrences);
+            presentation += (entry.occurrences == 1 ? " occurrence" : " occurrences");
+        }
+
+        // Completeness is stated, never assumed.
+        if (truncated_ || resultBounded_ || limitReached_ || cancellationRequested_.load())
+            presentation += "\nThe search was bounded, cancelled or cut at its configured"
+                            " bounds; these counts cover only what was actually scanned"
+                            " and are not the total number of matches.";
+        else
+            presentation += "\nThese counts cover the whole scanned set.";
+    }
+    else if (presentationMode_ == SearchPresentation::Detailed)
+    {
+        // Source coordinates and byte offsets accompany every row, and each
+        // file's canonical identity is stated exactly once.
+        std::size_t at = 0;
+
+        while (at < matches_.size())
+        {
+            const std::string& path = matches_[at].path;
+
+            presentation += path;
+            presentation += "\n";
+
+            while (at < matches_.size() && matches_[at].path == path)
+            {
+                presentation += "  line ";
+                presentation += std::to_string(matches_[at].line);
+                presentation += ", byte ";
+                presentation += std::to_string(matches_[at].byteOffset);
+                presentation += ", ";
+                presentation += std::to_string(matches_[at].byteLength);
+                presentation += " bytes: ";
+                presentation += matches_[at].content;
+                presentation += "\n";
+                ++at;
+            }
+        }
+
+        presentation += std::to_string(static_cast<std::int64_t>(matches_.size()));
+        presentation += matches_.size() == 1 ? " match returned." : " matches returned.";
+    }
+    else
+    {
+        // Compact: each file's canonical identity exactly once, then its
+        // matching lines as "<line>: <content>". No complete path, JSON
+        // framing or unrelated metadata is repeated for every match.
+        std::size_t at = 0;
+
+        while (at < matches_.size())
+        {
+            const std::string& path = matches_[at].path;
+
+            presentation += path;
+            presentation += "\n";
+
+            while (at < matches_.size() && matches_[at].path == path)
+            {
+                presentation += std::to_string(matches_[at].line);
+                presentation += ": ";
+                presentation += matches_[at].content;
+                presentation += "\n";
+                ++at;
+            }
+        }
+
+        presentation += std::to_string(static_cast<std::int64_t>(matches_.size()));
+        presentation += matches_.size() == 1 ? " match returned." : " matches returned.";
+    }
 
     if (limitReached_ || resultBounded_)
     {
@@ -1296,28 +1599,43 @@ const protocol::CapabilityDeclaration& NativeFileSearchCapability::declaration()
 
         declaration.namespaceName = fileNamespace;
         declaration.description =
-            "Bounded native source discovery. Searches one file or a directory "
-            "recursively for literal text or a regular expression, respecting "
-            ".gitignore rules and excluding binary files by default. The model-facing "
-            "presentation groups matching lines under each file's path once, followed "
-            "by \"<line>: <content>\" lines, with a truthful match summary and an "
-            "actionable continuation cursor. Path-and-line metadata is retained as "
-            "structured WAS evidence, with truthful truncation reporting. No indexing "
-            "subsystem exists and no external shell command is ever invoked.";
+            "Bounded native source discovery. Searches one file or a directory"
+            " recursively for literal text or a regular expression, respecting"
+            " .gitignore rules and excluding binary files by default. Preferred for"
+            " ordinary source searching, line-numbered structural enumeration,"
+            " recursive cross-file searching and count-only searching; a regex search"
+            " finds matching text and is not compiler-level semantic analysis."
+            " Three presentation modes: compact (default, line-numbered content grouped"
+            " under each canonical file identity once), detailed (structured match rows"
+            " with source coordinates and byte offsets) and count (counts without"
+            " returning every matching line). Path, line and byte-offset metadata is"
+            " retained as structured WAS evidence, with truthful truncation reporting. No indexing subsystem exists and no external shell command is invoked.";
         declaration.origin = nativeHostingOrigin;
 
         declaration.operations.push_back(operation(
             "search",
-            "Search a file or a directory recursively for the pattern. regex "
-            "selects regular-expression matching, case_sensitive selects "
-            "case-sensitive literal matching (default true), glob filters "
-            "filenames, context_lines captures surrounding lines, limit bounds "
-            "the result count, after_file and after_line continue a previous "
-            "bounded result without repeating it, include_binary and "
-            "include_ignored opt into binary and ignored files. The presented "
-            "result is bounded in serialized bytes and reports truncation "
-            "truthfully. Example: {\"path\":\"engine/src\",\"pattern\":\"TODO\","
-            "\"glob\":\"*.cpp\"}.",
+            "Search one file or a directory recursively for the pattern. Preferred "
+            "over shell grep for ordinary source searching, line-numbered structural "
+            "enumeration, recursive cross-file searching and count-only searching. "
+            "presentation selects how results are returned: compact (default) groups "
+            "matching lines under each canonical file identity once as line-numbered "
+            "content with a truthful count summary; detailed carries each match's line, "
+            "byte offset and byte length alongside its content; count returns "
+            "matching-line counts, individual match occurrence counts and per-file "
+            "counts without returning every matching line. regex selects "
+            "regular-expression matching; a regex finds matching text and is not "
+            "compiler-level semantic analysis. Alternation groups patterns, so one "
+            "pattern containing a pipe matches any of its alternatives. case_sensitive "
+            "defaults true. glob filters filenames during recursive traversal, and a "
+            "directory path searches recursively across files. context_lines captures "
+            "surrounding lines. limit bounds the result count, and after_file with "
+            "after_line continue a bounded result without repeating it. include_binary "
+            "and include_ignored opt into binary and ignored files. Results are bounded "
+            "in serialized bytes and report truncation truthfully; a count derived from "
+            "a bounded page is never the total number of matches. Structural anchor "
+            "enumeration uses path engine/src, pattern ^(class|struct) with regex true, "
+            "glob *.cpp and presentation compact. Frequency analysis uses path "
+            "engine/src, pattern reconcile and presentation count.",
             "file_search",
             {
                 parameter("path", "string", "The file to search, or the directory to search"
@@ -1333,9 +1651,10 @@ const protocol::CapabilityDeclaration& NativeFileSearchCapability::declaration()
                           " \"*.cpp\". Empty matches every filename.", false),
                 parameter("context_lines", "integer", "Surrounding context lines captured with"
                           " each match. 0 captures none (default).", false),
-                parameter("limit", "integer", "Maximum number of matches to return. 0 or"
-                          " omitted returns every match within the scan and serialized"
-                          " bounds.", false),
+                parameter("limit", "integer", "Maximum number of matching lines to "
+                          "return. 0 or omitted returns every match within the scan and "
+                          "serialized bounds. In count mode it does not bound counting: "
+                          "counts cover the whole scanned set.", false),
                 parameter("after_file", "string", "Continue a previous bounded result: resume"
                           " at this file, after after_line. Empty searches from the top.", false),
                 parameter("after_line", "integer", "Continue a previous result: only matches"
@@ -1343,7 +1662,14 @@ const protocol::CapabilityDeclaration& NativeFileSearchCapability::declaration()
                 parameter("include_binary", "boolean", "Search binary files too (default false:"
                           " binary files are excluded from text searches).", false),
                 parameter("include_ignored", "boolean", "Search .gitignore-ignored files too"
-                          " (default false: ignored files and directories are excluded).", false)
+                          " (default false: ignored files and directories are excluded).",
+                          false),
+                parameter("presentation", "string", "How results are returned: compact "
+                          "(default) groups matching lines under each canonical file "
+                          "identity once; detailed carries each match's line, byte offset "
+                          "and byte length; count returns matching-line and occurrence "
+                          "counts per file without returning every matching line.",
+                          false)
             },
             false));
 

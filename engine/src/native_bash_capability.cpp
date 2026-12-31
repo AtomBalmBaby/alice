@@ -66,9 +66,18 @@ bool NativeBashSettings::validate(std::string& message) const
         return false;
     }
 
-    if (maximumOutputBytes == 0)
+    // Zero states unbounded durable retention explicitly: it is a legitimate
+    // operator choice, never an unusable bound.
+
+    if (outputReadPageBytes == 0)
     {
-        message = "the bash output bound must be positive";
+        message = "the retained-output retrieval page bound must be positive";
+        return false;
+    }
+
+    if (outputSearchMatches == 0)
+    {
+        message = "the retained-output search match bound must be positive";
         return false;
     }
 
@@ -271,18 +280,21 @@ const protocol::CapabilityDeclaration& NativeBashCapability::declaration() const
 
         outputReadOperation.name = "output.read";
         outputReadOperation.description =
-            "Read the selected execution's captured stdout or stderr in bounded pages, with "
-            "continuation by position. It never re-executes the command; a result that was "
-            "never committed stays missing, and an empty page at the end is not a failure. "
-            "The page bound is a model-facing delivery limit, separate from the durable "
-            "output retention bound.",
+            "Read the selected execution's captured stdout or stderr in bounded pages, "
+            "with continuation by position. It never re-executes the command; a result "
+            "that was never committed stays missing, and an empty page at the end is "
+            "not a failure. The configured retrieval page bound is a model-facing "
+            "delivery limit, separate from the durable retention bound. discardedBytes "
+            "reports the bytes drained beyond retention: they are not retained and are "
+            "not retrievable.";
         outputReadOperation.resultType = "bash_output_read";
         outputReadOperation.parameters = {
             parameter("executionId", "string", "The selected execution's identity.", true),
             parameter("stream", "string", "The captured stream: stdout or stderr.", false),
             parameter("offset", "integer", "The byte offset to read from. Default 0.", false),
             parameter("limit", "integer", "The maximum bytes to return in this page. "
-                      "Default 5000; the page bound caps it and reports when it did.", false)
+                      "Default 5000; the configured retrieval page bound caps it and "
+                      "reports when it did.", false)
         };
         outputReadOperation.receiverDependent = true;
 
@@ -292,18 +304,25 @@ const protocol::CapabilityDeclaration& NativeBashCapability::declaration() const
 
         outputGrepOperation.name = "output.grep";
         outputGrepOperation.description =
-            "Search the selected execution's captured stdout or stderr, returning complete "
-            "matching lines with byte offsets and line numbers. Exactly one of regex or "
-            "literal must be supplied. It never re-executes the command, and zero matches "
-            "is a success, never a failure.",
+            "Search the selected execution's captured stdout or stderr over its whole "
+            "retained stream, returning complete matching lines with line numbers and "
+            "byte offsets. Exactly one of regex or literal must be supplied. matchCount "
+            "is the number of matching lines this page presents; totalMatches is the "
+            "truthful total over the whole retained stream, so a bounded page is never "
+            "described as the total. afterLine continues a previous search. It never "
+            "re-executes the command, and zero matches is a success, never a failure.";
         outputGrepOperation.resultType = "bash_output_search";
         outputGrepOperation.parameters = {
             parameter("executionId", "string", "The selected execution's identity.", true),
             parameter("stream", "string", "The captured stream: stdout or stderr.", false),
             parameter("regex", "string", "The regular expression to match.", false),
             parameter("literal", "string", "The literal text to match.", false),
-            parameter("limit", "integer", "The maximum number of matching lines to return. "
-                      "Default 1000.", false)
+            parameter("limit", "integer", "The maximum number of matching lines to "
+                      "present in this page. The default is the configured search "
+                      "bound.", false),
+            parameter("after_line", "integer", "Continue a previous search: present only "
+                      "matching lines after this line number. Default 0 presents from "
+                      "the top.", false)
         };
         outputGrepOperation.receiverDependent = true;
 
@@ -502,7 +521,14 @@ protocol::InvocationOutcome NativeBashCapability::runCommand(const protocol::Inv
 
         if (found != sessions_.end())
         {
-            session = found->second;
+            // A finished instance holds no execution thread, so a command queued
+            // into it could never be progressed or settled. A session that
+            // finished because its shell ended is therefore treated as absent
+            // here: this command re-establishes it below. A session that was
+            // explicitly closed stays closed, so its next command is refused
+            // truthfully at admission rather than silently re-opened.
+            if (!found->second->isFinished() || found->second->shutdownRequested())
+                session = found->second;
         }
         else if (sessions_.size() >= settings_.maximumConcurrentSessions)
         {
@@ -633,7 +659,16 @@ std::shared_ptr<workers::BashSessionWorker> NativeBashCapability::ensureSession(
     const auto found = sessions_.find(key);
 
     if (found != sessions_.end())
-        return found->second;
+    {
+        // The same boundary as admission: a finished instance has no execution
+        // thread left and would never settle a command queued into it. A session
+        // whose shell ended is retired here and this command establishes its
+        // replacement, so a dead shell is never a dead end for the session.
+        if (!found->second->isFinished() || found->second->shutdownRequested())
+            return found->second;
+
+        sessions_.erase(found);
+    }
 
     if (sessions_.size() >= settings_.maximumConcurrentSessions)
         return nullptr;
@@ -666,7 +701,7 @@ std::shared_ptr<workers::BashSessionWorker> NativeBashCapability::ensureSession(
         machines_.create<workers::BashSessionWorker>(
             key, std::shared_ptr<session::SessionStore>(), workingDirectory,
             std::chrono::milliseconds(50), shellSettings, settings_.nowTracker,
-            settings_.maximumQueueDepth);
+            settings_.maximumQueueDepth, settings_.presentation);
 
     sessions_[key] = session;
 
@@ -927,10 +962,11 @@ bool NativeBashCapability::observeStoreOperation(session::Submitted<session::Too
 namespace
 {
 
-// The committed stdout and stderr of one execution, parsed from its committed
-// result record. Absence stays absence; nothing is invented in its place.
+// The committed evidence of one execution, parsed from its committed result
+// record: the separately retained stdout and stderr and their truthful
+// discarded counts. Absence stays absence; nothing is invented in its place.
 bool committedStreams(const session::ToolResultOutcome& record,
-                      std::string& stdoutData, std::string& stderrData, std::string& message)
+                      CommittedExecutionEvidence& evidence, std::string& message)
 {
     message.clear();
 
@@ -946,10 +982,22 @@ bool committedStreams(const session::ToolResultOutcome& record,
     const json::Node& root = document.root();
 
     if (const json::Node* output = root.member("output"))
-        output->asString(stdoutData, parseMessage);
+        output->asString(evidence.stdoutData, parseMessage);
 
     if (const json::Node* error = root.member("stderr"))
-        error->asString(stderrData, parseMessage);
+        error->asString(evidence.stderrData, parseMessage);
+
+    std::int64_t discarded = 0;
+
+    if (const json::Node* count = root.member("stdoutDiscarded"))
+        if (count->asInteger(discarded, parseMessage) && discarded > 0)
+            evidence.stdoutDiscarded = static_cast<std::uint64_t>(discarded);
+
+    discarded = 0;
+
+    if (const json::Node* count = root.member("stderrDiscarded"))
+        if (count->asInteger(discarded, parseMessage) && discarded > 0)
+            evidence.stderrDiscarded = static_cast<std::uint64_t>(discarded);
 
     return true;
 }
@@ -957,8 +1005,7 @@ bool committedStreams(const session::ToolResultOutcome& record,
 } // namespace
 
 bool NativeBashCapability::retrieveCommittedStreams(const protocol::InvocationRequest& request,
-                                                    std::string& stdoutData,
-                                                    std::string& stderrData,
+                                                    CommittedExecutionEvidence& evidence,
                                                     std::string& stream,
                                                     protocol::ProtocolError& error)
 {
@@ -1049,7 +1096,7 @@ bool NativeBashCapability::retrieveCommittedStreams(const protocol::InvocationRe
 
     std::string message;
 
-    if (!committedStreams(record, stdoutData, stderrData, message))
+    if (!committedStreams(record, evidence, message))
     {
         ++refusedExecutionCount_;
 
@@ -1283,11 +1330,10 @@ protocol::InvocationOutcome NativeBashCapability::executionCancel(const protocol
 protocol::InvocationOutcome NativeBashCapability::outputRead(const protocol::InvocationRequest& request,
                                                               protocol::ProtocolError& error)
 {
-    std::string stdoutData;
-    std::string stderrData;
+    CommittedExecutionEvidence evidence;
     std::string stream;
 
-    if (!retrieveCommittedStreams(request, stdoutData, stderrData, stream, error))
+    if (!retrieveCommittedStreams(request, evidence, stream, error))
         return refusal(error, error.failure, error.message, error.executed, error.retryable);
 
     const std::int64_t offset = integerArgument(request.arguments, "offset", 0);
@@ -1310,10 +1356,12 @@ protocol::InvocationOutcome NativeBashCapability::outputRead(const protocol::Inv
                         "the limit must be positive", false, false);
     }
 
-    // The model-facing delivery page bound is separate from the durable output
-    // retention bound: it caps this page and reports when it did, never
-    // silently.
-    constexpr std::int64_t maximumPageBytes = 64 * 1024;
+    // The model-facing delivery page bound is separately configured and separate
+    // from the durable output retention bound: it caps this page and reports
+    // when it did, never silently. It is read from the engine configuration
+    // rather than from a hardcoded limit.
+    const std::int64_t maximumPageBytes =
+        static_cast<std::int64_t>(settings_.outputReadPageBytes);
 
     bool pageCapped = false;
 
@@ -1323,7 +1371,8 @@ protocol::InvocationOutcome NativeBashCapability::outputRead(const protocol::Inv
         pageCapped = true;
     }
 
-    const std::string& data = (stream == "stderr") ? stderrData : stdoutData;
+    const std::string& data =
+        (stream == "stderr") ? evidence.stderrData : evidence.stdoutData;
 
     std::string page;
     std::size_t bytesRead = 0;
@@ -1354,6 +1403,13 @@ protocol::InvocationOutcome NativeBashCapability::outputRead(const protocol::Inv
     result.setMember("bytesRead", protocol::Value::integer(static_cast<std::int64_t>(bytesRead)));
     result.setMember("text", protocol::Value::text(page));
     result.setMember("availableBytes", protocol::Value::integer(static_cast<std::int64_t>(data.size())));
+    // The discarded count of this stream: those bytes were drained beyond the
+    // durable retention bound, so they are not retained and are never reported
+    // as retrievable.
+    result.setMember("discardedBytes",
+                     protocol::Value::integer(stream == "stderr"
+                         ? static_cast<std::int64_t>(evidence.stderrDiscarded)
+                         : static_cast<std::int64_t>(evidence.stdoutDiscarded)));
 
     if (pageCapped)
         result.setMember("pageCapped", protocol::Value::boolean(true));
@@ -1368,13 +1424,12 @@ protocol::InvocationOutcome NativeBashCapability::outputRead(const protocol::Inv
 }
 
 protocol::InvocationOutcome NativeBashCapability::outputGrep(const protocol::InvocationRequest& request,
-                                                              protocol::ProtocolError& error)
+                                                             protocol::ProtocolError& error)
 {
-    std::string stdoutData;
-    std::string stderrData;
+    CommittedExecutionEvidence evidence;
     std::string stream;
 
-    if (!retrieveCommittedStreams(request, stdoutData, stderrData, stream, error))
+    if (!retrieveCommittedStreams(request, evidence, stream, error))
         return refusal(error, error.failure, error.message, error.executed, error.retryable);
 
     const protocol::Value* regexValue = request.arguments.member("regex");
@@ -1401,55 +1456,13 @@ protocol::InvocationOutcome NativeBashCapability::outputGrep(const protocol::Inv
     else
         literalValue->asString(pattern);
 
-    const std::string& data = (stream == "stderr") ? stderrData : stdoutData;
-
-    std::vector<protocol::Value> matches;
-    std::int64_t matchLimit = integerArgument(request.arguments, "limit", 1000);
-
-    if (matchLimit <= 0)
-        matchLimit = 1000;
-
-    if (matchLimit > 1000)
-        matchLimit = 1000;
-
-    // Complete matching lines with byte offsets and line numbers, over the
-    // committed bytes. Zero matches is a success, never a failure.
-    std::size_t line = 1;
-    std::size_t lineStart = 0;
+    std::regex expression;
 
     if (hasRegex)
     {
         try
         {
-            const std::regex expression(pattern, std::regex::ECMAScript);
-
-            for (std::size_t i = 0; i <= data.size(); ++i)
-            {
-                const bool boundary = (i == data.size()) || data[i] == '\n';
-
-                if (!boundary)
-                    continue;
-
-                const std::string lineText = data.substr(lineStart, i - lineStart);
-
-                if (std::regex_search(lineText, expression))
-                {
-                    protocol::Value match = protocol::Value::object();
-
-                    match.setMember("line", protocol::Value::integer(static_cast<std::int64_t>(line)));
-                    match.setMember("byteOffset", protocol::Value::integer(static_cast<std::int64_t>(lineStart)));
-                    match.setMember("byteLength", protocol::Value::integer(static_cast<std::int64_t>(lineText.size())));
-                    match.setMember("text", protocol::Value::text(lineText));
-
-                    matches.push_back(std::move(match));
-
-                    if (static_cast<std::int64_t>(matches.size()) >= matchLimit)
-                        break;
-                }
-
-                ++line;
-                lineStart = i + 1;
-            }
+            expression = std::regex(pattern, std::regex::ECMAScript);
         }
         catch (const std::regex_error& rejection)
         {
@@ -1460,54 +1473,190 @@ protocol::InvocationOutcome NativeBashCapability::outputGrep(const protocol::Inv
                             false, false);
         }
     }
-    else
+
+    std::int64_t matchLimit =
+        integerArgument(request.arguments, "limit",
+                        static_cast<std::int64_t>(settings_.outputSearchMatches));
+
+    if (matchLimit <= 0)
+        matchLimit = static_cast<std::int64_t>(settings_.outputSearchMatches);
+
+    // Continuation: only matching lines after this line number are presented.
+    const std::int64_t afterLine = integerArgument(request.arguments, "after_line", 0);
+
+    if (afterLine < 0)
     {
-        for (std::size_t i = 0; i <= data.size(); ++i)
-        {
-            const bool boundary = (i == data.size()) || data[i] == '\n';
+        ++refusedExecutionCount_;
 
-            if (!boundary)
-                continue;
-
-            const std::string lineText = data.substr(lineStart, i - lineStart);
-
-            if (lineText.find(pattern) != std::string::npos)
-            {
-                protocol::Value match = protocol::Value::object();
-
-                match.setMember("line", protocol::Value::integer(static_cast<std::int64_t>(line)));
-                match.setMember("byteOffset", protocol::Value::integer(static_cast<std::int64_t>(lineStart)));
-                match.setMember("byteLength", protocol::Value::integer(static_cast<std::int64_t>(lineText.size())));
-                match.setMember("text", protocol::Value::text(lineText));
-
-                matches.push_back(std::move(match));
-
-                if (static_cast<std::int64_t>(matches.size()) >= matchLimit)
-                    break;
-            }
-
-            ++line;
-            lineStart = i + 1;
-        }
+        return refusal(error, protocol::ProtocolFailure::InvalidArgument,
+                        "after_line must not be negative", false, false);
     }
+
+    const std::string& data =
+        (stream == "stderr") ? evidence.stderrData : evidence.stdoutData;
+
+    // The model-facing presented-text bound, configured independently of the
+    // durable retention bound and of the retained stream's own size.
+    const std::int64_t presentationBytes =
+        static_cast<std::int64_t>(settings_.outputReadPageBytes);
+
+    std::vector<protocol::Value> matches;
+    std::string rendered;
+
+    std::int64_t scannedLines = 0;
+    std::int64_t totalMatches = 0;
+    std::int64_t cursor = afterLine;
+    bool bounded = false;
+
+    // The whole retained stream is scanned, so the reported total is the truthful
+    // total and never a count derived from a truncated page. The presented
+    // portion is bounded independently, and the retained output is never copied
+    // into a temporary file or anywhere else to search it.
+    //
+    // The scan position is deliberately independent of the continuation cursor.
+    // Continuing to scan in order to account for the aggregate total must never
+    // advance the pagination cursor beyond unpresented matches: the cursor is the
+    // last presented match, so continuation resumes exactly after this page and
+    // the remaining matching lines are never skipped past it. The one exception
+    // is a byte-bound cut, where the cursor advances past the cut line so
+    // continuation cannot stall on an oversized line.
+    std::size_t line = 1;
+    std::size_t lineStart = 0;
+
+    for (std::size_t at = 0; at <= data.size(); ++at)
+    {
+        const bool boundary = (at == data.size()) || data[at] == '\n';
+
+        if (!boundary)
+            continue;
+
+        // A terminal newline is not an extra source line, and an empty stream
+        // has no lines: the scanned count states the actual line count rather
+        // than counting an empty trailing segment.
+        if (at == data.size() && (data.empty() || data[at - 1] == '\n'))
+            break;
+
+        const std::string lineText = data.substr(lineStart, at - lineStart);
+
+        ++scannedLines;
+
+        const bool matched = hasRegex
+            ? std::regex_search(lineText, expression)
+            : lineText.find(pattern) != std::string::npos;
+
+        if (matched)
+        {
+            ++totalMatches;
+
+            const std::int64_t lineNumber = static_cast<std::int64_t>(line);
+
+            if (lineNumber > afterLine)
+            {
+                const bool presented =
+                    static_cast<std::int64_t>(matches.size()) < matchLimit;
+
+                const std::string row = std::to_string(lineNumber) + ": " + lineText + "\n";
+
+                if (presented &&
+                    static_cast<std::int64_t>(rendered.size()) +
+                        static_cast<std::int64_t>(row.size()) <= presentationBytes)
+                {
+                    rendered += row;
+
+                    protocol::Value match = protocol::Value::object();
+
+                    match.setMember("line", protocol::Value::integer(lineNumber));
+                    match.setMember("byteOffset",
+                                    protocol::Value::integer(static_cast<std::int64_t>(lineStart)));
+                    match.setMember("byteLength",
+                                    protocol::Value::integer(static_cast<std::int64_t>(lineText.size())));
+                    match.setMember("text", protocol::Value::text(lineText));
+
+                    matches.push_back(std::move(match));
+
+                    // The continuation cursor is the last presented match, so
+                    // continuation resumes exactly after this page.
+                    cursor = lineNumber;
+                }
+                else if (!presented)
+                {
+                    // The match-count bound cut this page: reported rather than
+                    // concealed, and the retained stream is untouched by it. The
+                    // cursor stays at the last presented match, so the remaining
+                    // matching lines are not skipped past the page.
+                    bounded = true;
+                }
+                else
+                {
+                    // The presented byte bound cut this page: the cursor advances
+                    // past this line so continuation never stalls on an oversized
+                    // line, and the cut is reported.
+                    bounded = true;
+                    cursor = lineNumber;
+                }
+            }
+        }
+
+        ++line;
+        lineStart = at + 1;
+    }
+
+    const std::int64_t presentedCount = static_cast<std::int64_t>(matches.size());
 
     protocol::Value result = protocol::Value::object();
 
     result.setMember("executionId", protocol::Value::text(request.receiver));
     result.setMember("stream", protocol::Value::text(stream));
-    // The match count is computed before the matches vector is moved: the
-    // move empties it, and a count read afterwards would be zero — a fabricated
-    // absence rather than the observed fact.
-    const std::int64_t matchCountValue = static_cast<std::int64_t>(matches.size());
-
+    result.setMember("pattern", protocol::Value::text(pattern));
+    result.setMember("regex", protocol::Value::boolean(hasRegex));
     result.setMember("matches", protocol::Value::array(std::move(matches)));
-    result.setMember("matchCount", protocol::Value::integer(matchCountValue));
+    // matchCount is what this page presents; it is never described as the total.
+    result.setMember("matchCount", protocol::Value::integer(presentedCount));
+    // The truthful total over the whole retained stream.
+    result.setMember("totalMatches", protocol::Value::integer(totalMatches));
+    result.setMember("scannedLines", protocol::Value::integer(scannedLines));
+    result.setMember("complete", protocol::Value::boolean(!bounded));
+    result.setMember("bounded", protocol::Value::boolean(bounded));
+    result.setMember("afterLine", protocol::Value::integer(cursor));
+    result.setMember("discardedBytes",
+                     protocol::Value::integer(stream == "stderr"
+                         ? static_cast<std::int64_t>(evidence.stderrDiscarded)
+                         : static_cast<std::int64_t>(evidence.stdoutDiscarded)));
+
+    // The concise model-facing presentation: the truthful accounting, the bounded
+    // matching lines and the actionable continuation. The structured evidence
+    // above stays queryable through WAS and is never transmitted alongside it.
+    std::string presentation =
+        "Retained " + stream + " search for \"" + pattern + "\" ("
+        + (hasRegex ? "regex" : "literal") + "): " + std::to_string(totalMatches)
+        + " matching lines of " + std::to_string(scannedLines) + " scanned; "
+        + std::to_string(presentedCount) + " presented.";
+
+    if (!rendered.empty())
+        presentation += "\n" + rendered;
+
+    if (bounded)
+    {
+        presentation += "\nMore matching lines are available; the presented bound cut"
+                        " this page.";
+        presentation += "\nContinuation: bash.execution.output.grep executionId="
+                        + request.receiver + " afterLine=" + std::to_string(cursor);
+    }
+
+    const std::int64_t discarded = stream == "stderr"
+        ? static_cast<std::int64_t>(evidence.stderrDiscarded)
+        : static_cast<std::int64_t>(evidence.stdoutDiscarded);
+
+    if (discarded > 0)
+        presentation += "\nDiscarded bytes (" + std::to_string(discarded)
+                      + ") are not retained and are not retrievable.";
 
     protocol::InvocationOutcome outcome;
 
     outcome.succeeded = true;
     outcome.resultType = "bash_output_search";
     outcome.result = std::move(result);
+    outcome.presentation = std::move(presentation);
 
     return outcome;
 }

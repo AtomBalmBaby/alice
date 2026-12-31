@@ -243,11 +243,9 @@ bool ShellSessionSettings::validate(std::string& message) const
         return false;
     }
 
-    if (maximumOutputBytes == 0)
-    {
-        message = "the output bound must be positive";
-        return false;
-    }
+    // Zero states unbounded retention explicitly and is a legitimate operator
+    // choice; the bound is applied per stream and reported when it is reached.
+    // A bound of zero is not an unusable configuration.
 
     if (dispatchDeadline.count() < 0)
     {
@@ -600,7 +598,12 @@ void PersistentShellSession::readStream(int descriptor, std::string& retained,
         bytesRead += static_cast<std::size_t>(received);
         ++outcome_.chunkCount;
 
-        if (retained.size() < settings_.maximumOutputBytes)
+        // Zero states unbounded retention: every byte read is retained.
+        if (settings_.maximumOutputBytes == 0)
+        {
+            retained.append(buffer, static_cast<std::size_t>(received));
+        }
+        else if (retained.size() < settings_.maximumOutputBytes)
         {
             const std::size_t remaining = settings_.maximumOutputBytes - retained.size();
             const std::size_t take = static_cast<std::size_t>(received) < remaining
@@ -614,7 +617,8 @@ void PersistentShellSession::readStream(int descriptor, std::string& retained,
         else
         {
             // Output beyond the bound is drained so the command is never
-            // obstructed; the discarded count is stated truthfully.
+            // obstructed; the discarded count is stated truthfully. Discarded
+            // bytes are not retained and are never reported as retrievable.
             discarded += static_cast<std::size_t>(received);
             bounded = true;
         }

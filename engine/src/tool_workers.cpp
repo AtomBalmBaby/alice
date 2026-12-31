@@ -10,6 +10,7 @@
 #include "alice/engine/tool_workers.h"
 #include "alice/engine/project_registry.h"
 #include "alice/engine/tool_repetition.h"
+#include "alice/engine/text_sanitize.h"
 
 #include <chrono>
 #include <cstdio>
@@ -571,18 +572,22 @@ std::int64_t epochMillisNow()
 }
 
 BashSessionWorker::BashSessionWorker(std::string sessionId,
-                                     std::shared_ptr<session::SessionStore> store,
-                                     std::string workingDirectory,
-                                     std::chrono::milliseconds pollInterval,
-                                     const ::alice::engine::execution::ShellSessionSettings&
-                                         shellSettings,
-                                     session::NowTracker* nowTracker,
-                                     std::size_t maximumQueueDepth)
+                      std::shared_ptr<session::SessionStore> store,
+                      std::string workingDirectory,
+                      std::chrono::milliseconds pollInterval,
+                      const ::alice::engine::execution::ShellSessionSettings&
+                          shellSettings,
+                      session::NowTracker* nowTracker,
+                      std::size_t maximumQueueDepth,
+                      const BashPresentationSettings& presentationSettings)
     : sessionId_(std::move(sessionId)),
       store_(std::move(store)),
       pollInterval_(pollInterval),
       nowTracker_(nowTracker),
       maximumQueueDepth_(maximumQueueDepth),
+      // The independently configurable model-facing presentation bound: a delivery
+      // budget only, never a retention bound.
+      presentationSettings_(presentationSettings),
       // The session's one genuine persistent shell process. This worker keeps
       // its own lifecycle and settlement; the shell, its dispatches, its
       // independently captured streams, its deadline, its cancellation and its
@@ -627,6 +632,12 @@ std::string BashSessionWorker::describeState(StateValue value) const
 bool BashSessionWorker::submitWork(const BashWorkItem& item)
 {
     if (shutdownRequested_.load())
+        return false;
+
+    // An instance that has finished holds no execution thread left: work queued
+    // into it could never be progressed and could never settle, so it is refused
+    // truthfully rather than admitted into an instance that is already gone.
+    if (isFinished())
         return false;
 
     {
@@ -826,42 +837,118 @@ void BashSessionWorker::settleQueued(const std::string& reason, bool executed)
             item.emitter->settle(item.correlationId, outcome);
     }
 }
-// The concise model-facing presentation of one settled command execution,
-// supplied through the universal result presentation channel: the actionable
-// facts the model needs — the actual exit status, the separately captured
-// streams, the truthful retention state and the retained-output retrieval
-// identity. The authoritative structured result is never altered by it.
-std::string presentCommandOutcome(const ::alice::engine::execution::DispatchOutcome& outcome,
-                                   const std::string& executionId,
-                                   const std::string& nativePreferenceGuidance)
+// One bounded, model-facing preview of one retained stream. The preview is a
+// delivery bound only: it never removes durable retained content, and the omitted
+// remainder is reported by its byte count so the model can decide whether further
+// inspection is necessary. A cut never falls inside a multibyte character.
+std::string boundedStreamPreview(const std::string& data, std::size_t boundBytes,
+                                 std::size_t& presentedBytes)
 {
-    std::string presentation;
+    presentedBytes = 0;
+
+    if (data.empty())
+        return std::string();
+
+    const std::size_t requested = boundBytes < data.size() ? boundBytes : data.size();
+
+    std::string preview = data.substr(0, ::alice::engine::text::truncateAtCharacterBoundary(
+        std::string_view(data), requested));
+
+    presentedBytes = preview.size();
+
+    return preview;
+}
+
+// The concise model-facing presentation of one settled command execution, supplied
+// through the universal result presentation channel. Mission 12: the actionable
+// facts the model needs — the execution identity, the disposition, the actual exit
+// status where it was established, the execution timing, concise stdout and stderr
+// previews, the produced/retained/presented/discarded byte counts, the explicit
+// indication of omitted output, and the applicable retained-stream retrieval and
+// search capabilities. The authoritative structured result is never altered by it,
+// and the presentation is bounded independently of durable retention: increasing
+// retention never increases what is presented here.
+std::string presentCommandOutcome(const ::alice::engine::execution::DispatchOutcome& outcome,
+                                 const std::string& executionId,
+                                 const std::string& nativePreferenceGuidance,
+                                 const BashPresentationSettings& bounds,
+                                 std::int64_t elapsedMillis)
+{
+    std::string presentation = "Command execution completed (disposition: exited).";
 
     if (outcome.exitStatusKnown)
-        presentation += "Command execution completed. Actual exit status: "
-                        + std::to_string(outcome.exitStatus) + ".";
+        presentation += " Actual exit status: " + std::to_string(outcome.exitStatus) + ".";
     else
-        presentation += "Command execution completed; no exit status was reported.";
-
-    if (!outcome.stdoutData.empty())
-    {
-        presentation += "\nstdout:\n";
-        presentation += outcome.stdoutData;
-    }
-
-    if (!outcome.stderrData.empty())
-    {
-        presentation += "\nstderr:\n";
-        presentation += outcome.stderrData;
-    }
-
-    if (outcome.stdoutBounded || outcome.stderrBounded)
-        presentation += "\nOutput was bounded by the durable retention limit; the discarded "
-                        "byte counts are reported in the structured result.";
+        presentation += " No exit status was reported; none was earned for it.";
 
     if (!executionId.empty())
-        presentation += "\nRetained output retrieval: bash.execution.output.read with "
-                        "executionId=" + executionId;
+        presentation += "\nExecution identity: " + executionId;
+
+    if (elapsedMillis >= 0)
+        presentation += "\nElapsed: " + std::to_string(elapsedMillis) + " ms";
+
+    std::size_t stdoutPresented = 0;
+    std::size_t stderrPresented = 0;
+
+    const std::string stdoutPreview =
+        boundedStreamPreview(outcome.stdoutData, bounds.stdoutBytes, stdoutPresented);
+
+    const std::string stderrPreview =
+        boundedStreamPreview(outcome.stderrData, bounds.stderrBytes, stderrPresented);
+
+    // Produced, retained, presented and discarded are each an observed fact.
+    presentation += "\nstdout: " + std::to_string(outcome.stdoutBytesRead)
+                  + " bytes produced, " + std::to_string(outcome.stdoutData.size())
+                  + " retained, " + std::to_string(stdoutPresented)
+                  + " presented, " + std::to_string(outcome.stdoutDiscarded)
+                  + " discarded.";
+
+    presentation += "\nstderr: " + std::to_string(outcome.stderrBytesRead)
+                  + " bytes produced, " + std::to_string(outcome.stderrData.size())
+                  + " retained, " + std::to_string(stderrPresented)
+                  + " presented, " + std::to_string(outcome.stderrDiscarded)
+                  + " discarded.";
+
+    if (!stdoutPreview.empty())
+    {
+        presentation += "\nstdout preview:";
+        presentation += "\n";
+        presentation += stdoutPreview;
+    }
+
+    // stderr stays accessible, including when the command exited unsuccessfully.
+    if (!stderrPreview.empty())
+    {
+        presentation += "\nstderr preview:";
+        presentation += "\n";
+        presentation += stderrPreview;
+    }
+
+    // Omission is stated explicitly and truthfully. Preview omission is not
+    // durable deletion, and discarded bytes are not retained and are never
+    // claimed as retrievable.
+    if (stdoutPresented < outcome.stdoutData.size())
+        presentation += "\nstdout omitted: "
+                      + std::to_string(outcome.stdoutData.size() - stdoutPresented)
+                      + " retained bytes were not presented.";
+
+    if (stderrPresented < outcome.stderrData.size())
+        presentation += "\nstderr omitted: "
+                      + std::to_string(outcome.stderrData.size() - stderrPresented)
+                      + " retained bytes were not presented.";
+
+    if (outcome.stdoutBounded || outcome.stderrBounded)
+        presentation += "\nThe durable retention bound was reached on at least one stream;"
+                        " discarded bytes are not retained and are not retrievable.";
+
+    if (!executionId.empty())
+    {
+        presentation += "\nRetained output retrieval: bash.execution.output.read with"
+                        " executionId=" + executionId + " and stream=stdout or stderr.";
+        presentation += "\nRetained output search: bash.execution.output.grep with"
+                        " executionId=" + executionId + ", stream=stdout or stderr, and"
+                        " exactly one of regex or literal.";
+    }
 
     // The Advisory disposition's corrective native-capability guidance accompanies
     // the real output. The command was executed as requested; nothing was
@@ -1129,7 +1216,9 @@ void BashSessionWorker::execute()
                     }
 
                     settledOutcome.presentation =
-                        presentCommandOutcome(outcome, running, currentWork_.nativePreferenceGuidance);
+                        presentCommandOutcome(outcome, running, currentWork_.nativePreferenceGuidance,
+                                              presentationSettings_,
+                                              shell_.dispatchElapsedMillis());
 
                     break;
                 }
@@ -1231,7 +1320,13 @@ void BashSessionWorker::execute()
 
             settleCurrent(settledOutcome);
 
-            state = shutdownRequested_.load() ? bash::SHUTDOWN : bash::WAIT;
+            // A session whose persistent shell has ended ends here: no command
+            // can be dispatched into a shell that is gone, so the session
+            // settles its queue truthfully rather than staying in a state where
+            // every next command is refused and the instance finishes anyway.
+            state = shutdownRequested_.load() || !shell_.shellAlive()
+                        ? bash::SHUTDOWN
+                        : bash::WAIT;
         }
 
         break;
