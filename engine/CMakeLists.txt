@@ -490,9 +490,19 @@ endforeach()
 # operations run against real temporary files created inside an isolated storage root by the
 # test itself; nothing outside it is touched and no production data is involved. The session
 # integration check uses real TCP sockets on an isolated operating-system-assigned port.
-add_executable(engine_native_capabilities_test tests/native_capabilities_test.cpp)
+add_executable(engine_native_capabilities_test
+    tests/native_capabilities_test.cpp
+    tests/native_file_checks.cpp
+    tests/native_file_search_checks.cpp
+    tests/native_bash_policy_checks.cpp
+    tests/native_namespace_catalog_check.cpp
+    tests/native_presentation_checks.cpp
+    tests/native_bash_run_check.cpp
+    tests/native_character_boundary_check.cpp
+    tests/native_session_integration_check.cpp
+)
 target_link_libraries(engine_native_capabilities_test PRIVATE alice_engine_core)
-target_include_directories(engine_native_capabilities_test PRIVATE src)
+target_include_directories(engine_native_capabilities_test PRIVATE src tests)
 
 set(NATIVE_CAPABILITY_CHECKS
     native-file-write-and-read
