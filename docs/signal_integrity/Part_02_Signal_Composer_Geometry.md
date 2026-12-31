@@ -80,13 +80,13 @@ Markdown without altering the operator's source.
 
 ### Identity and disposition
 - Part ID/title: 02 — Signal Composer Geometry and Safe Markdown Entry
-- Status: Implemented, verification pending (uncommitted per D6; operator-driven live visual acceptance deferred to Part 07; rendered interface verified with headless Chromium)
+- Status: Accepted (operator acceptance 2026-12-31; changes committed and pushed per operator authorization)
 - Session ID / associated TODO IDs: session-1798693628971-n3j9y6; TODOs seq 1–7 (all done)
 - Date/time and agent/provider (if useful): 2026-12-31; this agent session
 - Entry Git branch / revision: main @ 194d4b6 (Part 01 committed), clean tree except .part01-evidence/
-- Exit Git branch / revision: main @ 194d4b6 + intended Part 02 changes (uncommitted per D6)
-- Working tree: intended modified (index.html, app.js, widget-registry.js, document_test.mjs, theme_registration_test.mjs) and untracked (theme-signal.css, markdown.js, composer-signal.js, 4 new tests, .part02-evidence/); .part01-evidence/ retained from Part 01
-- Commit/tag identities (only if actually created and authorized): none created (D6: implementation parts remain uncommitted until the operator chooses checkpoints)
+- Exit Git branch / revision: main @ 1bfecb4 (Part 02 changes committed and pushed per operator authorization)
+- Working tree: clean except .part01-evidence/ (Part 01 screenshots retained untracked as in Part 01)
+- Commit/tag identities (only if actually created and authorized): Part 02 changes committed and pushed to origin/main per operator authorization (2026-12-31); commit identity 1bfecb4 recorded in the git history and the master plan status index
 - Scope completed / scope not completed: completed — Signal composer widget geometry + safe Markdown entry registered through the Part 01 seam and rendered on the live page, real submission, source-exact transmission, draft retention, no-duplicate correlation, scoped Signal tokens + widget geometry, targeted tests, rendered-interface verification. Not completed (deferred by part boundaries) — attachment chips (Part 04), context-meter data (Part 03), camera/mic honest descriptions (Part 03), motion (Part 05), live page presentation/binding (Part 06), operator-driven live visual screenshot acceptance (Part 07).
 
 ### Implementation evidence
@@ -124,7 +124,7 @@ Markdown without altering the operator's source.
 - Exact next action or blocker: operator reviews and accepts Part 02; then Part 03 may begin. No blocker within Part 02 scope.
 - Minimal source paths and symbols to inspect next: `engine/web/js/widgets/composer-signal.js` (initSignalComposer, submit, refresh); `engine/web/js/markdown.js` (renderMarkdown, appendInlineMarkdown); `engine/web/js/widget-registry.js` (signal family, composer_signal); `engine/web/css/theme-signal.css` (token set + widget geometry); `engine/web/js/widgets/providers.js` (adoptSessionSelection, discoverModels); `engine/web/js/widgets/context.js` (session.context accounting for the meter).
 - What is already established and must not be repeated: the Signal composer geometry, safe Markdown module, scoped token set, registration and live page rendering are implemented and tested; the baseline measurement and architectural findings are established; Classic is unchanged and its suites pass.
-- Uncommitted changes or artifacts the next session must retain: the modified/new files listed above remain uncommitted in the working tree (D6 policy); `.part01-evidence/` holds the Part 01 before/after screenshots; `.part02-evidence/` holds the rendered-interface screenshots.
+- Uncommitted changes or artifacts the next session must retain: the Part 02 changes are committed and pushed (1bfecb4); `.part01-evidence/` holds the Part 01 before/after screenshots (retained untracked, as in Part 01); `.part02-evidence/` holds the rendered-interface screenshots (committed).
 - Outstanding TODOs and evidence links: TODOs seq 1–7 completed; evidence in execution records …-141/…-129 (baseline), …-824 (build), …-828 (native), …-816 (web), …-580/…-748/…-756/…-768 (targeted), …-572/…-812 (updated regression), …-4345/…-4362/…-4366 (rendered interface + screenshots).
 - Operator acceptance required? Yes — for Part 02 acceptance and the D6 commit policy. Operator-driven live visual screenshot acceptance is a Part 07 obligation, not a Part 02 gate.
 ```
