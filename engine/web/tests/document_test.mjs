@@ -20,7 +20,7 @@ const webRoot = fileURLToPath(new URL("..", import.meta.url));
 
 const documentText = readFileSync(path.join(webRoot, "index.html"), "utf8");
 
-test("the document declares exactly one well-formed stylesheet", () =>
+test("the document declares the base stylesheet and the theme-family stylesheet", () =>
 {
     const headStart = documentText.indexOf("<head>");
     const headEnd = documentText.indexOf("</head>");
@@ -38,11 +38,14 @@ test("the document declares exactly one well-formed stylesheet", () =>
 
     const links = documentText.match(/<link\b[^>]*>/g) ?? [];
 
-    assert.equal(links.length, 1, "exactly one stylesheet is declared");
+    assert.equal(links.length, 2, "the base stylesheet and the theme-family stylesheet are declared");
     assert.match(links[0], /^<link rel="stylesheet" href="css\/style\.css(\?v=[A-Za-z0-9._-]+)"?>$/,
-        "the stylesheet declaration is a single well-formed link element");
+        "the base stylesheet declaration is a single well-formed link element");
+    assert.match(links[1], /^<link rel="stylesheet" href="css\/theme-classic\.css(\?v=[A-Za-z0-9._-]+)"?>$/,
+        "the Classic theme-family stylesheet declaration is a single well-formed link element");
 
-    assert.ok(existsSync(path.join(webRoot, "css", "style.css")), "the declared stylesheet exists on disk");
+    assert.ok(existsSync(path.join(webRoot, "css", "style.css")), "the declared base stylesheet exists on disk");
+    assert.ok(existsSync(path.join(webRoot, "css", "theme-classic.css")), "the declared theme stylesheet exists on disk");
 });
 
 test("every referenced script exists on disk", () =>
@@ -67,6 +70,20 @@ test("every widget script is referenced exactly once", () =>
 {
     const referenced = (documentText.match(/<script src="([^"]+)"><\/script>/g) ?? [])
         .map((tag) => /<script src="([^"]+)"><\/script>/.exec(tag)[1].split("?")[0]);
+
+    // The widget registration seam is referenced once, before the widgets it
+    // registers and before the orchestrator that constructs them through it.
+    const registry = referenced.filter((source) => source === "js/widget-registry.js").length;
+
+    assert.equal(registry, 1, "the widget registration seam is referenced exactly once");
+
+    assert.ok(referenced.indexOf("js/widget-registry.js") <
+        referenced.indexOf("js/widgets/providers.js"),
+        "the registration seam is loaded before the widgets it registers");
+
+    assert.ok(referenced.indexOf("js/widget-registry.js") <
+        referenced.indexOf("js/app.js"),
+        "the registration seam is loaded before the orchestrator that uses it");
 
     const widgetDirectory = path.join(webRoot, "js", "widgets");
     const onDisk = readdirSync(widgetDirectory)

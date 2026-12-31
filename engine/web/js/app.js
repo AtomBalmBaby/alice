@@ -399,6 +399,11 @@ app.selectSession = selectSession;
 
 function boot()
 {
+    // The page carries its theme family on the body: the Classic token set
+    // (css/theme-classic.css) is scoped to this class, so the page's
+    // presentation resolves through the widget registry (js/widget-registry.js).
+    document.body.classList.add("theme-classic");
+
     // The canvas positions every panel and binds dragging and resizing before
     // anything renders. Panels are absolutely positioned inside the canvas, so
     // without this call every panel collapses to its static position and
@@ -483,21 +488,10 @@ function boot()
         }
     });
 
-    app.widgets.providers = initProviders(app);
-    app.widgets.sessions = initSessions(app);
-    app.widgets.projects = initProjects(app);
-    app.widgets.source_control = initSourceControl(app);
-    app.widgets.conversation = initConversation(app);
-    // FlexTool is registered in the same widget collection as every other
-    // canvas widget, so it is positioned, dragged, resized and refreshed alike.
-    app.widgets.flextool = initFlexTool(app);
-    app.widgets.current_activity = initCurrentActivity(app);
-    app.widgets.composer = initComposer(app);
-    app.widgets.agent = initAgent(app);
-    app.widgets.status = initLiveStatus(app);
-    app.widgets.diagnostics = initDiagnostics(app);
-    app.widgets.context = initContext(app);
-    app.widgets.todo = initTodo(app);
+    // The widgets are constructed through the widget registry in the page's
+    // composition order, preserving the previous construction order and the
+    // app.widgets contract every widget and notification handler depends on.
+    app.widgets = buildPageWidgets(app);
 
     for (const name of Object.keys(app.widgets))
         app.widgets[name].mount();

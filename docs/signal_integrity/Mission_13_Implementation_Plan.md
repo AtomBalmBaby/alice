@@ -1,6 +1,6 @@
 # Mission 13 — Signal Integrity: Implementation Plan (Master)
 
-**Project:** Alice · **Mission:** 13 · **Status:** Planning complete; held uncommitted for operator acceptance
+**Project:** Alice · **Mission:** 13 · **Status:** Planning complete; Part 01 implemented, verified and accepted (operator acceptance 2026-12-31); D1/D2 decided; D6 commit policy exercised for Part 01
 **Prepared:** 2026-12-31, session `session-1798685620178-4r68u5`
 **Authority documents:** `docs/signal_integrity/Signal_Integrity_Design.md`, `docs/signal_integrity/Signal_Composer_Specification.md`, `docs/signal_integrity/Stage_Handoff_Contract.md`, `docs/DESIGN-PRINCIPLES.md`, `docs/ARCHITECTURE.md`, `docs/native-engine/Native_Coding_Conventions.md`
 
@@ -218,14 +218,14 @@ compaction changes.
 
 ## 7. Operator decisions required
 
-| ID | Decision | Needed by |
-|---|---|---|
-| D1 | Confirm `composer_widget_mockup.png` is the approved visual authority (no `signal-composer.png` exists); supply a final screenshot if different | Part 02 start |
-| D2 | Approve the bounded safe-Markdown approach (no existing facility exists; small local renderer or minimal vendored library, no remote dependency) | Part 02 start |
-| D3 | Accept the bounded engine extension for operator attachment acquisition (new session-scoped capability, `evidence`-kind correlated records, no model-tool-result routing) | Part 04 engine step |
-| D4 | Confirm snapshot persistence location/retention semantics (engine storage evidence record vs. workspace copy) — spec says snapshot is not an arbitrary copy onto a new filesystem path | Part 04 start |
-| D5 | Approve the application/page binding convention (query-parameter or second HTML entry vs. invented routes like `/moriarty-<sessionid>`); reconcile with existing static hosting and participant routing | Part 06 start |
-| D6 | Confirm commit policy: planning docs stay uncommitted; implementation parts remain uncommitted until the operator chooses checkpoints | all parts |
+| ID | Decision | Status | Needed by |
+|---|---|---|---|
+| D1 | Confirm `composer_widget_mockup.png` is the approved visual authority (no `signal-composer.png` exists); supply a final screenshot if different | **Decided:** `composer_widget_mockup.png` is the approved visual authority; the accompanying screencast (`composer_animation_moclup.webm`) is the motion design authority | Part 02 start |
+| D2 | Approve the bounded safe-Markdown approach (no existing facility exists; small local renderer or minimal vendored library, no remote dependency) | **Decided:** approved — use a dependable, locally supplied Markdown rendering solution; preserve the original Markdown source; no external runtime dependencies | Part 02 start |
+| D3 | Accept the bounded engine extension for operator attachment acquisition (new session-scoped capability, `evidence`-kind correlated records, no model-tool-result routing) | Pending | Part 04 engine step |
+| D4 | Confirm snapshot persistence location/retention semantics (engine storage evidence record vs. workspace copy) — spec says snapshot is not an arbitrary copy onto a new filesystem path | Pending | Part 04 start |
+| D5 | Approve the application/page binding convention (query-parameter or second HTML entry vs. invented routes like `/moriarty-<sessionid>`); reconcile with existing static hosting and participant routing | Pending | Part 06 start |
+| D6 | Confirm commit policy: planning docs stay uncommitted; implementation parts remain uncommitted until the operator chooses checkpoints | **Exercised for Part 01:** operator authorized committing and pushing the accepted Part 01 changes (2026-12-31); later parts remain uncommitted until the operator chooses checkpoints | all parts |
 
 Planning assumptions vs. established observations: everything in §2–§3 is **measured**; §4
 decomposition and the D2–D5 proposals are **planning proposals** pending operator acceptance.
@@ -234,14 +234,14 @@ decomposition and the D2–D5 proposals are **planning proposals** pending opera
 
 | Part | Summary | Depends | Status | Evidence | Last verified revision | Next action |
 |---|---|---|---|---|---|---|
-| 01 | Classic organization + theme foundation | — | Not started | — | `b396588` (clean) | Operator acceptance of plan |
-| 02 | Composer geometry + Markdown | 01 | Not started | — | `b396588` | D1, D2 |
-| 03 | Controls + context meter + media placeholders | 02 | Not started | — | `b396588` | — |
-| 04 | Attachments + acquisition engine extension | 02 | Not started | — | `b396588` | D3, D4 |
-| 05 | Widget transitions + restoration seam | 02, 04 | Not started | — | `b396588` | — |
-| 06 | Page reuse + Moriarty binding | 01–05 | Not started | — | `b396588` (alice); `75a7362` (moriarty-one, dirty tree preserved) | D5 |
-| 07 | Verification closeout | 01–06 | Not started | baseline 475/475 native, 177/177 web | `b396588` | — |
-| 08 | Documentation/acceptance | — | **In progress (planning)** | this document + part docs | `b396588` (docs uncommitted) | Operator review |
+| 01 | Classic organization + theme foundation | — | **Accepted** (implemented, verified) | [Part_01_Classic_Theme_Foundation.md](Part_01_Classic_Theme_Foundation.md) §7 handoff; build exit 0, ctest 475/475, web 187/187 (177 baseline + 10 added), byte-identical before/after screenshots | `abea356` + intended Part 01 changes (committed per operator authorization) | Part 02 (fresh session) |
+| 02 | Composer geometry + Markdown | 01 | Ready (D1, D2 decided) | — | `abea356` | Operator assignment in a fresh session |
+| 03 | Controls + context meter + media placeholders | 02 | Not started | — | `abea356` | — |
+| 04 | Attachments + acquisition engine extension | 02 | Not started | — | `abea356` | D3, D4 |
+| 05 | Widget transitions + restoration seam | 02, 04 | Not started | — | `abea356` | — |
+| 06 | Page reuse + Moriarty binding | 01–05 | Not started | — | `abea356` (alice); `75a7362` (moriarty-one, dirty tree preserved) | D5 |
+| 07 | Verification closeout | 01–06 | Not started | baseline 475/475 native, 177/177 web | `abea356` | — |
+| 08 | Documentation/acceptance | — | **In progress** | this document + part docs; Part 01 handoff recorded | `abea356` | Operator review |
 
 No part is marked completed merely because it is planned.
 

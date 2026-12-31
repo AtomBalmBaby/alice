@@ -1,0 +1,32 @@
+/*
+ * theme-classic.css — the Classic theme family token set (Mission 13, Part 01).
+ *
+ * Classic is the existing widget collection and appearance, organized
+ * mechanically under a named base theme. The tokens below are the interface's
+ * actual current colours, taken verbatim from the previous :root set, so the
+ * rendered appearance is unchanged; they are now scoped to the page's theme
+ * family rather than being unscoped document globals. Widget and theme code
+ * consume these custom properties; no arbitrary colour literals are duplicated
+ * across widget code.
+ *
+ * The token set is the theme family's shared convention. Signal (Part 02) will
+ * add its own scoped token set; a page selects one family at a time through
+ * the body theme class (see js/widget-registry.js and
+ * docs/signal_integrity/Part_01_Classic_Theme_Foundation.md §7).
+ */
+
+body.theme-classic
+{
+    --bg: #14161a;
+    --panel: #1d2127;
+    --panel-border: #2c333d;
+    --text: #d7dde4;
+    --text-dim: #8a93a0;
+    --accent: #4f8eda;
+    --reasoning: #9a7fd0;
+    --response: #d7dde4;
+    --tool-call: #d9a441;
+    --tool-result: #6fbf8f;
+    --error: #e06767;
+    --mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+}
