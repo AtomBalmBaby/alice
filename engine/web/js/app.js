@@ -35,6 +35,10 @@ const DEFAULT_LAYOUT =
     current_activity: { x: 716, y: 304, width: 330, height: 430 },
     status: { x: 1058, y: 304, width: 300, height: 430 },
     composer: { x: 12, y: 746, width: 692, height: 190 },
+    // The Signal composer joins the same canvas beside the Classic composer:
+    // its dragging, resizing and persistence are its own, and it coexists
+    // with the Classic composer on the page (Mission 13, Part 02).
+    composer_signal: { x: 716, y: 746, width: 330, height: 190 },
     context: { x: 716, y: 746, width: 330, height: 190 },
     diagnostics: { x: 12, y: 948, width: 692, height: 320 },
     // FlexTool presents the contents of the selected committed record and joins

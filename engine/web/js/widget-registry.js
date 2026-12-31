@@ -42,6 +42,16 @@ const widgetRegistry =
             diagnostics: "diagnostics",
             context: "context",
             todo: "todo"
+        },
+
+        // Signal is the first new theme family (Mission 13, Part 02). It
+        // offers the Signal composer presentation under its own widget name
+        // (composer_signal) so it coexists with the Classic composer on the
+        // same page; every other widget name it does not offer falls back to
+        // Classic observably (Design §3.3).
+        signal:
+        {
+            composer_signal: "composer"
         }
     },
 
@@ -64,6 +74,14 @@ const widgetRegistry =
             diagnostics: "initDiagnostics",
             context: "initContext",
             todo: "initTodo"
+        },
+
+        // The Signal family's composer constructor under its own widget name.
+        // The page composes the Signal composer through this registration;
+        // the Classic composer remains registered and unchanged under Classic.
+        signal:
+        {
+            composer_signal: "initSignalComposer"
         }
     },
 
@@ -84,6 +102,10 @@ const widgetRegistry =
             { name: "flextool", body: "flextool-body" },
             { name: "current_activity", body: "current-activity-body" },
             { name: "composer", body: "composer-body" },
+            // The Signal composer coexists with the Classic composer on the
+            // same page: a per-instance theme selection (Design §3.3,
+            // Part 01 §6.3) resolves this instance to the Signal family.
+            { name: "composer_signal", body: "composer-signal-body", theme: "signal" },
             { name: "agent", body: "agent-body" },
             { name: "status", body: "status-body" },
             { name: "diagnostics", body: "diagnostics-body" },
@@ -122,15 +144,17 @@ function resolvePresentation(widgetName, options = {})
 
 // Build every widget the page composes, preserving the page's construction
 // order and the app.widgets contract. Each widget is resolved through the
-// registry; a missing presentation is reported through the app's notice, never
-// silently dropped.
+// registry; a composition entry may carry its own per-instance `theme`
+// selection (Design §3.3, Part 01 §6.3), overriding the page default so a
+// mixed-theme page composes instances from different families. A missing
+// presentation is reported through the app's notice, never silently dropped.
 function buildPageWidgets(app, page = widgetRegistry.page)
 {
     const widgets = {};
 
     for (const entry of page.widgets)
     {
-        const presentation = resolvePresentation(entry.name, { theme: selectedTheme(page) });
+        const presentation = resolvePresentation(entry.name, { theme: entry.theme ?? selectedTheme(page) });
 
         if (presentation.missing)
         {

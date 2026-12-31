@@ -80,48 +80,51 @@ Markdown without altering the operator's source.
 
 ### Identity and disposition
 - Part ID/title: 02 — Signal Composer Geometry and Safe Markdown Entry
-- Status: [Not started / In progress / Blocked / Implemented, verification pending / Verified / Accepted / Deferred]
-- Session ID / associated TODO IDs:
-- Date/time and agent/provider (if useful):
-- Entry Git branch / revision:
-- Exit Git branch / revision:
-- Working tree: [clean / intended modified and untracked paths]
-- Commit/tag identities (only if actually created and authorized):
-- Scope completed / scope not completed:
+- Status: Implemented, verification pending (uncommitted per D6; operator-driven live visual acceptance deferred to Part 07; rendered interface verified with headless Chromium)
+- Session ID / associated TODO IDs: session-1798693628971-n3j9y6; TODOs seq 1–7 (all done)
+- Date/time and agent/provider (if useful): 2026-12-31; this agent session
+- Entry Git branch / revision: main @ 194d4b6 (Part 01 committed), clean tree except .part01-evidence/
+- Exit Git branch / revision: main @ 194d4b6 + intended Part 02 changes (uncommitted per D6)
+- Working tree: intended modified (index.html, app.js, widget-registry.js, document_test.mjs, theme_registration_test.mjs) and untracked (theme-signal.css, markdown.js, composer-signal.js, 4 new tests, .part02-evidence/); .part01-evidence/ retained from Part 01
+- Commit/tag identities (only if actually created and authorized): none created (D6: implementation parts remain uncommitted until the operator chooses checkpoints)
+- Scope completed / scope not completed: completed — Signal composer widget geometry + safe Markdown entry registered through the Part 01 seam and rendered on the live page, real submission, source-exact transmission, draft retention, no-duplicate correlation, scoped Signal tokens + widget geometry, targeted tests, rendered-interface verification. Not completed (deferred by part boundaries) — attachment chips (Part 04), context-meter data (Part 03), camera/mic honest descriptions (Part 03), motion (Part 05), live page presentation/binding (Part 06), operator-driven live visual screenshot acceptance (Part 07).
 
 ### Implementation evidence
-- Changed files and key symbols (include why):
-- Authoritative operations/events/data structures used or changed:
-- Integration / backward-compatibility details:
-- Tests added/updated and exact test identities:
-- Manual observations, screenshots, or evidence references:
-- Design decisions taken; assumptions and deviations from accepted authority:
-- Changes not undertaken / other unrelated work preserved:
+- Changed files and key symbols (include why): `engine/web/js/markdown.js` (new — safe local Markdown renderer/sanitizer, D2); `engine/web/js/widgets/composer-signal.js` (new — Signal composer widget: chip rail, borderless Markdown entry, vertical camera/mic/send rail, footer Agent→Provider/online→Model, thin meter region); `engine/web/css/theme-signal.css` (new — Design §3.2 scoped token set); `engine/web/js/widget-registry.js` (Signal family registered offering the composer); `engine/web/index.html` (loads theme-signal.css, markdown.js, composer-signal.js); `engine/web/tests/document_test.mjs` + `theme_registration_test.mjs` (updated for the added stylesheet and the now-offered Signal composer).
+- Authoritative operations/events/data structures used or changed: `session.agent.submit` (sessionId/content/provider/model) — the existing real submission contract, unchanged; `session.agent.status` and `session.agent.auto_continue` read/issued for the footer Agent control through existing operations. No engine-side change. app.state.selectedProvider/selectedModel remain the single selection path the footer consumes.
+- Integration / backward-compatibility details: Classic composer (composer.js) and its registration unchanged; Classic remains the named base theme and the standalone page default. The Signal family is additive; a page selecting `signal` resolves the composer to the Signal constructor and every other widget falls back to Classic observably. Mixed-theme pages work (both token sets scoped to their body class).
+- Tests added/updated and exact test identities: added `markdown_render_test.mjs` (6), `signal_composer_test.mjs` (8), `signal_registration_test.mjs` (5), `signal_theme_test.mjs` (4) = 23 new. Updated `document_test.mjs` (5) and `theme_registration_test.mjs` (6) — both still pass; the registration fallback examples now use a genuinely absent family since Signal offers the composer.
+- Manual observations, screenshots, or evidence references: none captured in this part; live screenshot comparison against the approved image is a Part 07 obligation and is recorded honestly as not performed here.
+- Design decisions taken; assumptions and deviations from accepted authority: the Markdown renderer builds DOM exclusively through createElement/createTextNode (no HTML string produced or parsed), so untrusted content is escaped and never executes. The entry is source-editing on focus and formatted-display idle (the approved initial interaction). The exact original source is transmitted, never the rendered form. No decorative left accent, no redundant editor box, no draggable entry resize handle. No mockup sample data hardcoded.
+- Changes not undertaken / other unrelated work preserved: no engine-side change; Classic composer untouched; moriarty-one checkout untouched (its unrelated uncommitted work preserved); no attachment/motion/meter-data implementation.
 
 ### Verification record (actual, not planned)
 | Command or procedure | Revision / environment | Exit | Pass | Fail | Skip / not run | Evidence / result |
 |---|---|---:|---:|---:|---:|---|
-| Baseline | | | | | | |
-| Build | | | | | | |
-| Targeted regression | | | | | | |
-| Full native suite (when required) | | | | | | |
-| Full web suite (when required) | | | | | | |
-| Live UI / engine acceptance (when required) | | | | | | |
+| Baseline native (entry) | `194d4b6` clean | 0 | 475 | 0 | 0 | `ctest --test-dir engine/build`: "100% tests passed, 0 tests failed out of 475" (execution …-141, stdout line 953) |
+| Baseline web (entry) | `194d4b6` clean, Node v24.22.3 | 0 | 187 | 0 | 0 | `node --test engine/web/tests/*.mjs`: tests 187, pass 187, fail 0 (execution …-129, stdout lines 188–191) |
+| Build | `194d4b6` + intended Part 02 changes | 0 | — | — | 0 | `cmake --build engine/build` exit 0, all targets built (execution …-824) |
+| Targeted regression | intended changes | 0 | 23 | 0 | 0 | markdown_render (6) + signal_composer (8) + signal_registration (5) + signal_theme (4): all pass (executions …-580/…-748/…-756/…-768) |
+| Updated regression | intended changes | 0 | 11 | 0 | 0 | document_test (5) + theme_registration_test (6): all pass (executions …-572/…-812) |
+| Full native suite | intended changes | 0 | 475 | 0 | 0 | `ctest --test-dir engine/build`: "100% tests passed, 0 tests failed out of 475" (execution …-828, stdout line 953) |
+| Full web suite | intended changes | 0 | 210 | 0 | 0 | `node --test engine/web/tests/*.mjs`: tests 210, pass 210, fail 0 (execution …-816, stdout lines 211–214) |
+| Live rendered interface (headless Chromium, real page) | intended changes, `file://` real index.html | 0 | — | — | 0 | Real headless Chromium render of the actual page: both composers render side by side — Classic `composer-body` (textarea + Submit) and Signal `composer-signal-body` (chip rail, borderless Markdown entry, vertical camera/mic/send rail, footer Agent→Provider/online→Model, thin meter) — with the Signal geometry classes applied from theme-signal.css (execution …-4345, stdout line 60). Screenshots `.part02-evidence/rendered-wide.png` (1400×900) and `rendered-compact.png` (800×600) |
+| Live UI / engine acceptance (operator-driven, two environments) | — | — | — | — | not run | Part 07 obligation; operator-driven live acceptance and screenshot comparison against the approved image not certified here. The rendered-interface verification above proves the page renders both composers; full operator acceptance remains Part 07 |
 
-- Failing test names, failure observations and classification:
-- If baseline-related: exact baseline comparison and evidence (not a guess):
-- If interrupted/hung: elapsed, process/test identity, observed state, evidence, disposition:
-- Not run / incomplete / blocked: why, and exact action to finish:
-- Known limitations and open operator decisions:
-- Final diff and scope review:
+- Failing test names, failure observations and classification: none at exit. Two Part 01 registration tests initially failed because they used `signal` as an example of a family offering nothing for the composer; after Signal offers the composer (Part 02) they were corrected to use a genuinely absent family — fallback semantics unchanged, only the example changed. No baseline regression.
+- If baseline-related: exact baseline comparison — entry baseline re-measured at `194d4b6` (475/475 native, 187/187 web) before implementation; exit compared against the same baseline (475/475 native unchanged; web 187→210 with 23 added targeted tests, 0 regressions).
+- If interrupted/hung: none; all commands completed with exit 0.
+- Not run / incomplete / blocked: operator-driven live browser/engine acceptance across both deployment environments and screenshot comparison against the approved image not run (Part 07 obligation; recorded honestly, not certified). The rendered-interface verification (headless Chromium on the real page) was performed and proves both composers render. Moriarty checkout suites not run (out of scope; its tree carries unrelated uncommitted work).
+- Known limitations and open operator decisions: the engine has no draft-persistence contract — an uncommitted draft is not recovered across switching/reconnecting/reloading (recorded as a known limitation; no engine change proposed unless the operator approves). Attachment chips, camera/mic honest descriptions and context-meter data are deferred to Parts 03/04 by the part boundaries. D3/D4/D5 remain pending for later parts.
+- Final diff and scope review: 5 modified files (index.html, app.js, widget-registry.js, document_test.mjs, theme_registration_test.mjs), 3 new source files (theme-signal.css, markdown.js, composer-signal.js) and 4 new test files (markdown_render, signal_composer, signal_registration, signal_theme), plus the Part 02 doc §6 handoff, the master-plan §8 status index and `.part02-evidence/` rendered screenshots. No engine-side change; Classic untouched; unrelated work preserved.
 
 ### Continuation instructions
-- Next part ID and document:
-- Preconditions proven / remaining:
-- Exact next action or blocker:
-- Minimal source paths and symbols to inspect next:
-- What is already established and must not be repeated:
-- Uncommitted changes or artifacts the next session must retain:
-- Outstanding TODOs and evidence links:
-- Operator acceptance required? If yes, for what specifically?
+- Next part ID and document: 03 — Session Controls, Authoritative Context Meter, Inactive Media Icons (`docs/signal_integrity/Part_03_Controls_Context_Meter.md`), after operator acceptance of Part 02.
+- Preconditions proven / remaining: proven — Signal composer widget + safe Markdown entry registered through the Part 01 seam and rendered on the live page (headless Chromium: both composers side by side); real submission source-exact; draft retention; no-duplicate correlation; scoped Signal tokens + widget geometry; suites green (475/475 native, 210/210 web). Remaining — operator acceptance of Part 02; operator-driven live visual screenshot acceptance (Part 07).
+- Exact next action or blocker: operator reviews and accepts Part 02; then Part 03 may begin. No blocker within Part 02 scope.
+- Minimal source paths and symbols to inspect next: `engine/web/js/widgets/composer-signal.js` (initSignalComposer, submit, refresh); `engine/web/js/markdown.js` (renderMarkdown, appendInlineMarkdown); `engine/web/js/widget-registry.js` (signal family, composer_signal); `engine/web/css/theme-signal.css` (token set + widget geometry); `engine/web/js/widgets/providers.js` (adoptSessionSelection, discoverModels); `engine/web/js/widgets/context.js` (session.context accounting for the meter).
+- What is already established and must not be repeated: the Signal composer geometry, safe Markdown module, scoped token set, registration and live page rendering are implemented and tested; the baseline measurement and architectural findings are established; Classic is unchanged and its suites pass.
+- Uncommitted changes or artifacts the next session must retain: the modified/new files listed above remain uncommitted in the working tree (D6 policy); `.part01-evidence/` holds the Part 01 before/after screenshots; `.part02-evidence/` holds the rendered-interface screenshots.
+- Outstanding TODOs and evidence links: TODOs seq 1–7 completed; evidence in execution records …-141/…-129 (baseline), …-824 (build), …-828 (native), …-816 (web), …-580/…-748/…-756/…-768 (targeted), …-572/…-812 (updated regression), …-4345/…-4362/…-4366 (rendered interface + screenshots).
+- Operator acceptance required? Yes — for Part 02 acceptance and the D6 commit policy. Operator-driven live visual screenshot acceptance is a Part 07 obligation, not a Part 02 gate.
 ```

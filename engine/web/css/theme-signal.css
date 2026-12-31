@@ -1,0 +1,320 @@
+/*
+ * theme-signal.css — the Signal theme family token set (Mission 13, Part 02).
+ *
+ * Signal is the first new theme family: a compact precision instrument —
+ * dark graphite, small radii, restrained accent, close spacing, consistent
+ * icons, meaningful state, minimal permanent text. The tokens below are the
+ * palette recorded in Signal_Integrity_Design.md §3.2, applied as scoped CSS
+ * variables on the page's theme class rather than arbitrary colour literals
+ * repeated in widget code. Exact values are settled by contrast, focus
+ * visibility and legibility (Design §3.2), not by blindly applying every
+ * sample token to every element.
+ *
+ * The composer geometry consumes these tokens: structural borders 2 px,
+ * control/chip borders 1 px, compact 4–6 px spacing, restrained 3–6 px
+ * corners, no decorative left accent, no redundant editor box.
+ */
+
+body.theme-signal
+{
+    --signal-surface: #171924;
+    --signal-raised: #1B1E2B;
+    --signal-history: #12141D;
+    --signal-text: #E2E7F0;
+    --signal-text-muted: #99A2B6;
+    --signal-border: #434457;
+    --signal-chip-border: #565a72;
+    --signal-accent: #A299F9;
+    --signal-success: #75D7B0;
+    --signal-caution: #D9A441;
+    --signal-failure: #E06767;
+
+    --signal-border-width: 2px;
+    --signal-control-border-width: 1px;
+    --signal-gap: 5px;
+    --signal-radius: 4px;
+    --signal-radius-small: 3px;
+    --signal-mono: "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace;
+}
+/*
+ * The Signal composer widget geometry (Mission 13, Part 02).
+ *
+ * Scoped to the widget instance's own class (.signal-composer) so the Signal
+ * composer renders with its approved geometry on any page — including the
+ * current Classic-default standalone page — without changing the page's default
+ * theme or any Classic widget. The tokens above are consumed as CSS variables;
+ * no arbitrary colour literals are duplicated in widget code. Structural
+ * borders 2 px, control/chip borders 1 px, compact 4–6 px spacing, restrained
+ * 3–6 px corners, no decorative left accent, no redundant editor box.
+ */
+
+.signal-composer
+{
+    display: flex;
+    flex-direction: column;
+    gap: var(--signal-gap, 5px);
+    color: var(--signal-text, #E2E7F0);
+    font: 13px/1.45 system-ui, "Segoe UI", Roboto, sans-serif;
+}
+
+/* The chip rail across the top: attachment chips plus the Add file control. */
+
+.signal-chip-rail
+{
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--signal-gap, 5px);
+    align-items: center;
+}
+
+.signal-chip
+{
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    padding: 2px 6px;
+    border: var(--signal-control-border-width, 1px) solid var(--signal-chip-border, #565a72);
+    border-radius: var(--signal-radius-small, 3px);
+    font-size: 12px;
+    background: var(--signal-raised, #1B1E2B);
+}
+
+.signal-add-file
+{
+    padding: 2px 8px;
+    border: var(--signal-control-border-width, 1px) solid var(--signal-chip-border, #565a72);
+    border-radius: var(--signal-radius-small, 3px);
+    background: var(--signal-raised, #1B1E2B);
+    color: var(--signal-text-muted, #99A2B6);
+    font: inherit;
+    font-size: 12px;
+    cursor: pointer;
+}
+
+.signal-add-file:disabled
+{
+    opacity: 0.5;
+    cursor: default;
+}
+
+/* The entry region: the single Markdown entry sized by the widget's allocated
+   body, with the vertical icon rail at its right. No redundant editor box and
+   no decorative left accent; the entry is borderless internally. */
+
+.signal-entry-region
+{
+    display: flex;
+    gap: var(--signal-gap, 5px);
+    align-items: stretch;
+    flex: 1 1 auto;
+    min-height: 0;
+}
+
+.signal-entry-source
+{
+    flex: 1 1 auto;
+    min-width: 0;
+    min-height: 72px;
+    border: none;
+    background: transparent;
+    color: var(--signal-text, #E2E7F0);
+    font-family: var(--signal-mono, "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace);
+    font-size: 13px;
+    resize: none;
+    padding: 4px;
+}
+
+.signal-entry-source:focus
+{
+    outline: 1px solid var(--signal-accent, #A299F9);
+    outline-offset: -1px;
+    border-radius: var(--signal-radius-small, 3px);
+}
+
+.signal-entry-rendered
+{
+    flex: 1 1 auto;
+    min-width: 0;
+    overflow-y: auto;
+    padding: 4px;
+    font-size: 13px;
+}
+
+.signal-entry-empty
+{
+    color: var(--signal-text-muted, #99A2B6);
+    font-size: 12px;
+    padding: 4px;
+}
+
+/* The rendered Markdown: compact, restrained, no decorative accents. */
+
+.signal-entry-rendered .markdown-heading
+{
+    font-weight: 600;
+    margin: 4px 0;
+}
+
+.signal-entry-rendered .markdown-heading-1 { font-size: 16px; }
+.signal-entry-rendered .markdown-heading-2 { font-size: 15px; }
+.signal-entry-rendered .markdown-heading-3 { font-size: 14px; }
+.signal-entry-rendered .markdown-heading-4,
+.signal-entry-rendered .markdown-heading-5,
+.signal-entry-rendered .markdown-heading-6 { font-size: 13px; }
+
+.signal-entry-rendered .markdown-paragraph
+{
+    margin: 4px 0;
+}
+
+.signal-entry-rendered .markdown-list-item
+{
+    margin: 2px 0 2px 14px;
+}
+
+.signal-entry-rendered .markdown-code-block
+{
+    margin: 4px 0;
+    padding: 6px 8px;
+    border: var(--signal-control-border-width, 1px) solid var(--signal-border, #434457);
+    border-radius: var(--signal-radius-small, 3px);
+    background: var(--signal-history, #12141D);
+    font-family: var(--signal-mono, "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace);
+    font-size: 12px;
+    white-space: pre-wrap;
+    word-break: break-word;
+}
+
+.signal-entry-rendered code
+{
+    font-family: var(--signal-mono, "SFMono-Regular", Consolas, "Liberation Mono", Menlo, monospace);
+    font-size: 12px;
+    background: var(--signal-history, #12141D);
+    border-radius: var(--signal-radius-small, 3px);
+    padding: 0 3px;
+}
+
+/* The vertical icon rail at the right of the entry: camera, mic, send. */
+
+.signal-icon-rail
+{
+    display: flex;
+    flex-direction: column;
+    gap: var(--signal-gap, 5px);
+    flex: 0 0 auto;
+}
+
+.signal-icon
+{
+    width: 30px;
+    height: 30px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    border: var(--signal-control-border-width, 1px) solid var(--signal-border, #434457);
+    border-radius: var(--signal-radius, 4px);
+    background: var(--signal-raised, #1B1E2B);
+    color: var(--signal-text-muted, #99A2B6);
+    font-size: 15px;
+    cursor: pointer;
+    padding: 0;
+}
+
+.signal-icon:hover
+{
+    color: var(--signal-text, #E2E7F0);
+    border-color: var(--signal-accent, #A299F9);
+}
+
+.signal-icon:disabled
+{
+    opacity: 0.45;
+    cursor: default;
+}
+
+.signal-icon-send
+{
+    color: var(--signal-accent, #A299F9);
+    border-color: var(--signal-accent, #A299F9);
+}
+
+/* The footer row: Agent first, then Provider with the online indicator, then
+   the compact Model selector truncated with an accessible full label. */
+
+.signal-footer
+{
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--signal-gap, 5px);
+    align-items: center;
+}
+
+.signal-footer-label
+{
+    color: var(--signal-text-muted, #99A2B6);
+    font-size: 11px;
+    margin: 0;
+}
+
+.signal-footer select
+{
+    border: var(--signal-control-border-width, 1px) solid var(--signal-border, #434457);
+    border-radius: var(--signal-radius-small, 3px);
+    background: var(--signal-raised, #1B1E2B);
+    color: var(--signal-text, #E2E7F0);
+    font: inherit;
+    font-size: 12px;
+    padding: 2px 4px;
+    max-width: 150px;
+    text-overflow: ellipsis;
+}
+
+.signal-model-select
+{
+    max-width: 130px;
+}
+
+.signal-online
+{
+    font-size: 11px;
+    color: var(--signal-text-muted, #99A2B6);
+}
+
+.signal-online.online
+{
+    color: var(--signal-success, #75D7B0);
+}
+
+.signal-online.offline
+{
+    color: var(--signal-failure, #E06767);
+}
+
+/* The thin, understated context meter region (engine data is Part 03). */
+
+.signal-context-meter
+{
+    height: 3px;
+    border-radius: var(--signal-radius-small, 3px);
+    background: var(--signal-border, #434457);
+    margin-top: 2px;
+}
+
+/* Concise, truthful feedback: no walls of status prose. */
+
+.signal-feedback
+{
+    font-size: 11px;
+    color: var(--signal-text-muted, #99A2B6);
+    min-height: 14px;
+}
+
+.signal-feedback.error
+{
+    color: var(--signal-failure, #E06767);
+}
+
+.signal-feedback.status
+{
+    color: var(--signal-success, #75D7B0);
+}

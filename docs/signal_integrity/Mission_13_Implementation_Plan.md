@@ -235,7 +235,7 @@ decomposition and the D2–D5 proposals are **planning proposals** pending opera
 | Part | Summary | Depends | Status | Evidence | Last verified revision | Next action |
 |---|---|---|---|---|---|---|
 | 01 | Classic organization + theme foundation | — | **Accepted** (implemented, verified) | [Part_01_Classic_Theme_Foundation.md](Part_01_Classic_Theme_Foundation.md) §7 handoff; build exit 0, ctest 475/475, web 187/187 (177 baseline + 10 added), byte-identical before/after screenshots | `abea356` + intended Part 01 changes (committed per operator authorization) | Part 02 (fresh session) |
-| 02 | Composer geometry + Markdown | 01 | Ready (D1, D2 decided) | — | `abea356` | Operator assignment in a fresh session |
+| 02 | Composer geometry + Markdown | 01 | **Implemented, verification pending** (uncommitted per D6) | [Part_02_Signal_Composer_Geometry.md](Part_02_Signal_Composer_Geometry.md) §6 handoff; build exit 0, ctest 475/475, web 210/210 (187 baseline + 23 added); rendered interface verified with headless Chromium (both composers side by side); operator-driven live visual acceptance deferred to Part 07 | `194d4b6` + intended Part 02 changes (uncommitted) | Operator review/acceptance; Part 03 |
 | 03 | Controls + context meter + media placeholders | 02 | Not started | — | `abea356` | — |
 | 04 | Attachments + acquisition engine extension | 02 | Not started | — | `abea356` | D3, D4 |
 | 05 | Widget transitions + restoration seam | 02, 04 | Not started | — | `abea356` | — |

@@ -38,14 +38,17 @@ test("the document declares the base stylesheet and the theme-family stylesheet"
 
     const links = documentText.match(/<link\b[^>]*>/g) ?? [];
 
-    assert.equal(links.length, 2, "the base stylesheet and the theme-family stylesheet are declared");
+    assert.equal(links.length, 3, "the base stylesheet and both theme-family stylesheets are declared");
     assert.match(links[0], /^<link rel="stylesheet" href="css\/style\.css(\?v=[A-Za-z0-9._-]+)"?>$/,
         "the base stylesheet declaration is a single well-formed link element");
     assert.match(links[1], /^<link rel="stylesheet" href="css\/theme-classic\.css(\?v=[A-Za-z0-9._-]+)"?>$/,
         "the Classic theme-family stylesheet declaration is a single well-formed link element");
+    assert.match(links[2], /^<link rel="stylesheet" href="css\/theme-signal\.css(\?v=[A-Za-z0-9._-]+)"?>$/,
+        "the Signal theme-family stylesheet declaration is a single well-formed link element");
 
     assert.ok(existsSync(path.join(webRoot, "css", "style.css")), "the declared base stylesheet exists on disk");
-    assert.ok(existsSync(path.join(webRoot, "css", "theme-classic.css")), "the declared theme stylesheet exists on disk");
+    assert.ok(existsSync(path.join(webRoot, "css", "theme-classic.css")), "the declared Classic theme stylesheet exists on disk");
+    assert.ok(existsSync(path.join(webRoot, "css", "theme-signal.css")), "the declared Signal theme stylesheet exists on disk");
 });
 
 test("every referenced script exists on disk", () =>

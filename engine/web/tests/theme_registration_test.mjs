@@ -81,7 +81,11 @@ test("the page composition preserves the previous construction order and the app
 {
     const { loaded, context } = loadRegistry();
 
+    // Every composed widget name needs a constructor installed in the registry's
+    // script scope. The page now also composes composer_signal (the Signal
+    // composer coexisting with Classic); its constructor is installed too.
     const widgetNames = Object.values(loaded.widgetRegistry.widgets.classic);
+    widgetNames.push("initSignalComposer");
     const { app } = createHarness(context, widgetNames);
 
     app.widgets = loaded.buildPageWidgets(app);
@@ -100,16 +104,23 @@ test("the page composition preserves the previous construction order and the app
 
     // The page composes exactly the widgets the canvas panels present.
     assert.equal(composed.length, loaded.widgetRegistry.page.widgets.length);
-    assert.ok(composed.includes("composer"), "the old composer remains composed");
+    assert.ok(composed.includes("composer"), "the old Classic composer remains composed");
+    assert.ok(composed.includes("composer_signal"), "the Signal composer is composed alongside it");
     assert.ok(composed.includes("conversation"), "the conversation widget remains composed");
 });
 
-test("the page default theme selection resolves each composed widget through Classic", () =>
+test("the page default theme selection resolves each Classic-composed widget through Classic", () =>
 {
     const { loaded } = loadRegistry();
 
+    // Every composition entry without its own per-instance theme resolves
+    // through the page default (Classic). The composer_signal entry carries
+    // its own Signal selection and is asserted separately below.
     for (const entry of loaded.widgetRegistry.page.widgets)
     {
+        if (entry.theme !== undefined)
+            continue;
+
         const presentation = loaded.resolvePresentation(entry.name);
 
         assert.equal(presentation.theme, "classic");
@@ -119,6 +130,18 @@ test("the page default theme selection resolves each composed widget through Cla
             loaded.widgetRegistry.widgets.classic[entry.name],
             "the presentation resolves to the registered Classic widget: " + entry.name);
     }
+
+    // The per-instance Signal selection resolves the Signal composer without
+    // fallback, while the Classic composer widget name still resolves to
+    // Classic — the two composers coexist without substitution.
+    const signalComposer = loaded.resolvePresentation("composer_signal", { theme: "signal" });
+    assert.equal(signalComposer.widget, "initSignalComposer");
+    assert.equal(signalComposer.fallback, false);
+    assert.equal(signalComposer.theme, "signal");
+
+    const classicComposer = loaded.resolvePresentation("composer");
+    assert.equal(classicComposer.widget, "initComposer");
+    assert.equal(classicComposer.theme, "classic");
 });
 
 test("a missing family presentation falls back to Classic observably", () =>
@@ -127,11 +150,15 @@ test("a missing family presentation falls back to Classic observably", () =>
 
     // A theme family that offers no presentation for the widget: the selection
     // falls back to Classic and states the fallback, never silently substituting.
-    const presentation = loaded.resolvePresentation("composer", { theme: "signal" });
+    // A theme family that offers no presentation for the widget: the selection
+    // falls back to Classic and states the fallback, never silently substituting.
+    // "signal" now offers the composer (Part 02), so a family genuinely absent
+    // from the composer is used to exercise the fallback.
+    const presentation = loaded.resolvePresentation("composer", { theme: "absent-family" });
 
     assert.equal(presentation.fallback, true);
     assert.equal(presentation.theme, "classic");
-    assert.equal(presentation.requested, "signal");
+    assert.equal(presentation.requested, "absent-family");
     assert.equal(presentation.widget, "initComposer",
         "the fallback presentation is the registered Classic widget");
 
@@ -169,11 +196,12 @@ test("buildPageWidgets reports an observable Classic fallback for a missing fami
     const { app, notices } = createHarness(context, ["initComposer"]);
 
     // A page defaulting to a family that offers nothing for the composer: the
-    // Classic fallback is used and the fallback is stated.
+    // Classic fallback is used and the fallback is stated. "signal" now offers
+    // the composer (Part 02), so a genuinely absent family is used.
     const page =
     {
         name: "test-page",
-        theme: "signal",
+        theme: "absent-family",
         widgets: [{ name: "composer", body: "composer-body" }]
     };
 

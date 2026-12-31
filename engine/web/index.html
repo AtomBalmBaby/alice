@@ -6,6 +6,7 @@
     <title>Alice native engine</title>
     <link rel="stylesheet" href="css/style.css?v=sess1">
     <link rel="stylesheet" href="css/theme-classic.css?v=theme1">
+    <link rel="stylesheet" href="css/theme-signal.css?v=signal1">
 </head>
 <body>
     <header id="topbar">
@@ -55,6 +56,11 @@
             <div class="panel-body" id="composer-body"></div>
         </section>
 
+        <section class="panel" id="panel-composer_signal" data-panel="composer_signal">
+            <h2 class="panel-title">Mission &amp; Signal composer</h2>
+            <div class="panel-body" id="composer-signal-body"></div>
+        </section>
+
         <section class="panel" id="panel-agent" data-panel="agent">
             <h2 class="panel-title">Agent controls</h2>
             <div class="panel-body" id="agent-body"></div>
@@ -83,6 +89,7 @@
 
     <script src="js/vendor/interact.min.js?v=live6"></script>
     <script src="js/protocol.js?v=ts1"></script>
+    <script src="js/markdown.js?v=signal1"></script>
     <script src="js/time-format.js?v=ts1"></script>
     <script src="js/widget-registry.js?v=theme1"></script>
     <script src="js/widgets/providers.js?v=live7"></script>
@@ -100,6 +107,7 @@
     <script src="js/widgets/current_activity.js?v=host1"></script>
     <script src="js/widgets/composer.js?v=live6"></script>
     <script src="js/widgets/agent.js?v=ctrl2"></script>
+    <script src="js/widgets/composer-signal.js?v=signal1"></script>
     <script src="js/widgets/live-status.js?v=live6"></script>
         <script src="js/widgets/diagnostics.js?v=part1"></script>
     <script src="js/widgets/todo.js?v=todo1"></script>
