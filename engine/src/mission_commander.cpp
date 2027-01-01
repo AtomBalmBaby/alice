@@ -585,11 +585,15 @@ void MissionCommander::processObservedRecords(const std::vector<session::Session
 
                 // Genuine operator direction is durable supersession too: the
                 // watermark advances so a later engine restart never re-establishes
-                // the superseded standing state from a history replay.
+                // the superseded standing state from a history replay. The advance is
+                // monotonic: a direction replayed from an earlier position never lowers
+                // a watermark established by a later authorized operator action, so
+                // replay silently reverses nothing.
                 const bool superseded = awaitingOperator_ || missionComplete_; 
                 awaitingOperator_ = false;
                 missionComplete_ = false;
-                dispositionSupersedeSeq_ = record.seq;
+                if (record.seq > dispositionSupersedeSeq_)
+                    dispositionSupersedeSeq_ = record.seq;
 
                 if (superseded)
                 {
@@ -1095,17 +1099,39 @@ void MissionCommander::observeOperatorResume()
     const agent::AgentStatus loopStatus = loop_->status();
     // One acquisition only. mutex_ is not recursive: acquiring it twice on one
     // thread blocks that thread permanently, and every other observer of this
-    // commander then blocks forever. The observed count and the watermark
-    // sequence are read under this acquisition, and the supersession is applied
-    // under the same one through the already-locked helper.
+    // commander then blocks forever. The observed count is read under this
+    // acquisition and the supersession is applied under the same one through the
+    // already-locked helper.
     std::lock_guard<std::mutex> lock(mutex_);
-    observedOperatorResumeCount_ = loopStatus.operatorResumeCount;
-    if (loopStatus.operatorResumeCount <= 0)
+
+    // An explicit operator Resume is a discrete operator event, not a persistent
+    // authorization to continue. It is applied exactly once, when the loop's count
+    // actually advances. Every later observation cycle observes the same count and
+    // supersedes nothing, so a previous Resume never reaches a disposition that was
+    // established afterwards. Pause, stop and cancel never advance the count, and
+    // neither notification delivery, history replay nor engine restoration advances
+    // it: the count is this instance's own observation of the operator's action and
+    // stands at zero for a newly established instance.
+    const std::int64_t observedCount = loopStatus.operatorResumeCount;
+
+    if (observedCount <= observedOperatorResumeCount_)
+    {
+        observedOperatorResumeCount_ = observedCount;
         return;
-    // The watermark is the sequence this instance has observed: a disposition
-    // committed at or below it is superseded, and a later genuine disposition is
-    // honoured exactly as before.
-    applyDispositionSupersession(observedSeq_);
+    }
+
+    observedOperatorResumeCount_ = observedCount;
+
+    // The supersession boundary is the superseded disposition's own committed
+    // sequence — the boundary of the operator action — never this instance's
+    // observation position, which can sit arbitrarily later than the action and
+    // would wrongly supersede a disposition established between the action and its
+    // observation. Only a standing awaiting-operator disposition is applicable:
+    // a completed mission disposition is not superseded by a Resume.
+    if (!awaitingOperator_ || dispositionSeq_ <= dispositionSupersedeSeq_)
+        return;
+
+    applyDispositionSupersession(dispositionSeq_);
 }
 
 // Loads the durable disposition supersession watermark through the existing
@@ -1204,7 +1230,8 @@ void MissionCommander::applyDispositionSupersession(std::int64_t seq)
         ? "explicit operator resume supersedes the awaiting-operator disposition"
         : "explicit operator resume recorded durably";
     recordEntry.provenance = "operator";
-    recordEntry.reason = "the operator explicitly resumed progression at sequence "
+    recordEntry.reason = "the operator explicitly resumed progression, superseding the"
+        " disposition committed at its own sequence "
         + std::to_string(seq) + ". No chat message was committed and no operator "
         "direction was fabricated. A completed mission disposition is not "
         "superseded by a resume.";

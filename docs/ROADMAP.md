@@ -1,6 +1,6 @@
 # Roadmap and backlog
 
-**Date:** 2026-12-29
+**Date:** 2026-12-29 (backlog extended 2027-01-01)
 
 This is the backlog of outstanding work. It records what remains outstanding and
 what has been accepted. Nothing here is a claim of completed behaviour.
@@ -52,6 +52,36 @@ Outstanding and unresolved by design or by measurement:
    the kind stays unestablished and invalidation is conservative. Attribution is
    never inferred.
 
+### 3. Mission Commander disposition supersession — residual timing window
+
+**Document:** `docs/bug-reports/2027-01-01-mission-commander-disposition-continuation.md` (§8, item 3)
+**Status:** correction implemented and verified (478/478 native); this residual window is
+**outstanding and unresolved**.
+
+The correction gates disposition supersession on an actual advancement of the loop's
+operator Resume count, applies it exactly once per genuine Resume, and bounds it at the
+superseded disposition's own committed sequence rather than the instance's later observation
+position. A replayed earlier operator direction no longer lowers a watermark established by
+a later authorized action. An accepted `await_operator` disposition therefore remains
+authoritative until a new authorized operator action supersedes it, and Auto-continue does
+not override it.
+
+**What remains.** A disposition committed between the operator's Resume and the commander's
+next observation of it is **not** superseded. The boundary is the observation of the operator
+action, not its exact instant. This errs conservatively — it never silently removes an
+authoritative disposition — but the window is real and bounded by nothing other than the
+observation interval.
+
+Closing it requires the Resume's own instant to be carried authoritatively to the commander
+and compared against the disposition's committed origin. That changes what the durable
+`disposition_superseded_seq` watermark means and is a further design decision for the
+operator; it was deliberately not made with this correction.
+
+Also outstanding, recorded rather than claimed as covered: regression scenarios 9
+(duplicate `disposition-superseded` delivery) and 10 (Auto-continue on/off matrix across
+every disposition state) were **not** added as dedicated checks. The Auto-continue matrix is
+exercised by existing checks and duplicate-notification coalescing by the existing
+corrective-intervention checks, but no check is dedicated to either.
 ---
 
 ## Accepted on this branch

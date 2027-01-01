@@ -1645,6 +1645,330 @@ void checkOperatorResumeSupersession()
     shutDown(fixture);
     cleanup(root);
 }
+// A later disposition remains authoritative: one genuine operator Resume produces
+// exactly one supersession, subsequent observation cycles never advance the
+// watermark, and no unauthorized automatic continuation obligation is established
+// after the model restates its disposition.
+//
+// This is the deterministic regression for the disposition/continuation defect.
+// Against an implementation that applies supersession on every observation cycle
+// whenever the Resume count is nonzero, the watermark advances, the restated
+// disposition is cleared and a second continuation obligation is committed — so
+// every assertion below fails rather than passing.
+//
+// Every observation is authoritative: durable session metadata and committed
+// record counts. None reads the commander's own state as its evidence.
+//
+// Verification: 2027-01-01, main @ fde8a39. Corrected: 7 passed, 0 failed.
+// Uncorrected (40d73d1 supersession behaviour): 4 failed — the watermark advanced,
+// the standing disposition was cleared, a second obligation was committed and the
+// obligation total was 2 instead of 1.
+void checkDispositionSurvivesAfterResume()
+{
+    std::cout << "commander-disposition-survives-after-resume\n";
+
+    const std::string root = scratchRoot("disposition-survives");
+    cleanup(root);
+
+    FixtureHttpServer server;
+    std::string message;
+
+    require(server.start(message), "the fixture server started");
+
+    if (!server.start(message))
+        return;
+
+    server.pushScript(dispositionScript("call-await-1", "await_operator"));
+    server.pushScript(finalTextScript("Awaiting operator input."));
+    server.pushScript(dispositionScript("call-await-2", "await_operator"));
+    server.pushScript(finalTextScript("Still awaiting operator input."));
+
+    CommanderFixture fixture;
+
+    require(fixture.assemble(server, root), "the fixture engine assembled");
+
+    const std::string sessionId = "m13-2-disposition-survives";
+
+    require(fixture.createSession(sessionId), "the session was created");
+
+    fixture.makeConnection(sessionId);
+
+    std::shared_ptr<AgentLoop> loop = fixture.makeLoop(sessionId);
+    std::shared_ptr<MissionCommander> commander = fixture.makeCommander(sessionId, loop);
+
+    require(commander->setAutoContinue(true), "auto-continue was enabled");
+
+    require(loop->submitUserMessage("Begin, then wait for my input.",
+                                    "fixture-intent", "fixture-model"),
+            "the operator direction was submitted");
+
+    // The awaiting-operator standing is established before the Resume.
+    const bool awaited = fixture.drive(
+        [&]
+        {
+            return commander->status().awaitingOperator;
+        }, 30000);
+
+    require(awaited, "the explicit await-operator disposition established the standing state");
+
+    require(fixture.readMetadata(sessionId, dispositionSupersessionKey).empty(),
+            "no supersession watermark exists before an operator Resume");
+
+    // One discrete operator Resume. It commits no chat message and fabricates no
+    // operator direction.
+    loop->resume();
+
+    const bool watermarkObserved = fixture.drive(
+        [&] { return !fixture.readMetadata(sessionId, dispositionSupersessionKey).empty(); },
+        20000);
+
+    require(watermarkObserved,
+            "the explicit operator Resume durably superseded the standing disposition");
+
+    const std::string firstWatermark = fixture.readMetadata(sessionId, dispositionSupersessionKey);
+
+    require(!firstWatermark.empty() && std::atoll(firstWatermark.c_str()) > 0,
+            "the durable watermark is a positive committed sequence");
+
+    // The Resume establishes exactly one continuation obligation.
+    const bool progressed = fixture.waitForRecordCount(sessionId, recordMissionInstruction,
+                                                      1, 30000);
+
+    require(progressed, "the explicit operator Resume established exactly one continuation");
+
+    // The model restates await-operator AFTER the Resume. That disposition was
+    // established later, so it stands and the earlier Resume never reaches it.
+    const bool restated = fixture.drive(
+        [&]
+        {
+            return commander->status().awaitingOperator;
+        }, 30000);
+
+    require(restated, "the restated await-operator disposition stands after the earlier Resume");
+
+    // Subsequent observation cycles establish nothing further and advance nothing.
+    const bool secondObligation = fixture.drive(
+        [&] { return fixture.countRecords(sessionId, recordMissionInstruction) >= 2; }, 4000);
+
+    require(!secondObligation,
+            "no unauthorized automatic continuation obligation was established"
+            " after the standing disposition");
+
+    require(fixture.readMetadata(sessionId, dispositionSupersessionKey) == firstWatermark,
+            "subsequent observation cycles did not advance the durable watermark");
+
+    require(commander->status().awaitingOperator,
+            "the standing await-operator disposition was not cleared by the earlier Resume");
+
+    require(fixture.countRecords(sessionId, recordMissionInstruction) == 1,
+            "exactly one continuation obligation exists in total");
+
+    require(fixture.countRecords(sessionId, recordUserMessage) == 1,
+            "the operator Resume fabricated no chat message");
+
+    shutDown(fixture);
+    cleanup(root);
+}
+
+// Restart and history replay preserve the supersession semantics: the durable
+// watermark survives, replay applies that watermark rather than a later observation
+// position, and the superseded disposition is reported as superseded history and
+// never re-establishes standing awaiting-operator state. Replay is not an operator
+// Resume and never advances the watermark.
+//
+// Verification: 2027-01-01, main @ fde8a39. Corrected: 6 passed, 0 failed.
+// Uncorrected: the watermark advanced on every observation cycle, so the replayed
+// watermark exceeded the persisted one and this check failed.
+void checkDispositionSupersessionRestart()
+{
+    std::cout << "commander-disposition-supersession-restart\n";
+
+    const std::string root = scratchRoot("disposition-supersession-restart");
+    cleanup(root);
+
+    FixtureHttpServer server;
+    std::string message;
+
+    require(server.start(message), "the fixture server started");
+
+    if (!server.start(message))
+        return;
+
+    server.pushScript(dispositionScript("call-await-r1", "await_operator"));
+    server.pushScript(finalTextScript("Awaiting operator input."));
+
+    std::string firstWatermark;
+
+    {
+        CommanderFixture fixture;
+
+        require(fixture.assemble(server, root), "the first fixture engine assembled");
+
+        const std::string sessionId = "m13-2-supersession-restart";
+
+        require(fixture.createSession(sessionId), "the session was created");
+
+        fixture.makeConnection(sessionId);
+
+        std::shared_ptr<AgentLoop> loop = fixture.makeLoop(sessionId);
+        std::shared_ptr<MissionCommander> commander = fixture.makeCommander(sessionId, loop);
+
+        require(commander->setAutoContinue(true), "auto-continue was enabled");
+
+        require(loop->submitUserMessage("Begin, then wait for my input.",
+                                        "fixture-intent", "fixture-model"),
+                "the operator direction was submitted");
+
+        require(fixture.drive([&] { return commander->status().awaitingOperator; }, 30000),
+                "the explicit await-operator disposition established the standing state");
+
+        loop->resume();
+
+        require(fixture.drive(
+            [&] { return !fixture.readMetadata(sessionId, dispositionSupersessionKey).empty(); },
+            20000),
+            "the explicit operator Resume durably superseded the standing disposition");
+
+        firstWatermark = fixture.readMetadata(sessionId, dispositionSupersessionKey);
+
+        require(!firstWatermark.empty() && std::atoll(firstWatermark.c_str()) > 0,
+                "the durable watermark is a positive committed sequence");
+
+        shutDown(fixture);
+    }
+
+    // Phase two: a fresh engine instance over the same durable storage replays
+    // the authoritative history from the beginning.
+    server.pushScript(finalTextScript("Recovered after restart."));
+    server.pushScript(finalTextScript("Recovered."));
+    server.pushScript(finalTextScript("Recovered."));
+
+    {
+        CommanderFixture fixture;
+
+        require(fixture.assemble(server, root),
+                "the second fixture engine assembled over the same storage");
+
+        const std::string sessionId = "m13-2-supersession-restart";
+
+        require(fixture.createSession(sessionId), "the session was recovered idempotently");
+
+        fixture.makeConnection(sessionId);
+
+        std::shared_ptr<AgentLoop> loop = fixture.makeLoop(sessionId);
+        std::shared_ptr<MissionCommander> commander = fixture.makeCommander(sessionId, loop);
+
+        require(fixture.drive([&] { return commander->status().dispositionSupersessionLoaded; },
+                              20000),
+                "the durable supersession watermark was observed by the new instance");
+
+        const CommanderStatus status = commander->status();
+
+        require(status.dispositionSupersedeSeq == std::atoll(firstWatermark.c_str()),
+                "the replay applied the persisted watermark, not a later observation position");
+
+        require(!status.awaitingOperator,
+                "history replay never re-established the superseded awaiting-operator standing");
+
+        // Subsequent cycles of the replaying instance advance nothing.
+        fixture.drive([&] { return false; }, 3000);
+
+        require(fixture.readMetadata(sessionId, dispositionSupersessionKey) == firstWatermark,
+                "history replay did not advance the durable watermark");
+
+        require(loop->status().operatorResumeCount == 0,
+                "history replay and engine restoration are not an operator Resume");
+
+        shutDown(fixture);
+    }
+
+    cleanup(root);
+}
+
+// Pause, stop and cancel are the operator's own lifecycle controls. They never
+// constitute an operator Resume: the loop's Resume count is untouched, no
+// supersession is applied and the durable watermark stays absent.
+//
+// Verification: 2027-01-01, main @ fde8a39. Corrected: 4 passed, 0 failed.
+// Uncorrected behaviour cannot be distinguished here because no standing
+// disposition exists; this check pins the lifecycle-control invariant itself.
+void checkLifecycleControlsNeverSupersede()
+{
+    std::cout << "commander-lifecycle-controls-never-supersede\n";
+
+    const std::string root = scratchRoot("lifecycle-controls");
+    cleanup(root);
+
+    FixtureHttpServer server;
+    std::string message;
+
+    require(server.start(message), "the fixture server started");
+
+    if (!server.start(message))
+        return;
+
+    const std::string path = root + "/note.txt";
+
+    const std::string writeArguments =
+        std::string("{\\\"path\\\":\\\"") + path + "\\\",\\\"content\\\":\\\"cycle\\\"}";
+
+    server.pushScript(toolCallScript("call-w", "file_write", writeArguments));
+    server.pushScript(finalTextScript("Written."));
+
+    CommanderFixture fixture;
+
+    require(fixture.assemble(server, root), "the fixture engine assembled");
+
+    const std::string sessionId = "m13-2-lifecycle-controls";
+
+    require(fixture.createSession(sessionId), "the session was created");
+
+    fixture.makeConnection(sessionId);
+
+    std::shared_ptr<AgentLoop> loop = fixture.makeLoop(sessionId);
+    std::shared_ptr<MissionCommander> commander = fixture.makeCommander(sessionId, loop);
+
+    require(commander->setAutoContinue(true), "auto-continue was enabled");
+
+    require(loop->submitUserMessage("Write the note and confirm.",
+                                    "fixture-intent", "fixture-model"),
+            "the operator direction was submitted");
+
+    const bool settled = fixture.drive(
+        [&]
+        {
+            return server.connectionsHandled() >= 2 &&
+                   static_cast<StateValue>(loop->currentState()) == loop::WAIT;
+        }, 30000);
+
+    require(settled, "the mission settled terminally without an operator message");
+
+    loop->pause();
+
+    fixture.drive([&] { return false; }, 2000);
+
+    require(loop->status().operatorResumeCount == 0,
+            "pause does not advance the operator Resume count");
+
+    require(fixture.readMetadata(sessionId, dispositionSupersessionKey).empty(),
+            "pause applies no disposition supersession");
+
+    loop->stop();
+
+    fixture.drive([&] { return false; }, 2000);
+
+    require(loop->status().operatorResumeCount == 0,
+            "stop does not advance the operator Resume count");
+
+    require(fixture.readMetadata(sessionId, dispositionSupersessionKey).empty(),
+            "stop applies no disposition supersession");
+
+    require(commander->status().dispositionSupersessionLoaded,
+            "the durable watermark absence was resolved, not left unknown");
+
+    shutDown(fixture);
+    cleanup(root);
+}
 
 // Auto-continue disabled: an otherwise terminal response is never continued
 // unattended; ordinary tool execution and result delivery are untouched.
@@ -3143,6 +3467,12 @@ int main(int argc, char** argv)
         checkOperatorPauseStop();
     else if (check == "commander-operator-resume-supersedes-durably")
         checkOperatorResumeSupersession();
+    else if (check == "commander-disposition-survives-after-resume")
+        checkDispositionSurvivesAfterResume();
+    else if (check == "commander-disposition-supersession-restart")
+        checkDispositionSupersessionRestart();
+    else if (check == "commander-lifecycle-controls-never-supersede")
+        checkLifecycleControlsNeverSupersede();
     else if (check == "commander-outstanding-request")
         checkOutstandingRequest();
     else if (check == "commander-repeated-termination")

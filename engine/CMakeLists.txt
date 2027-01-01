@@ -1060,6 +1060,9 @@ set(MISSION_COMMANDER_CHECKS
     commander-auto-continue-disabled
     commander-operator-continue-pause
     commander-operator-resume-supersedes-durably
+    commander-disposition-survives-after-resume
+    commander-disposition-supersession-restart
+    commander-lifecycle-controls-never-supersede
     commander-outstanding-request
     commander-repeated-termination
     commander-two-sessions

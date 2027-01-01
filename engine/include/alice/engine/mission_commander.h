@@ -484,7 +484,13 @@ private:
     // Requires mutex_ held.
     void applyDispositionSupersession(std::int64_t seq);
     // Observes the loop's explicit operator Resume count and applies durable
-    // supersession when it advances. Pause, stop and cancel never advance it.
+    // supersession exactly once, when that count advances. An explicit Resume is a
+    // discrete operator event, not a persistent authorization to continue: a later
+    // observation cycle supersedes nothing, so a previous Resume never supersedes a
+    // disposition established afterwards. Pause, stop and cancel never advance it,
+    // and notification delivery, history replay and engine restoration do not
+    // constitute a Resume. The supersession boundary is the superseded disposition's
+    // own committed sequence, never this instance's later observation position.
     // It acquires mutex_ exactly once per observation.
     void observeOperatorResume();
     void addRecord(const CommanderRecord& record);
