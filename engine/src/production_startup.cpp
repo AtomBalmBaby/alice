@@ -771,6 +771,30 @@ int runProductionEngine(const ProductionEnginePaths& paths)
         [context]() { return context->invocationActivity(); },
         [sessionCapability = sessionCapability.get()]() {
             return sessionCapability->agentDeliveryDiagnostics();
+        },
+        // Database scope occupancy and refused-submission accounting: readable
+        // without any queue submission, so the diagnostics remain available
+        // while a scope is saturated. Absence stays absence: an unpublished
+        // scope reports none.
+        [&databaseReadiness]() {
+            std::vector<alice::engine::DatabaseScopeDiagnosticRecord> records;
+
+            std::shared_ptr<database::DatabaseScope> scope =
+                databaseReadiness.tryAcquireScope(database::engineScopeName);
+
+            if (scope != nullptr)
+            {
+                alice::engine::DatabaseScopeDiagnosticRecord record;
+                record.scopeName = scope->scopeName();
+                record.pendingCount = scope->pendingCount();
+                record.completedCount = scope->completedCount();
+                record.droppedCompletedCount = scope->droppedCompletedCount();
+                record.submissionRejections = scope->submissionRejectionCount();
+                record.capacity = scope->submissionCapacity();
+                records.push_back(record);
+            }
+
+            return records;
         });
 
     ::signal(SIGINT, requestProductionShutdown);

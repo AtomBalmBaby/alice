@@ -216,6 +216,10 @@ bool DatabaseScope::submit(DatabaseOperation operation, std::uint64_t& handleId,
 
         if (queue_.size() >= capacity_)
         {
+            // The refusal is accounted: the monotonic rejection count is
+            // observable through the existing diagnostic infrastructure even
+            // while the scope is saturated.
+            ++submissionRejectionCount_;
             failure.message = "scope '" + scopeName_ + "' submission queue is at its bound (" +
                               std::to_string(capacity_) + ")";
             return false;
@@ -278,6 +282,18 @@ std::size_t DatabaseScope::droppedCompletedCount() const
 {
     std::lock_guard<std::mutex> lock(mutex_);
     return droppedCompleted_;
+}
+
+std::size_t DatabaseScope::submissionCapacity() const
+{
+    // Fixed at construction; read-only afterwards.
+    return capacity_;
+}
+
+std::size_t DatabaseScope::submissionRejectionCount() const
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    return submissionRejectionCount_;
 }
 
 bool DatabaseScope::isStopped() const

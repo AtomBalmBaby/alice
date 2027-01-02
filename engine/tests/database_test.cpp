@@ -31,6 +31,8 @@
 #include "alice/engine/configuration.h"
 #include "alice/engine/configuration_loader.h"
 #include "alice/engine/database.h"
+
+#include "alice/engine/session.h"
 #include "alice/engine/sqlite.h"
 #include "alice/engine/state_machine.h"
 #include "alice/engine/state_machine_list.h"
@@ -43,6 +45,7 @@ using namespace alice::engine;
 using namespace alice::engine::configuration;
 using namespace alice::engine::database;
 using namespace alice::engine::sqlite;
+using namespace alice::engine::session;
 
 namespace
 {
@@ -1449,6 +1452,314 @@ void checkDiagnosticVisibility()
     cleanup(root);
 }
 
+
+// The documented correction's refused-submission accounting: refusals at the
+// submission bound are counted, and occupancy and accounting remain
+// observable while the scope is saturated — without any queue submission.
+void checkSubmissionRejectionAccounting()
+{
+    std::cout << "database-submission-rejection-accounting\n";
+
+    const std::string root = scratchRoot("rejection-accounting");
+    std::string path = databasePath(root, "rejection");
+
+    ConnectionSettings settings;
+    DatabaseScope scope("engine", path, settings, 2);
+
+    require(initializeScopeConnection(scope, path, settings),
+            "scope connection initialized");
+
+    std::uint64_t blocking = 0;
+    SubmissionFailure failure;
+
+    require(scope.submit(
+        [](Connection&, OperationResult& result)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(300));
+            result.succeeded = true;
+        },
+        blocking, failure),
+        "the blocking operation was submitted");
+
+    for (std::size_t attempt = 0; attempt < 1000 && !scope.isActive(); ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    require(scope.isActive(), "the blocking operation is executing on the scope worker");
+
+    std::uint64_t first = 0;
+    std::uint64_t second = 0;
+
+    require(scope.submit([](Connection&, OperationResult&) { }, first, failure),
+            "the first filler submission was accepted at the bound");
+    require(scope.submit([](Connection&, OperationResult&) { }, second, failure),
+            "the second filler submission was accepted at the bound");
+
+    require(scope.pendingCount() == 2, "queue occupancy is observable at its bound");
+    require(scope.submissionCapacity() == 2, "the submission capacity is reported");
+    require(scope.submissionRejectionCount() == 0, "no submission was refused before saturation");
+
+    std::uint64_t third = 0;
+
+    require(!scope.submit([](Connection&, OperationResult&) { }, third, failure),
+            "the submission beyond the bound is refused");
+    require(failure.message.find("bound") != std::string::npos,
+            "the refusal names the submission bound");
+    require(scope.submissionRejectionCount() == 1,
+            "the refusal is accounted");
+
+    require(scope.pendingCount() == 2 && scope.submissionRejectionCount() == 1,
+            "occupancy and refusal accounting remain observable under saturation");
+
+    CompletedOperation record;
+
+    require(observeCompletion(scope, first, record, std::chrono::milliseconds(5000)),
+            "the first filler completed");
+    require(observeCompletion(scope, second, record, std::chrono::milliseconds(5000)),
+            "the second filler completed");
+    require(scope.pendingCount() == 0, "the queue drained");
+    require(scope.submissionRejectionCount() == 1,
+            "the refusal accounting stands monotonic after the drain");
+
+    scope.shutdown();
+    cleanup(root);
+}
+
+// The chronological retrieval contract and its index: the documented chronology
+// — generation order, with the record sequence breaking coincident ties — is
+// preserved exactly by the indexed retrieval. Commit order never silently
+// substitutes event order, window pagination continues without gaps or
+// duplicates over representative retained history, and the window query plan
+// uses the chronology index instead of a temporary sort.
+void checkChronologyIndexAndWindowIntegrity()
+{
+    std::cout << "database-chronology-index-and-window-integrity\n";
+
+    const std::string root = scratchRoot("chronology");
+    std::string path = databasePath(root, "chronology");
+
+    ConnectionSettings settings;
+    auto scope = std::make_shared<DatabaseScope>("engine", path, settings);
+
+    require(initializeScopeConnection(*scope, path, settings),
+            "scope connection initialized");
+
+    auto waitOwner = [&scope](const std::string& owner, std::uint64_t handleId)
+    {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10000);
+        CompletedOperation record;
+
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (scope->takeCompletedFor(owner, record) && record.id == handleId)
+                return record.status == OperationStatus::Succeeded;
+
+            std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        return false;
+    };
+
+    // The additive session schema: initializeSessionSchema establishes the
+    // session tables and the chronology index additively and idempotently.
+    std::uint64_t schemaHandle = 0;
+    SubmissionFailure schemaFailure;
+
+    require(scope->submit(
+        [](Connection& connection, OperationResult& result)
+        {
+            std::string message;
+            if (!initializeSessionSchema(connection, message))
+            {
+                result.succeeded = false;
+                result.message = message;
+            }
+        },
+        schemaHandle, schemaFailure, "chronology-session-schema"),
+        "the additive session schema initialization was submitted");
+
+    require(waitOwner("chronology-session-schema", schemaHandle),
+            "the additive session schema was initialized");
+
+    auto store = std::make_shared<SessionStore>(scope, nullptr);
+
+    auto created = store->createSession("chronology-session", "engine", "chronology",
+                                        std::string(), "{}", "chronology-create");
+    require(created.submitted() && waitOwner("chronology-create", created.handle),
+            "the session was created");
+
+    // The chronology index exists in the committed schema, and the window
+    // query plan uses it instead of a temporary sort.
+    {
+        Connection connection;
+        ErrorInfo error;
+
+        require(connection.open(path, error), "the observation connection opened");
+        require(connection.applySettings(settings, error), "the observation settings applied");
+
+        Statement statement;
+
+        require(connection.prepare(
+            "SELECT name FROM sqlite_master WHERE type = 'index'"
+            " AND name = 'session_records_chronology'", statement, error),
+            "the index observation was prepared");
+
+        require(statement.step(error), "the chronology index exists in the committed schema");
+
+        require(connection.prepare(
+            "EXPLAIN QUERY PLAN SELECT id FROM session_records WHERE session_id = ?"
+            " ORDER BY CASE WHEN origin_at_ms > 0 THEN origin_at_ms"
+            " ELSE CAST(strftime('%s', recorded_at) AS INTEGER) * 1000 END ASC, seq ASC"
+            " LIMIT 257 OFFSET 4608", statement, error),
+            "the window query plan was prepared");
+
+        bool usesChronologyIndex = false;
+        bool usesTemporarySort = false;
+
+        while (statement.step(error))
+        {
+            const std::string detail = statement.columnText(3);
+
+            if (detail.find("session_records_chronology") != std::string::npos)
+                usesChronologyIndex = true;
+
+            if (detail.find("TEMP B-TREE") != std::string::npos)
+                usesTemporarySort = true;
+        }
+
+        require(usesChronologyIndex && !usesTemporarySort,
+                "the window query plan uses the chronology index and no temporary sort");
+
+        connection.close();
+    }
+
+    // Representative retained history whose commit order (seq) deliberately
+    // differs from its generation order (origin_at_ms), including one record
+    // with no captured origin at all.
+    struct ChronologyRow
+    {
+        std::string id;
+        std::int64_t seq;
+        std::string recordedAt;
+        std::int64_t originAtMs;
+        std::string content;
+    };
+
+    const std::vector<ChronologyRow> rows = {
+        { "r1", 1, "2027-01-01T10:00:03Z", 1798797603000, "first committed, third generated" },
+        { "r2", 2, "2027-01-01T10:00:01Z", 1798797601000, "second committed, first generated" },
+        { "r3", 3, "2027-01-01T10:00:02Z", 0, "third committed, second generated (no origin)" },
+        { "r4", 4, "2027-01-01T10:00:04Z", 1798797604000, "fourth" },
+        { "r5", 5, "2027-01-01T10:00:05Z", 1798797605000, "fifth" },
+        { "r6", 6, "2027-01-01T10:00:06Z", 1798797606000, "sixth" },
+        { "r7", 7, "2027-01-01T10:00:07Z", 1798797607000, "seventh" },
+        { "r8", 8, "2027-01-01T10:00:08Z", 1798797608000, "eighth" },
+    };
+
+    for (const ChronologyRow& row : rows)
+    {
+        const ChronologyRow inserted = row;
+        std::uint64_t handle = 0;
+        SubmissionFailure failure;
+
+        require(scope->submit(
+            [inserted](Connection& connection, OperationResult& result)
+            {
+                ErrorInfo error;
+                Statement statement;
+
+                if (!connection.prepare(
+                        "INSERT INTO session_records (id, session_id, seq, kind, role,"
+                        " request_id, parent_id, content, payload, recorded_at,"
+                        " origin_at_ms, origin_seq) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        statement, error))
+                {
+                    result.succeeded = false;
+                    result.message = error.describe();
+                    return;
+                }
+
+                statement.bindText(1, inserted.id);
+                statement.bindText(2, "chronology-session");
+                statement.bindInteger(3, inserted.seq);
+                statement.bindText(4, "event");
+                statement.bindText(5, "");
+                statement.bindText(6, "");
+                statement.bindText(7, "");
+                statement.bindText(8, inserted.content);
+                statement.bindText(9, "{}");
+                statement.bindText(10, inserted.recordedAt);
+                statement.bindInteger(11, inserted.originAtMs);
+                statement.bindInteger(12, 0);
+
+                if (!statement.run(error))
+                {
+                    result.succeeded = false;
+                    result.message = error.describe();
+                }
+            },
+            handle, failure, "chronology-insert"),
+            "row " + inserted.id + " was submitted");
+
+        require(waitOwner("chronology-insert", handle),
+                "row " + inserted.id + " was committed");
+    }
+
+    // The documented chronology: r2, r3 (no origin, recorded_at fallback),
+    // r1, then r4–r8 — generation order, never commit order.
+    const std::vector<std::string> expected = { "r2", "r3", "r1", "r4", "r5", "r6", "r7", "r8" };
+
+    // Window pagination continues without gaps or duplicates.
+    std::vector<std::string> presented;
+    std::int64_t offset = 0;
+    bool complete = false;
+
+    for (int window = 0; window < 6 && !complete; ++window)
+    {
+        const std::string owner = "chronology-window-" + std::to_string(window);
+        auto submitted = store->fetchHistoryWindow("chronology-session", "", 0, offset, 3, owner);
+
+        require(submitted.submitted() && waitOwner(owner, submitted.handle) &&
+                submitted.outcome != nullptr,
+                "window " + std::to_string(window) + " was observed");
+
+        if (submitted.outcome == nullptr)
+            break;
+
+        for (const SessionRecord& record : submitted.outcome->records)
+            presented.push_back(record.id);
+
+        complete = submitted.outcome->complete;
+
+        if (complete)
+            break;
+
+        offset = submitted.outcome->nextOffset;
+    }
+
+    require(presented == expected,
+            "window pagination presents the documented chronology without gaps or duplicates");
+    require(complete, "the final window reports the committed history is complete");
+
+    // The unbounded poller retrieval carries the same chronology.
+    auto polled = store->fetchHistory("chronology-session", 0, "", 16, "chronology-poll");
+
+    require(polled.submitted() && waitOwner("chronology-poll", polled.handle) &&
+            polled.outcome != nullptr,
+            "the unbounded retrieval was observed");
+
+    std::vector<std::string> pollOrder;
+
+    if (polled.outcome != nullptr)
+        for (const SessionRecord& record : polled.outcome->records)
+            pollOrder.push_back(record.id);
+
+    require(pollOrder == expected, "the unbounded retrieval carries the same chronology");
+
+    scope->shutdown();
+    cleanup(root);
+}
+
 }
 
 }
@@ -1506,6 +1817,10 @@ int main(int argc, char** argv)
         checks::checkResourceCleanup();
     else if (check == "database-diagnostic-visibility")
         checks::checkDiagnosticVisibility();
+    else if (check == "database-submission-rejection-accounting")
+        checks::checkSubmissionRejectionAccounting();
+    else if (check == "database-chronology-index-and-window-integrity")
+        checks::checkChronologyIndexAndWindowIntegrity();
     else
     {
         std::cout << "unknown check: " << check << '\n';

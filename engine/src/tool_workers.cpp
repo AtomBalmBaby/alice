@@ -23,6 +23,22 @@
 namespace alice::engine::workers
 {
 
+namespace
+{
+
+// Admission-integrity deferral accounting (the documented correction). The
+// admission retrieval is retried a bounded number of times, paced by the
+// retry interval: admission evaluation is never silently discarded while the
+// engine is under load, and the deferral never busy-retries. The bound defers
+// admission only — it is not a tool-call limit and not an execution-time
+// limit; once exhausted the invocation proceeds and its result metadata
+// reports truthfully that the admission boundary was not evaluated.
+constexpr std::uint64_t admissionMaximumAttempts = 5;
+constexpr std::chrono::milliseconds admissionRetryInterval{ 250 };
+
+}
+
+
 // ---------------------------------------------------------------------------
 // ToolWorker
 // ---------------------------------------------------------------------------
@@ -216,6 +232,25 @@ void ToolWorker::execute()
 
         case worker::ADMIT:
         {
+            // Cancellation and operator control stay responsive: a requested
+            // cancellation ends the deferral at once, and the invocation then
+            // proceeds through the ordinary execution path, which carries the
+            // cancellation truthfully.
+            if (cancellationRequested_.load())
+            {
+                admissionDegraded_ = true;
+                state = worker::EXECUTE;
+                break;
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+
+            // The bounded, paced deferral: an attempt stands until its retry
+            // interval elapses. Admission evaluation is never busy-retried and
+            // never silently abandoned under load.
+            if (admissionAttemptCount_ > 0 && now < admissionRetryAt_)
+                return;
+
             if (!admissionSubmission_.submitted())
             {
                 admissionOwner_ = "tool-admit-" + invocationRecordId_ + "-" +
@@ -226,10 +261,22 @@ void ToolWorker::execute()
 
                 if (!admissionSubmission_.submitted())
                 {
-                    // The admission retrieval could not be submitted; the
-                    // invocation proceeds and the failure is reported by its
-                    // absence, never accommodated.
-                    state = worker::EXECUTE;
+                    ++admissionAttemptCount_;
+
+                    if (admissionAttemptCount_ >= admissionMaximumAttempts)
+                    {
+                        // The bounded deferral is exhausted: the invocation
+                        // proceeds, and its result metadata reports truthfully
+                        // that the admission boundary was not evaluated. The
+                        // absence is reported by its absence, never silent.
+                        admissionDegraded_ = true;
+                        state = worker::EXECUTE;
+                    }
+                    else
+                    {
+                        admissionRetryAt_ = now + admissionRetryInterval;
+                    }
+
                     break;
                 }
             }
@@ -240,8 +287,8 @@ void ToolWorker::execute()
                 return;
 
             const bool observed = record.status == database::OperationStatus::Succeeded &&
-                                  admissionSubmission_.outcome != nullptr &&
-                                  admissionSubmission_.outcome->succeeded;
+                                 admissionSubmission_.outcome != nullptr &&
+                                 admissionSubmission_.outcome->succeeded;
 
             // The observed outcome is held before the submission is consumed.
             const std::shared_ptr<session::RecentExecutionsOutcome> outcome =
@@ -252,11 +299,21 @@ void ToolWorker::execute()
 
             if (!observed)
             {
-                // A retrieval that failed is reported by its absence: the
-                // invocation proceeds without interception rather than being
-                // refused on an unavailable observation.
-                state = worker::EXECUTE;
-                break;
+                // A retrieval that failed is not silently accommodated: the
+                // bounded, paced deferral retries it, and once its attempts
+                // are exhausted the invocation proceeds with the truthful
+                // result-metadata report that admission was not evaluated.
+                ++admissionAttemptCount_;
+
+                if (admissionAttemptCount_ >= admissionMaximumAttempts)
+                {
+                    admissionDegraded_ = true;
+                    state = worker::EXECUTE;
+                    break;
+                }
+
+                admissionRetryAt_ = now + admissionRetryInterval;
+                return;
             }
             // The authoritative retrieval refreshes the guard's reported
             // per-session lookback setting.
@@ -271,8 +328,10 @@ void ToolWorker::execute()
                 // The occurrence is published for the Mission Commander before
                 // the refusal is committed; the intervention proceeds regardless
                 // of Auto-continue and of the commander's availability.
-                repetitionGuard_->publishIntervention(sessionId_, invocationRecordId_,
-                                                      operation_, decision);
+                const commander::InterventionLevel interventionLevel =
+                    repetitionGuard_->publishIntervention(sessionId_, invocationRecordId_,
+                                                           operation_, decision);
+                repetitionInterventionLevel_ = interventionLevel;
 
                 repetitionIntercepted_ = true;
 
@@ -286,6 +345,8 @@ void ToolWorker::execute()
                 // inference boundary — never embedded in a tool result.
                 resultStatus_ = "refused";
                 resultContent_ = repetitionRefusalContent;
+                if (interventionLevel == commander::InterventionLevel::Corrective)
+                    presentation_ = commander::repetitionCorrectivePresentation;
 
                 state = worker::PUBLISH_RESULT;
                 break;
@@ -468,6 +529,19 @@ void ToolWorker::publishStep()
                 if (repetitionIntercepted_)
                     metadata.setMember("intervention",
                                        protocol::Value::text("tool-repetition-refused"));
+                if (repetitionIntercepted_ &&
+                    repetitionInterventionLevel_ != commander::InterventionLevel::None)
+                    metadata.setMember("interventionLevel",
+                                       protocol::Value::integer(
+                                           static_cast<std::int64_t>(repetitionInterventionLevel_)));
+
+                // The admission-integrity report: the repetition admission
+                // boundary could not be evaluated for this invocation under
+                // load. The fact is truthful and additive; it never changes
+                // the result's own status or content.
+                if (admissionDegraded_)
+                    metadata.setMember("repetitionAdmission",
+                                       protocol::Value::text("unobserved"));
 
                 resultSubmission_ = store_->recordToolResult(sessionId_, invocationRecordId_,
                                                               status, content, metadata.serialize(),

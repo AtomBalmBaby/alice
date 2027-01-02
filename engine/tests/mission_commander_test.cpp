@@ -993,6 +993,68 @@ struct CommanderFixture
         return record.status == OperationStatus::Succeeded;
     }
 
+    // One committed tool invocation, exactly as an inference commitment writes
+    // it: the effective operation and the committed argument object.
+    bool commitInvocation(const std::string& sessionId, const std::string& recordId,
+                          const std::string& callId, const std::string& functionName,
+                          const std::string& operation, const Value& arguments)
+    {
+        Value payload = Value::object();
+        payload.setMember("index", Value::integer(0));
+        payload.setMember("callId", Value::text(callId));
+        payload.setMember("functionName", Value::text(functionName));
+        payload.setMember("operation", Value::text(operation));
+        payload.setMember("operationResolved", Value::boolean(true));
+        payload.setMember("receiver", Value::text(""));
+        payload.setMember("arguments", arguments);
+        payload.setMember("argumentsParsed", Value::boolean(true));
+        payload.setMember("complete", Value::boolean(true));
+        payload.setMember("problem", Value::text(""));
+
+        const std::string owner = "test-invocation-" + std::to_string(++observationCounter_);
+        auto submitted = store->appendRecord(sessionId, recordId, recordToolInvocation,
+                                             "assistant", std::string(), std::string(),
+                                             functionName, payload.serialize(), owner);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10000);
+        CompletedOperation record;
+
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (scope->takeCompletedFor(owner, record) && record.id == submitted.handle)
+                return record.status == OperationStatus::Succeeded;
+
+            std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        return false;
+    }
+
+    // One committed tool result correlated to its invocation through the
+    // authoritative correlation identity.
+    bool commitResult(const std::string& sessionId, const std::string& invocationRecordId,
+                      const std::string& status, const std::string& content)
+    {
+        const std::string owner = "test-result-" + std::to_string(++observationCounter_);
+        auto submitted = store->recordToolResult(sessionId, invocationRecordId, status,
+                                                content, "{}", owner);
+
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(10000);
+        CompletedOperation record;
+
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            if (scope->takeCompletedFor(owner, record) && record.id == submitted.handle)
+                return record.status == OperationStatus::Succeeded;
+
+            std::this_thread::yield();
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+
+        return false;
+    }
+
     std::size_t countRecords(const std::string& sessionId, const std::string& kind)
     {
         const std::string owner = "test-count-" + std::to_string(++observationCounter_);
@@ -2875,7 +2937,7 @@ void checkRepetitionCorrective()
         Value occurrence = Value::object();
         occurrence.setMember("sessionId", Value::text(sessionId));
         occurrence.setMember("invocationId", Value::text(invocationId));
-        occurrence.setMember("operation", Value::text("file_read"));
+        occurrence.setMember("operation", Value::text("file.read"));
         occurrence.setMember("capability", Value::text("file"));
         occurrence.setMember("repetitionCount", Value::integer(3));
 
@@ -2914,7 +2976,7 @@ void checkRepetitionCorrective()
         // instruction rather than a warning embedded in a tool result.
         require(instructions.front().content.rfind(repetitionCorrectiveInstruction, 0) == 0,
                 "the corrective instruction states the supervisor-authored corrective direction");
-        require(instructions.front().content.find("The repeated operation is \"file_read\"")
+        require(instructions.front().content.find("The repeated operation is \"file.read\"")
                     != std::string::npos,
                 "the corrective instruction identifies the repeated operation explicitly");
         require(instructions.front().content.find("performed 3 times within the repetition lookback window")
@@ -2925,32 +2987,55 @@ void checkRepetitionCorrective()
                 "the corrective instruction states the required corrective action");
         require(instructions.front().payload.find("\"provenance\":\"repetition-intervention\"") != std::string::npos,
                 "the corrective instruction payload records the repetition-intervention provenance");
-        require(instructions.front().payload.find("\"operation\":\"file_read\"") != std::string::npos,
+        require(instructions.front().payload.find("\"operation\":\"file.read\"") != std::string::npos,
                 "the corrective instruction payload carries the repeated operation");
         require(instructions.front().payload.find("\"repetitionCount\":3") != std::string::npos,
                 "the corrective instruction payload carries the repetition count");
+        require(instructions.front().payload.find("\"interventionLevel\":1") != std::string::npos,
+                "the first intervention is committed at the warning level");
     }
 
-    // Duplicate notifications of the same intervention: the occurrence is
-    // recorded and published, but no second corrective instruction is
-    // generated — even when the duplicate carries a different timestamp or a
-    // different intercepted invocation identity for the same evidence.
+    // Duplicate notifications of the same intervention occurrence are
+    // coalesced: the exact duplicate is recorded and published, but never
+    // generates a second corrective instruction. Continued repetition — a
+    // different intercepted invocation of the same evidence — is a distinct
+    // occurrence: it is distinguished from the duplicate and escalates the
+    // intervention, committing its own corrective instruction at the direct
+    // corrective level (progressive intervention).
     commander->observeRepetitionIntervention(
         occurrenceFor("inv-a4", { "inv-a1", "inv-a2", "inv-a3" }, 2000));
+
+    require(fixture.drive([] { return false; }, 500) || true, "a bounded wait for the duplicate notification");
+
+    require(fixture.countRecords(sessionId, recordMissionInstruction) == 1,
+            "the duplicate notification generated no second corrective instruction");
+
     commander->observeRepetitionIntervention(
         occurrenceFor("inv-a5", { "inv-a1", "inv-a2", "inv-a3" }, 3000));
 
-    require(fixture.drive([] { return false; }, 500) || true, "a bounded wait for the duplicate notifications");
+    require(fixture.waitForRecordCount(sessionId, recordMissionInstruction, 2, 10000),
+            "continued repetition of the same evidence escalated and committed its own corrective instruction");
 
-    require(fixture.countRecords(sessionId, recordMissionInstruction) == 1,
-            "the duplicate notifications generated no second corrective instruction");
+    // The escalated occurrence commits at the direct corrective level with its
+    // situation-specific direction, never the generic warning text.
+    bool escalatedFound = false;
+
+    for (const SessionRecord& record : fixture.recordsOf(sessionId, recordMissionInstruction))
+        if (record.payload.find("\"interventionLevel\":2") != std::string::npos)
+        {
+            escalatedFound = true;
+            require(record.content.rfind(repeatedFileReadDirectInstruction, 0) == 0,
+                    "the escalated corrective instruction states the direct corrective direction");
+        }
+
+    require(escalatedFound, "the escalated occurrence is committed at the direct corrective level");
 
     // A different intervention (different evidence identity) establishes its
     // own corrective instruction.
     commander->observeRepetitionIntervention(
         occurrenceFor("inv-b4", { "inv-b1", "inv-b2", "inv-b3" }, 4000));
 
-    require(fixture.waitForRecordCount(sessionId, recordMissionInstruction, 2, 10000),
+    require(fixture.waitForRecordCount(sessionId, recordMissionInstruction, 3, 10000),
             "a different intervention establishes its own corrective instruction");
 
     // The Auto-continue setting enabled: the intervention remains independent
@@ -2960,13 +3045,13 @@ void checkRepetitionCorrective()
     commander->observeRepetitionIntervention(
         occurrenceFor("inv-c4", { "inv-c1", "inv-c2", "inv-c3" }, 5000));
 
-    require(fixture.waitForRecordCount(sessionId, recordMissionInstruction, 3, 10000),
+    require(fixture.waitForRecordCount(sessionId, recordMissionInstruction, 4, 10000),
             "the corrective instruction is established with auto-continue enabled");
 
     // The occurrence notifications and the establishment notifications.
     require(fixture.notifyCount("repetition-intervention") == 5,
             "every occurrence was published through the existing notification infrastructure");
-    require(fixture.notifyCount("corrective-instruction-established") == 3,
+    require(fixture.notifyCount("corrective-instruction-established") == 4,
             "exactly one establishment notification per intervention");
 
     // The diagnostic records: each distinct occurrence, each coalesced
@@ -2987,9 +3072,9 @@ void checkRepetitionCorrective()
             ++establishedCount;
     }
 
-    require(observedCount == 3, "each distinct intervention occurrence is recorded");
-    require(coalescedCount == 2, "each duplicate notification is recorded as coalesced");
-    require(establishedCount == 3, "each establishment is recorded");
+    require(observedCount == 4, "each distinct intervention occurrence is recorded");
+    require(coalescedCount == 1, "each duplicate notification is recorded as coalesced");
+    require(establishedCount == 4, "each establishment is recorded");
 
     // The intervention establishes no continuation obligation: none stands
     // outstanding and no disposition state arises from it.
@@ -3006,7 +3091,7 @@ void checkRepetitionCorrective()
     // generate none.
     const std::optional<SessionNow> now = fixture.nowTracker.snapshot(sessionId);
 
-    require(now.has_value() && now->interventions.size() == 3,
+    require(now.has_value() && now->interventions.size() == 4,
             "one intervention is published into NOW per established instruction");
 
     if (now.has_value())
@@ -3016,9 +3101,13 @@ void checkRepetitionCorrective()
                     "the published intervention identifies the repetition intervention");
             require(held.role == supervisorRole,
                     "the published intervention carries the supervisor role, never operator authorship");
-            require(held.content.rfind(repetitionCorrectiveInstruction, 0) == 0,
-                    "the published intervention carries the supervisor-authored corrective direction");
-            require(held.content.find("The repeated operation is \"file_read\"") != std::string::npos,
+            if (held.payload.find("\"interventionLevel\":2") != std::string::npos)
+                require(held.content.rfind(repeatedFileReadDirectInstruction, 0) == 0,
+                        "the escalated direct intervention carries the situation-specific corrective direction");
+            else
+                require(held.content.rfind(repetitionCorrectiveInstruction, 0) == 0,
+                        "the published intervention carries the supervisor-authored corrective direction");
+            require(held.content.find("The repeated operation is \"file.read\"") != std::string::npos,
                     "the published intervention identifies the repeated operation");
             require(held.payload.find("\"provenance\":\"repetition-intervention\"") != std::string::npos,
                     "the published intervention carries the repetition-intervention provenance");
@@ -3449,6 +3538,115 @@ void checkDispositionInstructionAdvertising()
     cleanup(root);
 }
 
+
+// The non-progress correction: successful execution is not evidence of mission
+// progress. Repeated acquisitions that commit the same result as the most
+// recent acquisition of their meaningful identity are accounted as repeated
+// activity that acquired no meaningful new evidence. A superficial argument
+// change never resets the detection, and a genuinely different result is
+// demonstrated progress that resets the run. Provider progress telemetry is
+// never interpreted: the accounting uses only committed record evidence.
+void checkNonProgressRepetition()
+{
+    std::cout << "commander-non-progress-repetition\n";
+
+    const std::string root = scratchRoot("non-progress");
+    cleanup(root);
+
+    FixtureHttpServer server;
+    std::string message;
+
+    require(server.start(message), "the fixture server started");
+
+    if (!server.start(message))
+        return;
+
+    CommanderFixture fixture;
+
+    require(fixture.assemble(server, root), "the fixture engine assembled");
+
+    if (!fixture.assemble(server, root))
+        return;
+
+    const std::string sessionId = "m-non-progress";
+
+    require(fixture.createSession(sessionId), "the session was created");
+
+    std::shared_ptr<MissionCommander> commander = fixture.makeCommander(sessionId, nullptr);
+
+    require(commander != nullptr, "the mission commander was admitted for independent execution");
+
+    // Three acquisitions of one meaningful search identity with drifting
+    // incidental parameters and identical committed results.
+    const std::string path =
+        "/home/stark/source/alice/engine/src/engine_settings.cpp";
+
+    auto searchArguments = [&path](std::int64_t limit)
+    {
+        Value arguments = Value::object();
+        arguments.setMember("path", Value::text(path));
+        arguments.setMember("pattern", Value::text("providerSelection"));
+        arguments.setMember("context_lines", Value::integer(2));
+        arguments.setMember("limit", Value::integer(limit));
+        return arguments;
+    };
+
+    require(fixture.commitInvocation(sessionId, "inv-n1", "call-n1", "file_search",
+                                     "file.search", searchArguments(100)),
+            "the first acquisition was committed");
+    require(fixture.commitResult(sessionId, "inv-n1", "succeeded", "matches: 1-14"),
+            "its result was committed");
+
+    require(fixture.commitInvocation(sessionId, "inv-n2", "call-n2", "file_search",
+                                     "file.search", searchArguments(104)),
+            "the second acquisition was committed");
+    require(fixture.commitResult(sessionId, "inv-n2", "succeeded", "matches: 1-14"),
+            "its identical result was committed");
+
+    require(fixture.commitInvocation(sessionId, "inv-n3", "call-n3", "file_search",
+                                     "file.search", searchArguments(108)),
+            "the third acquisition was committed");
+    require(fixture.commitResult(sessionId, "inv-n3", "succeeded", "matches: 1-14"),
+            "its identical result was committed");
+
+    require(fixture.drive([&] {
+                return commander->status().consecutiveNoNewEvidenceCount == 2;
+            }, 20000),
+            "the two repeated acquisitions were accounted as no-new-evidence activity");
+
+    const CommanderStatus status = commander->status();
+
+    require(status.consecutiveNoNewEvidenceCount == 2,
+            "the repeated acquisitions stand accounted");
+
+    require(status.unsuccessfulAttempts == 0,
+            "the continuation non-progress counter stands at zero: no continuation obligation was involved");
+
+    bool recorded = false;
+
+    for (const CommanderRecord& record : status.records)
+        if (record.decision == "non-progress repetition observed")
+            recorded = true;
+
+    require(recorded, "the repeated acquisitions were recorded truthfully in the bounded diagnostic collection");
+
+    // A genuinely different acquisition is demonstrated progress and resets
+    // the run: the acquisition acquired new information.
+    require(fixture.commitInvocation(sessionId, "inv-n4", "call-n4", "file_search",
+                                     "file.search", searchArguments(112)),
+            "the changed acquisition was committed");
+    require(fixture.commitResult(sessionId, "inv-n4", "succeeded", "matches: 1-15"),
+            "its genuinely different result was committed");
+
+    require(fixture.drive([&] {
+                return commander->status().consecutiveNoNewEvidenceCount == 0;
+            }, 20000),
+            "a genuinely different acquisition reset the no-new-evidence run");
+
+    shutDown(fixture);
+    cleanup(root);
+}
+
 int main(int argc, char** argv)
 {
     const std::string check = argc > 1 ? argv[1] : std::string();
@@ -3490,6 +3688,7 @@ int main(int argc, char** argv)
     else if (check == "commander-rejected-tool-corrective") checkRejectedToolCorrective();
     else if (check == "commander-auto-continue-default") checkAutoContinueDefault();
     else if (check == "commander-disposition-instruction-advertising") checkDispositionInstructionAdvertising();
+    else if (check == "commander-non-progress-repetition") checkNonProgressRepetition();
     else
     {
         std::cerr << "unknown check: " << check << '\n';

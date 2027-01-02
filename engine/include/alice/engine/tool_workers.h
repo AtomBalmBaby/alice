@@ -57,6 +57,7 @@
 #include "alice/engine/session.h"
 #include "alice/engine/state_machine.h"
 #include "alice/engine/persistent_shell.h"
+#include "alice/engine/mission_commander.h"
 
 namespace alice::engine::workers
 {
@@ -91,7 +92,10 @@ enum State : StateValue
     // Observe the originating session's last consecutive actual tool executions
     // through the repetition guard's single bounded retrieval and decide
     // admission. Outgoing: EXECUTE, or PUBLISH_RESULT with the truthful
-    // refusal. Absent guard: never entered.
+    // refusal. Under load a bounded, paced deferral stands: once its attempts
+    // are exhausted the invocation proceeds and its result metadata reports
+    // truthfully that the admission boundary was not evaluated. A requested
+    // cancellation ends the deferral immediately. Absent guard: never entered.
     ADMIT = 0x0104
 };
 
@@ -210,9 +214,24 @@ private:
     session::Submitted<session::RecentExecutionsOutcome> admissionSubmission_;
     std::string admissionOwner_;
     std::uint64_t admissionSubmitCount_ = 0;
+
+    // Admission-integrity deferral accounting. The admission retrieval is
+    // retried a bounded number of times, paced by the retry interval, so
+    // admission evaluation is never silently discarded while the engine is
+    // under load and never busy-retries. The bound defers admission only: it
+    // is not a tool-call limit and not an execution-time limit.
+    std::uint64_t admissionAttemptCount_ = 0;
+    std::chrono::steady_clock::time_point admissionRetryAt_{};
+    // True when the admission boundary could not be evaluated for this
+    // invocation: the invocation proceeds unguarded and its result metadata
+    // reports that truthful fact.
+    bool admissionDegraded_ = false;
     // True when the invocation was intercepted before execution: its result is
     // committed as the truthful refusal and no execution record is committed.
     bool repetitionIntercepted_ = false;
+    // The progressive repetition intervention level for this intercepted
+    // invocation. None when no intervention was established.
+    commander::InterventionLevel repetitionInterventionLevel_ = commander::InterventionLevel::None;
     // True when the capability refused the invocation before execution (for
     // example a policy refusal): the refusal states that nothing was executed,
     // so no execution record is committed for it.

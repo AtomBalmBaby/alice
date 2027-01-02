@@ -1017,4 +1017,295 @@ void checkReadFragmentationCorrective()
     cleanup(root);
 }
 
+// ---------------------------------------------------------------------------
+// Progressive repetition intervention: all three escalating levels and
+// recovery, end to end.
+//
+// The model repeats one identical file.read acquisition. The first
+// interception delivers the existing warning (Level 1). Continued repetition
+// escalates to a direct corrective instruction that explains what the model
+// should do differently (Level 2). Continued repetition further escalates to
+// the explicit corrective presentation that replaces the redundant
+// model-facing tool response (Level 3), while the original refusal evidence
+// stays committed truthfully in WAS. A genuinely different acquisition then
+// demonstrates recovery: the escalation clears and the recovery is recorded.
+// ---------------------------------------------------------------------------
+
+void checkProgressiveRepetitionIntervention()
+{
+    std::cout << "agent-loop-repetition-progressive-intervention\n";
+
+    const std::string root = scratchRoot("progressive-repetition");
+    cleanup(root);
+
+    FixtureHttpServer server;
+    std::string message;
+
+    require(server.start(message), "the fixture server started");
+
+    if (!server.start(message))
+        return;
+
+    const std::string notePath = root + "/note.txt";
+    const std::string otherPath = root + "/other.txt";
+
+    {
+        std::ofstream noteFile(notePath);
+        noteFile << "hello from the agent";
+        std::ofstream otherFile(otherPath);
+        otherFile << "a different note";
+    }
+
+    Value noteArgumentsValue = Value::object();
+    noteArgumentsValue.setMember("path", Value::text(notePath));
+    Value otherArgumentsValue = Value::object();
+    otherArgumentsValue.setMember("path", Value::text(otherPath));
+
+    const std::string noteArguments = noteArgumentsValue.serialize();
+    const std::string otherArguments = otherArgumentsValue.serialize();
+
+    // Three equivalent acquisitions execute; three continued repetitions are
+    // intercepted and escalate the intervention through the three levels;
+    // then a genuinely different acquisition demonstrates recovery; then the
+    // model settles. Auto-continue is disabled so no unattended continuation
+    // obligation extends the cycle; the interventions are independent of it.
+    server.pushScript(toolCallFixtureScript("call-read-1", "file_read", noteArguments));
+    server.pushScript(toolCallFixtureScript("call-read-2", "file_read", noteArguments));
+    server.pushScript(toolCallFixtureScript("call-read-3", "file_read", noteArguments));
+    server.pushScript(toolCallFixtureScript("call-read-4", "file_read", noteArguments));
+    server.pushScript(toolCallFixtureScript("call-read-5", "file_read", noteArguments));
+    server.pushScript(toolCallFixtureScript("call-read-6", "file_read", noteArguments));
+    server.pushScript(toolCallFixtureScript("call-read-7", "file_read", otherArguments));
+    server.pushScript(finalTextScript("The loop was broken; I proceeded with different work."));
+
+    AgentFixture fixture;
+
+    require(fixture.assemble(server, root), "the fixture engine assembled");
+
+    const std::string sessionId = "mission-progressive-repetition";
+
+    require(fixture.createSession(sessionId), "the session was created");
+
+    fixture.makeConnection(sessionId);
+
+    // The Mission Commander of the session and its registry: the intervention
+    // occurrences are published through it and the escalation stands in it.
+    MissionCommanderRegistry commanders;
+
+    std::shared_ptr<AgentLoop> loop = fixture.makeLoop(sessionId);
+
+    require(loop != nullptr, "the agent loop was admitted for independent execution");
+
+    MissionCommanderSettings commanderSettings;
+    commanderSettings.observationInterval = std::chrono::milliseconds(20);
+
+    std::shared_ptr<MissionCommander> commander =
+        std::make_shared<MissionCommander>(sessionId, fixture.store, commanderSettings,
+                                           loop, fixture.queueFor(sessionId),
+                                           &fixture.nowTracker, nullptr);
+
+    commanders.publish(sessionId, commander);
+
+    fixture.workers.registerThread("mission-commander-" + sessionId, commander);
+
+    require(commander->setAutoContinue(false), "auto-continue was disabled and persisted for this cycle");
+
+    // The repetition guard is established with the loop, publishing the
+    // intervention occurrences to the session's commander.
+    alice::engine::workers::ToolRepetitionGuard guard(&commanders);
+
+    loop->setToolRepetitionGuard(&guard);
+
+    require(loop->submitUserMessage("Read the note repeatedly, then read the other file and confirm.",
+                                    "fixture-intent", "fixture-model"),
+            "the operator direction was submitted");
+
+    require(fixture.drive([&]
+    {
+        return loop->initialScanComplete() && server.connectionsHandled() >= 1;
+    }, 10000), "the loop observed the committed direction and submitted the first inference");
+
+    const bool cycleCompleted = fixture.drive([&]
+    {
+        return server.connectionsHandled() >= 8 &&
+               fixture.deliveredCount(sessionId) >= 8 &&
+               static_cast<StateValue>(loop->currentState()) == loop::WAIT;
+    }, 60000);
+
+    require(cycleCompleted, "the agentic cycle completed and the loop returned to waiting");
+
+    // The three equivalent acquisitions executed; the three continued
+    // repetitions were intercepted before execution; the different acquisition
+    // executed. No refused invocation was ever executed.
+    require(fixture.fileReadCapability->invocationCount() == 4,
+            "the three equivalent reads and the different read executed; the three repetitions were not");
+
+    require(fixture.countRecords(sessionId, recordToolInvocation) == 7,
+            "all seven invocations were committed, including the three refused ones");
+
+    require(fixture.waitForRecordCount(sessionId, recordToolResult, 7, 10000),
+            "seven results were committed");
+
+    // The committed refusal evidence: three truthful refusals whose original
+    // content stays in WAS, each carrying its escalation level in the result
+    // metadata, and the level-3 refusal whose model-facing presentation is the
+    // explicit corrective presentation through the existing presentation
+    // mechanism. The authoritative record itself is never altered.
+    const std::vector<SessionRecord> results = fixture.recordsOf(sessionId, recordToolResult);
+
+    require(results.size() == 7, "seven tool results are committed exactly once");
+
+    std::size_t refusedCount = 0;
+    bool originalEvidencePreserved = true;
+    bool correctivePresentationCommitted = false;
+    std::vector<int> refusedLevels;
+
+    for (const SessionRecord& result : results)
+    {
+        if (result.payload.find("\"status\":\"refused\"") == std::string::npos)
+            continue;
+
+        ++refusedCount;
+
+        // The original evidence stays committed in WAS: the authoritative
+        // refusal content is never replaced — only the model-facing
+        // presentation is.
+        if (result.content.find("This invocation was not executed") == std::string::npos)
+            originalEvidencePreserved = false;
+
+        if (result.payload.find("\"interventionLevel\":1") != std::string::npos)
+            refusedLevels.push_back(1);
+        else if (result.payload.find("\"interventionLevel\":2") != std::string::npos)
+            refusedLevels.push_back(2);
+        else if (result.payload.find("\"interventionLevel\":3") != std::string::npos)
+        {
+            refusedLevels.push_back(3);
+
+            if (result.payload.find(repetitionCorrectivePresentation) != std::string::npos)
+                correctivePresentationCommitted = true;
+        }
+    }
+
+    require(refusedCount == 3, "the three continued repetitions were committed as truthful refusals");
+    require(originalEvidencePreserved, "the original refusal evidence is preserved in WAS");
+
+    require(refusedLevels.size() == 3 &&
+            refusedLevels[0] == 1 && refusedLevels[1] == 2 && refusedLevels[2] == 3,
+            "the refusal results carry the escalating intervention levels 1, 2 and 3 in committed order");
+
+    require(correctivePresentationCommitted,
+            "the level-3 refusal carries the explicit corrective presentation as its model-facing presentation");
+
+    // The delivered model-facing response: the level-3 refusal's redundant
+    // tool response is replaced by the strong instruction through the existing
+    // presentation mechanism; the original refusal content is not what the
+    // model receives for that refusal.
+    bool correctiveDelivered = false;
+    bool refusalContentDeliveredForLevel3 = false;
+
+    for (const std::string& body : server.requestBodies())
+    {
+        const std::vector<Value> messages = requestMessages(body);
+
+        for (const Value& requestMessage : messages)
+        {
+            std::string role;
+            std::string callId;
+            std::string content;
+
+            if (requestMessage.member("role") != nullptr)
+                requestMessage.member("role")->asString(role);
+            if (requestMessage.member("tool_call_id") != nullptr)
+                requestMessage.member("tool_call_id")->asString(callId);
+            if (requestMessage.member("content") != nullptr)
+                requestMessage.member("content")->asString(content);
+
+            if (role == "tool" && callId == "call-read-6")
+            {
+                if (content.find("You are in a loop") != std::string::npos)
+                    correctiveDelivered = true;
+                if (content.find("This invocation was not executed") != std::string::npos)
+                    refusalContentDeliveredForLevel3 = true;
+            }
+        }
+    }
+
+    require(correctiveDelivered,
+            "the delivered model-facing response for the level-3 refusal is the explicit corrective instruction");
+    require(!refusalContentDeliveredForLevel3,
+            "the replaced presentation is what the model receives; the original evidence stays in WAS only");
+
+    // The committed supervisory instructions: one per escalation level.
+    // Level 1 delivers the existing warning; Level 2 states the direct
+    // corrective direction for the detected behaviour; Level 3 states the
+    // explicit corrective presentation. Each carries the supervisor role,
+    // the repetition-intervention provenance and its escalation level in the
+    // committed payload — never a warning embedded in a tool result.
+    const std::vector<SessionRecord> instructions = fixture.recordsOf(sessionId, recordMissionInstruction);
+
+    std::size_t correctiveCount = 0;
+    bool warningInstructionCommitted = false;
+    bool directInstructionCommitted = false;
+    bool correctiveInstructionCommitted = false;
+
+    for (const SessionRecord& record : instructions)
+    {
+        if (record.payload.find("\"provenance\":\"repetition-intervention\"") == std::string::npos)
+            continue;
+
+        ++correctiveCount;
+
+        require(record.role == supervisorRole,
+                "the corrective instruction carries the supervisor role, never user authorship");
+
+        if (record.content.rfind(repetitionCorrectiveInstruction, 0) == 0 &&
+            record.payload.find("\"interventionLevel\":1") != std::string::npos)
+            warningInstructionCommitted = true;
+
+        if (record.content.rfind(repeatedFileReadDirectInstruction, 0) == 0 &&
+            record.payload.find("\"interventionLevel\":2") != std::string::npos)
+            directInstructionCommitted = true;
+
+        if (record.content.rfind(repetitionCorrectivePresentation, 0) == 0 &&
+            record.payload.find("\"interventionLevel\":3") != std::string::npos)
+            correctiveInstructionCommitted = true;
+    }
+
+    require(correctiveCount == 3,
+            "exactly three corrective instructions were committed, one per escalation level, none duplicated");
+    require(warningInstructionCommitted, "the first detection delivered the existing warning at level 1");
+    require(directInstructionCommitted, "continued repetition escalated to the direct corrective instruction at level 2");
+    require(correctiveInstructionCommitted, "continued repetition escalated to the explicit corrective presentation at level 3");
+
+    // Recovery: the genuinely different acquisition demonstrated new evidence
+    // and cleared the escalation; the recovery is recorded truthfully.
+    const bool recovered = fixture.drive([&]
+    {
+        const CommanderStatus status = commander->status();
+        return status.interventionLevel == InterventionLevel::None &&
+               !status.interventionRecoveries.empty();
+    }, 20000);
+
+    require(recovered, "the genuinely different acquisition demonstrated recovery and cleared the escalation");
+
+    const CommanderStatus status = commander->status();
+
+    require(status.interventionLevel == InterventionLevel::None,
+            "the escalation level stands cleared after recovery");
+
+    require(!status.interventionRecoveries.empty(), "the recovery is recorded");
+
+    for (const InterventionRecovery& recovery : status.interventionRecoveries)
+        require(recovery.recovered, "the recorded recovery demonstrates the behavioural correction");
+
+    require(status.interventionRecoveries.back().level == InterventionLevel::Corrective,
+            "the recovered escalation was the level-3 corrective state");
+
+    require(fixture.submittedCount(sessionId) == fixture.deliveredCount(sessionId),
+            "no inference request was queued or delivered twice");
+
+    shutDown(fixture);
+    cleanup(root);
+}
+
 }

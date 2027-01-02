@@ -70,13 +70,16 @@
 #include <unordered_set>
 #include <vector>
 
-#include "alice/engine/agent_loop.h"
+// The loop type is forward-declared below; this header does not include the
+// loop definition, avoiding the loop/tool-worker include cycle.
 #include "alice/engine/change_notification.h"
 #include "alice/engine/outgoing_inference.h"
 #include "alice/engine/protocol.h"
 #include "alice/engine/protocol_capabilities.h"
 #include "alice/engine/session.h"
 #include "alice/engine/state_machine.h"
+
+namespace alice::engine::agent { class AgentLoop; }
 
 namespace alice::engine::commander
 {
@@ -140,6 +143,54 @@ constexpr const char* repetitionCorrectiveInstruction =
     "changed. Stop repeating these operations. Use the information already "
     "obtained and proceed with a different approach to completing your "
     "assignment.";
+// The direct supervisory corrective instruction for repeated file reading (Level 2).
+// Situation-specific: describes the detected behaviour and provides an actionable alternative.
+constexpr const char* repeatedFileReadDirectInstruction =
+    "The file has not changed. Use the information you already acquired "
+    "and proceed with the assigned work.";
+
+// The direct supervisory corrective instruction for fragmented reading (Level 2).
+// Situation-specific: describes the detected behaviour and provides an actionable alternative.
+constexpr const char* fragmentedReadDirectInstruction =
+    "Stop inspecting individual lines. Read the coherent source region "
+    "in one operation.";
+
+// The direct supervisory corrective instruction for repeated searching (Level 2).
+// Situation-specific: describes the detected behaviour and provides an actionable alternative.
+constexpr const char* repeatedSearchDirectInstruction =
+    "These searches are producing the same information. Change your "
+    "search approach or proceed with implementation.";
+
+// The explicit corrective presentation for repeated operations (Level 3).
+// Replaces the redundant model-facing tool result presentation.
+constexpr const char* repetitionCorrectivePresentation =
+    "You are in a loop. Stop repeating this operation. Change your "
+    "approach and proceed with the assigned work.";
+
+// Intervention level tracking for progressive repetition intervention.
+enum class InterventionLevel
+{
+    // Level 1: Warning - initial detected repetition produces existing warning.
+    Warning = 1,
+    // Level 2: Direct supervisory instruction - committed and delivered after warning.
+    Direct = 2,
+    // Level 3: Explicit corrective presentation - replaces redundant presentation.
+    Corrective = 3,
+    // No intervention level established.
+    None = 0
+};
+
+// Recovery semantics: meaningful new evidence or demonstrated behavioural correction
+// clears the corresponding escalation state.
+struct InterventionRecovery
+{
+    // The intervention level that was escalated.
+    InterventionLevel level;
+    // Whether recovery was demonstrated (meaningful new evidence or behavioral correction).
+    bool recovered;
+    // The sequence at which recovery was observed.
+    std::int64_t recoverySeq;
+};
 // The corrective instruction the Mission Commander states to the model when a
 // fragmented file-read detection is observed (HOTFIX — Fragmented File Read
 // Detection): the model made several consecutive read requests against one
@@ -259,6 +310,17 @@ struct CommanderStatus
     // Consecutive unsuccessful continuation attempts and the established
     // obligation identity currently outstanding.
     std::size_t unsuccessfulAttempts = 0;
+    // Consecutive complete tool acquisitions that committed the same result
+    // as the most recent acquisition of their meaningful identity: repeated
+    // activity that acquired no meaningful new evidence. Successful execution
+    // alone is never counted here. Zero when no such run stands.
+    std::size_t consecutiveNoNewEvidenceCount = 0;
+    // The current progressive repetition intervention level. None when no
+    // intervention stands.
+    InterventionLevel interventionLevel = InterventionLevel::None;
+    // The bounded recovery history for the repetition intervention state,
+    // newest last. Empty when no recovery was recorded.
+    std::vector<InterventionRecovery> interventionRecoveries;
     std::string outstandingObligationId;
 
     // The supervisory suspension reason when automatic continuation is
@@ -384,7 +446,7 @@ public:
     // independent of the Auto-continue setting: it never gates on it, and it
     // establishes no continuation obligation, no suspension and no separate
     // inference request — the existing obligation delivery path carries it.
-    void observeRepetitionIntervention(const protocol::Value& occurrence);
+    InterventionLevel observeRepetitionIntervention(const protocol::Value& occurrence);
     // Observation of a fragmented file-read detection occurrence (HOTFIX —
     // Fragmented File Read Detection). The commander records the occurrence in
     // its bounded diagnostic records, publishes it through the existing
@@ -588,6 +650,13 @@ private:
     // instruction is never established twice.
     std::unordered_set<std::string> observedInterventionIds_;
     std::string outstandingCorrectiveObligationId_;
+    // The number of distinct repetition interventions observed for each
+    // evidence identity, used to escalate the intervention level.
+    std::unordered_map<std::string, std::size_t> repetitionInterventionCounts_;
+    // The current escalation level established by the repetition interventions.
+    InterventionLevel interventionLevel_ = InterventionLevel::None;
+    // The bounded recovery history for the repetition intervention state.
+    std::vector<InterventionRecovery> interventionRecoveries_;
 
     // Mission 21 rejected-tool-call intervention state: the rejection event
     // identities already observed, so duplicate notifications are coalesced
@@ -627,6 +696,9 @@ private:
         // explicitly. Empty for the rejected-tool-call kind.
         std::string operation;
         std::int64_t repetitionCount = 0;
+        // The progressive repetition intervention level carried into the
+        // committed instruction and its payload.
+        InterventionLevel level = InterventionLevel::None;
         // Read-fragmentation facts (this hotfix), carried into the committed
         // instruction for the read-fragmentation kind so the supervisory
         // instruction states the read-request count, the canonical path and the
@@ -658,6 +730,8 @@ private:
     // and repetition count, stated in the committed instruction.
     std::string correctiveOperation_;
     std::int64_t correctiveRepetitionCount_ = 0;
+    // The in-flight repetition corrective's intervention level.
+    InterventionLevel correctiveLevel_ = InterventionLevel::None;
     // This hotfix: the in-flight read-fragmentation corrective's read-request
     // count, canonical path and combined line span, stated in the committed
     // instruction.
@@ -710,6 +784,58 @@ private:
     std::size_t unsuccessfulAttempts_ = 0;
     std::int64_t lastProgressSeq_ = 0;
     std::string suspensionReason_;
+
+    // The non-progress correction's bounded recent-acquisition accounting.
+    // A complete tool invocation stands here awaiting its correlated result's
+    // standing decision: the invocation's record identity, committed sequence
+    // and its meaningful acquisition identity. Incidental retrieval and
+    // presentation parameters do not form the identity — exactly as the
+    // repetition admission boundary canonicalizes them — so a superficial
+    // argument change never resets detection of the same ongoing repetition.
+    struct PendingAcquisitionStanding
+    {
+        std::string invocationId;
+        std::int64_t seq = 0;
+        std::string identity;
+    };
+    std::vector<PendingAcquisitionStanding> pendingAcquisitions_;
+
+    // The observed committed results per meaningful acquisition identity: the
+    // identity, its committed sequence and its committed content. Bounded;
+    // the oldest entries are dropped when full, and absence stays absence.
+    struct ObservedAcquisition
+    {
+        std::string identity;
+        std::int64_t seq = 0;
+        std::string content;
+    };
+    std::vector<ObservedAcquisition> observedAcquisitions_;
+
+    // Consecutive complete acquisitions whose committed result equalled the
+    // most recent acquisition of their meaningful identity: repeated activity
+    // that acquired no meaningful new evidence. Reset only when an acquisition
+    // genuinely acquires new information, on an explicit disposition or on an
+    // operator direction — never merely because another inference request
+    // completed.
+    std::size_t consecutiveNoNewEvidenceCount_ = 0;
+
+    static constexpr std::size_t acquisitionAccountingCapacity = 64;
+
+    // The most recent observed committed acquisition of one meaningful
+    // identity. Absence stays absence: nothing is invented.
+    struct AcquisitionQuery
+    {
+        bool established = false;
+        std::int64_t seq = 0;
+        std::string content;
+    };
+
+    AcquisitionQuery mostRecentAcquisitionFor(const std::string& identity) const;
+    void retainPendingAcquisition(const std::string& invocationId, std::int64_t seq,
+                                  const std::string& identity);
+    void retainObservedAcquisition(const std::string& identity, std::int64_t seq,
+                                   const std::string& content);
+    void decideAcquisitionStanding(const session::SessionRecord& record);
 
     std::string lastDecision_;
     std::string lastProvenance_;

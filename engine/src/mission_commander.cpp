@@ -8,6 +8,8 @@
 
 #include "alice/engine/mission_commander.h"
 
+#include "alice/engine/agent_loop.h"
+
 #include <chrono>
 #include <cstdlib>
 #include <optional>
@@ -15,6 +17,8 @@
 #include <unordered_map>
 
 #include "alice/engine/json.h"
+
+#include "alice/engine/tool_repetition.h"
 
 namespace alice::engine::commander
 {
@@ -282,6 +286,9 @@ CommanderStatus MissionCommander::status() const
     status.lastProvenance = lastProvenance_;
     status.refusalReason = refusalReason_;
     status.unsuccessfulAttempts = unsuccessfulAttempts_;
+    status.consecutiveNoNewEvidenceCount = consecutiveNoNewEvidenceCount_;
+    status.interventionLevel = interventionLevel_;
+    status.interventionRecoveries = interventionRecoveries_;
     status.outstandingObligationId = outstandingObligationId_;
     status.suspensionReason = suspensionReason_;
     status.outstandingTaskCount = outstandingTaskCount_;
@@ -544,6 +551,147 @@ MissionCommander::HistoryObservation MissionCommander::observeHistory()
     return HistoryObservation::Pending;
 }
 
+// The non-progress correction's bounded recent-acquisition accounting.
+// The helpers run under the commander's own mutex, held by
+// processObservedRecords; nothing blocks and no information is invented.
+MissionCommander::AcquisitionQuery MissionCommander::mostRecentAcquisitionFor(
+    const std::string& identity) const
+{
+    AcquisitionQuery query;
+
+    for (const ObservedAcquisition& acquisition : observedAcquisitions_)
+    {
+        if (acquisition.identity != identity)
+            continue;
+
+        if (!query.established || acquisition.seq > query.seq)
+        {
+            query.established = true;
+            query.seq = acquisition.seq;
+            query.content = acquisition.content;
+        }
+    }
+
+    return query;
+}
+
+void MissionCommander::retainPendingAcquisition(const std::string& invocationId,
+                                                std::int64_t seq, const std::string& identity)
+{
+    if (identity.empty())
+        return;
+
+    PendingAcquisitionStanding standing;
+    standing.invocationId = invocationId;
+    standing.seq = seq;
+    standing.identity = identity;
+
+    pendingAcquisitions_.push_back(standing);
+
+    // Bounded accounting: the oldest entries are dropped when full.
+    while (pendingAcquisitions_.size() > acquisitionAccountingCapacity)
+        pendingAcquisitions_.erase(pendingAcquisitions_.begin());
+}
+
+void MissionCommander::retainObservedAcquisition(const std::string& identity,
+                                                 std::int64_t seq, const std::string& content)
+{
+    ObservedAcquisition acquisition;
+    acquisition.identity = identity;
+    acquisition.seq = seq;
+    acquisition.content = content;
+
+    observedAcquisitions_.push_back(acquisition);
+
+    while (observedAcquisitions_.size() > acquisitionAccountingCapacity)
+        observedAcquisitions_.erase(observedAcquisitions_.begin());
+}
+
+void MissionCommander::decideAcquisitionStanding(const session::SessionRecord& record)
+{
+    // The correlated result of a pending complete acquisition decides its
+    // standing: identical committed content to the most recent acquisition of
+    // the same meaningful identity acquired no meaningful new evidence;
+    // genuinely different content is demonstrated progress.
+    for (auto position = pendingAcquisitions_.begin();
+         position != pendingAcquisitions_.end(); ++position)
+    {
+        if (position->invocationId != record.parentId)
+            continue;
+
+        const std::string identity = position->identity;
+        pendingAcquisitions_.erase(position);
+
+        // A refusal that states nothing was executed commits no acquisition:
+        // its standing is neither progress nor repetition. The intervention
+        // marker is the authoritative fact.
+        json::Document document;
+        std::string parseMessage;
+
+        if (json::Document::parse(record.payload, document, parseMessage))
+        {
+            const json::Node* data = document.root().member("data");
+
+            if (data != nullptr)
+            {
+                const json::Node* intervention = data->member("intervention");
+
+                if (intervention != nullptr)
+                {
+                    std::string marker;
+                    intervention->asString(marker, parseMessage);
+
+                    if (marker == "tool-repetition-refused")
+                        return;
+                }
+            }
+        }
+
+        const AcquisitionQuery previous = mostRecentAcquisitionFor(identity);
+
+        retainObservedAcquisition(identity, record.seq, record.content);
+
+        if (previous.established && previous.content == record.content)
+        {
+            // A repeated acquisition that committed the same result: no
+            // meaningful new evidence. The progress standing is not reset;
+            // the run is accounted and recorded truthfully.
+            ++consecutiveNoNewEvidenceCount_;
+
+            CommanderRecord recordEntry;
+            recordEntry.atMs = currentMillis();
+            recordEntry.decision = "non-progress repetition observed";
+            recordEntry.provenance = "session";
+            recordEntry.reason =
+                "a complete tool acquisition committed the same result as the most"
+                " recent acquisition of its meaningful identity; successful execution"
+                " is not demonstrated mission progress";
+            recordEntry.unsuccessfulAttempts = unsuccessfulAttempts_;
+            addRecord(recordEntry);
+
+            return;
+        }
+
+        // The acquisition genuinely acquired new information: demonstrated
+        // progress. The non-progress counter is reset only here, on an explicit
+        // disposition or on an operator direction — never merely because another
+        // inference request completed.
+        lastProgressSeq_ = record.seq;
+        unsuccessfulAttempts_ = 0;
+        suspensionReason_.clear();
+        consecutiveNoNewEvidenceCount_ = 0;
+        if (interventionLevel_ != InterventionLevel::None)
+        {
+            interventionRecoveries_.push_back(
+                InterventionRecovery{interventionLevel_, true, record.seq});
+            interventionLevel_ = InterventionLevel::None;
+            repetitionInterventionCounts_.clear();
+        }
+
+        return;
+    }
+}
+
 void MissionCommander::processObservedRecords(const std::vector<session::SessionRecord>& records)
 {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -582,6 +730,7 @@ void MissionCommander::processObservedRecords(const std::vector<session::Session
                 lastProgressSeq_ = record.seq;
                 unsuccessfulAttempts_ = 0;
                 suspensionReason_.clear();
+                consecutiveNoNewEvidenceCount_ = 0;
 
                 // Genuine operator direction is durable supersession too: the
                 // watermark advances so a later engine restart never re-establishes
@@ -644,22 +793,47 @@ void MissionCommander::processObservedRecords(const std::vector<session::Session
             if (!complete)
                 continue;
 
-            // A complete tool invocation is demonstrated progress: the model
-            // actually performed work. The non-progress counter is reset only
-            // here, on an explicit disposition or on an operator direction —
-            // never merely because another inference request completed.
-            lastProgressSeq_ = record.seq;
-            unsuccessfulAttempts_ = 0;
-            suspensionReason_.clear();
-
             if (operation == dispositionOperation)
                 dispositionInvocations_.insert(record.id);
+
+            // The non-progress correction: successful execution is not evidence
+            // of mission progress. The invocation's meaningful acquisition
+            // identity — incidental retrieval and presentation parameters
+            // excluded, exactly as the repetition admission boundary
+            // canonicalizes them — decides whether its standing is already
+            // known. An identity with no recently observed committed result
+            // stands as demonstrated progress at execution, exactly as before.
+            // An identity whose most recent acquisition already stands a
+            // committed result defers its standing to its correlated result's
+            // actual committed content, so a superficial argument change never
+            // resets detection of the same ongoing repetition.
+            std::string identity;
+
+            if (const json::Node* arguments = root.member("arguments"))
+            {
+                const std::string argumentsText = arguments->serialize();
+                identity = workers::ToolRepetitionGuard::canonicalMeaningfulArgumentsJson(
+                    argumentsText);
+            }
+
+            if (identity.empty() || !mostRecentAcquisitionFor(identity).established)
+            {
+                lastProgressSeq_ = record.seq;
+                unsuccessfulAttempts_ = 0;
+                suspensionReason_.clear();
+            }
+
+            retainPendingAcquisition(record.id, record.seq, identity);
 
             continue;
         }
 
         if (record.kind == session::recordToolResult && !record.parentId.empty())
         {
+            // The non-progress correction: the correlated result decides the
+            // acquisition's standing before any disposition interpretation.
+            decideAcquisitionStanding(record);
+
             if (dispositionInvocations_.count(record.parentId) == 0)
                 continue;
 
@@ -1477,7 +1651,7 @@ void MissionCommander::observeRejectedToolCall(const protocol::Value& occurrence
     // infrastructure.
     notify("rejected-tool-call", occurrence);
 }
-void MissionCommander::observeRepetitionIntervention(const protocol::Value& occurrence)
+InterventionLevel MissionCommander::observeRepetitionIntervention(const protocol::Value& occurrence)
 {
     std::string reason;
     std::string invocationId;
@@ -1502,18 +1676,12 @@ void MissionCommander::observeRepetitionIntervention(const protocol::Value& occu
 
     std::uint64_t atMs = occurredAtMs > 0
         ? static_cast<std::uint64_t>(occurredAtMs)
-        : static_cast<std::uint64_t>(
-              std::chrono::duration_cast<std::chrono::milliseconds>(
-                  std::chrono::system_clock::now().time_since_epoch()).count());
+        : static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
 
     // The intervention evidence identity: the operation together with the
     // preceding equivalent invocation identities in their committed order.
-    // A refusal never counts as an execution, so repeated intercepts of the
-    // same repetition loop carry the same evidence identity: duplicate
-    // notifications are coalesced and a single intervention never generates
-    // multiple corrective instructions. Without preceding references, the
-    // intercepted invocation identity stands as the occurrence identity.
-    std::string identity;
+    std::string evidenceIdentity;
 
     std::vector<std::string> precedingIds;
 
@@ -1527,15 +1695,21 @@ void MissionCommander::observeRepetitionIntervention(const protocol::Value& occu
 
     if (!precedingIds.empty())
     {
-        identity = operation;
+        evidenceIdentity = operation;
 
         for (const std::string& id : precedingIds)
-            identity += "|" + id;
+            evidenceIdentity += "|" + id;
     }
     else
-        identity = invocationId.empty()
+        evidenceIdentity = invocationId.empty()
             ? operation + "|" + std::to_string(occurredAtMs)
             : invocationId;
+
+    // The occurrence identity includes the invocation identity so continued
+    // repetition is distinguished while the evidence identity is preserved.
+    std::string identity = evidenceIdentity;
+    if (!invocationId.empty())
+        identity += "|" + invocationId;
 
     CommanderRecord record;
 
@@ -1545,6 +1719,8 @@ void MissionCommander::observeRepetitionIntervention(const protocol::Value& occu
     record.obligationId = invocationId;
     record.unsuccessfulAttempts = repetitionCount > 0
         ? static_cast<std::size_t>(repetitionCount) : 0;
+
+    InterventionLevel level = InterventionLevel::None;
 
     {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -1561,13 +1737,20 @@ void MissionCommander::observeRepetitionIntervention(const protocol::Value& occu
             observedInterventionIds_.insert(identity);
             record.decision = "repetition-intervention-observed";
 
+            const std::size_t interventions =
+                ++repetitionInterventionCounts_[evidenceIdentity];
+            level = interventions == 1 ? InterventionLevel::Warning
+                    : interventions == 2 ? InterventionLevel::Direct
+                    : InterventionLevel::Corrective;
+            interventionLevel_ = level;
+
             // The corrective supervisor instruction is queued for
             // commitment through the existing session boundary on the
             // commander's next opportunity. The obligation identity carries
             // this instance's own tag, so an identity is never reused across
             // commander recreations. The repeated operation and its count are
             // carried into the queued corrective so the committed instruction
-            // identifies them explicitly (this hotfix). Absence stays absence.
+            // identifies them explicitly. Absence stays absence.
             PendingCorrective corrective;
             corrective.id = std::string(obligationPrefix) + sessionId_ + "-"
                         + instanceTag_ + "-" + std::to_string(++obligationSeqCounter_);
@@ -1575,6 +1758,7 @@ void MissionCommander::observeRepetitionIntervention(const protocol::Value& occu
             corrective.reason = reason;
             corrective.operation = operation;
             corrective.repetitionCount = repetitionCount;
+            corrective.level = level;
             pendingCorrectives_.push_back(corrective);
         }
 
@@ -1587,6 +1771,8 @@ void MissionCommander::observeRepetitionIntervention(const protocol::Value& occu
     // separate inference request: the existing obligation delivery path
     // carries the corrective instruction alongside the settled tool result.
     notify("repetition-intervention", occurrence);
+
+    return level;
 }
 
 // Observation of a fragmented file-read detection occurrence (HOTFIX —
@@ -1863,6 +2049,7 @@ void MissionCommander::settleCorrectiveInstructions()
     // repetition count explicitly.
     correctiveOperation_ = corrective.operation;
     correctiveRepetitionCount_ = corrective.repetitionCount;
+    correctiveLevel_ = corrective.level;
     // This hotfix: the read-fragmentation corrective's own facts, carried into
     // the committed instruction so it states the read-request count, the
     // canonical path and the combined line span explicitly.
@@ -1933,6 +2120,10 @@ void MissionCommander::settleCorrectiveInstructions()
 
         if (correctiveRepetitionCount_ > 0)
             payload.setMember("repetitionCount", protocol::Value::integer(correctiveRepetitionCount_));
+        if (correctiveLevel_ != InterventionLevel::None)
+            payload.setMember("interventionLevel",
+                               protocol::Value::integer(
+                                   static_cast<std::int64_t>(correctiveLevel_)));
     }
 
     // The committed instruction text. A superseded rejected name extends the
@@ -1953,6 +2144,19 @@ void MissionCommander::settleCorrectiveInstructions()
         correctiveText = std::string(rejectedToolCorrectiveInstruction);
     else if (readFragmentation)
         correctiveText = std::string(readFragmentationCorrectiveInstruction);
+    else if (correctiveLevel_ == InterventionLevel::Corrective)
+        correctiveText = std::string(repetitionCorrectivePresentation);
+    else if (correctiveLevel_ == InterventionLevel::Direct)
+    {
+        if (correctiveOperation_ == "file.read")
+            correctiveText = std::string(repeatedFileReadDirectInstruction);
+        else if (correctiveOperation_ == "file.search")
+            correctiveText = std::string(repeatedSearchDirectInstruction);
+        else if (correctiveOperation_.rfind("bash.", 0) == 0)
+            correctiveText = std::string(repeatedSearchDirectInstruction);
+        else
+            correctiveText = std::string(repetitionCorrectiveInstruction);
+    }
     else
         correctiveText = std::string(repetitionCorrectiveInstruction);
 

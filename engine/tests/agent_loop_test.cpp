@@ -103,6 +103,8 @@ int main(int argc, char** argv)
         checkRepetitionCorrectiveInstruction(false);
     else if (check == "agent-loop-repetition-corrective-auto-continue")
         checkRepetitionCorrectiveInstruction(true);
+    else if (check == "agent-loop-repetition-progressive-intervention")
+        checkProgressiveRepetitionIntervention();
     else if (check == "agent-loop-read-fragmentation-corrective")
         checkReadFragmentationCorrective();
     else if (check == "agent-loop-rejected-tool-corrective")

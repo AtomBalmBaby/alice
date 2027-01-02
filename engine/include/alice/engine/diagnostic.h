@@ -163,6 +163,20 @@ struct AgentDeliveryDiagnosticRecord
     std::vector<std::string> blockedDeliveryIds;
 };
 
+// One database scope's occupancy and refused-submission accounting (the
+// documented correction). Counts only — never record contents, never
+// submission payloads. The observations are readable without any queue
+// submission, so they remain observable while a scope is saturated.
+struct DatabaseScopeDiagnosticRecord
+{
+    std::string scopeName;
+    std::size_t pendingCount = 0;
+    std::size_t completedCount = 0;
+    std::size_t droppedCompletedCount = 0;
+    std::size_t submissionRejections = 0;
+    std::size_t capacity = 0;
+};
+
 // One structured diagnostic record: engine identity, uptime, collection
 // counts, instance observations and the bounded observed-transition history.
 struct DiagnosticRecord
@@ -179,6 +193,7 @@ struct DiagnosticRecord
     std::vector<ParticipantDiagnosticRecord> participants;
     std::vector<InvocationActivityRecord> invocations;
     std::vector<AgentDeliveryDiagnosticRecord> agentDeliveries;
+    std::vector<DatabaseScopeDiagnosticRecord> databaseScopes;
 };
 
 //
@@ -322,8 +337,13 @@ public:
                       // activity observations published into each record. An
                       // absent observer records absence; nothing is invented.
                       std::function<std::vector<InvocationActivityRecord>()> invocationObserver = {},
-                      std::function<std::vector<AgentDeliveryDiagnosticRecord>()>
-                          agentDeliveryObserver = {});
+    std::function<std::vector<AgentDeliveryDiagnosticRecord>()>
+        agentDeliveryObserver = {},
+    // Database scope occupancy and refused-submission accounting observations
+    // published into each record. An absent observer records absence;
+    // nothing is invented.
+    std::function<std::vector<DatabaseScopeDiagnosticRecord>()>
+        scopeObserver = {});
 
     std::string implementationName() const override;
     std::string describeState(StateValue value) const override;
@@ -349,6 +369,7 @@ private:
     std::function<std::vector<ParticipantDiagnosticRecord>()> participantObserver_;
     std::function<std::vector<InvocationActivityRecord>()> invocationObserver_;
     std::function<std::vector<AgentDeliveryDiagnosticRecord>()> agentDeliveryObserver_;
+    std::function<std::vector<DatabaseScopeDiagnosticRecord>()> scopeObserver_;
 };
 
 }

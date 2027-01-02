@@ -196,6 +196,25 @@ std::string serializeDiagnosticRecord(const DiagnosticRecord& record)
     }
     out << ']';
 
+    out << ",\"databaseScopes\":[";
+    for (std::size_t index = 0; index < record.databaseScopes.size(); ++index)
+    {
+        const DatabaseScopeDiagnosticRecord& scope = record.databaseScopes[index];
+
+        if (index != 0)
+            out << ',';
+
+        out << "{\"scopeName\":";
+        appendQuoted(out, scope.scopeName);
+        out << ",\"pendingCount\":" << scope.pendingCount;
+        out << ",\"completedCount\":" << scope.completedCount;
+        out << ",\"droppedCompletedCount\":" << scope.droppedCompletedCount;
+        out << ",\"submissionRejections\":" << scope.submissionRejections;
+        out << ",\"capacity\":" << scope.capacity;
+        out << '}';
+    }
+    out << ']';
+
     out << ",\"transitionHistory\":{\"recorded\":" << record.recordedTransitions;
     out << ",\"dropped\":" << record.droppedTransitions << "}}";
 
@@ -412,7 +431,9 @@ EngineDiagnostics::EngineDiagnostics(const StateMachineList& machines,
                                       std::function<std::vector<ParticipantDiagnosticRecord>()> participantObserver,
                                       std::function<std::vector<InvocationActivityRecord>()> invocationObserver,
                                       std::function<std::vector<AgentDeliveryDiagnosticRecord>()>
-                                          agentDeliveryObserver)
+                                          agentDeliveryObserver,
+                                      std::function<std::vector<DatabaseScopeDiagnosticRecord>()>
+                                          scopeObserver)
     : StateMachine(system::INITIALIZING),
       machines_(machines),
       identity_(identity),
@@ -421,7 +442,8 @@ EngineDiagnostics::EngineDiagnostics(const StateMachineList& machines,
       nextObservationAt_(std::chrono::steady_clock::now()),
       participantObserver_(std::move(participantObserver)),
       invocationObserver_(std::move(invocationObserver)),
-      agentDeliveryObserver_(std::move(agentDeliveryObserver))
+      agentDeliveryObserver_(std::move(agentDeliveryObserver)),
+      scopeObserver_(std::move(scopeObserver))
 {
 }
 
@@ -561,6 +583,11 @@ void EngineDiagnostics::emit()
         record.invocations = invocationObserver_();
     if (agentDeliveryObserver_)
         record.agentDeliveries = agentDeliveryObserver_();
+    // Database scope occupancy and refused-submission accounting: readable
+    // without any queue submission, so it remains observable under saturation.
+    // An absent observer records absence; nothing is invented.
+    if (scopeObserver_)
+        record.databaseScopes = scopeObserver_();
 
     // The sink enqueues into bounded diagnostic storage; no synchronous
     // output happens in this execution body and no consumer responsiveness

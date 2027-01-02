@@ -1931,6 +1931,7 @@ void checkFileEditCycle();
 void checkToolRepetitionInterception();
 void checkToolRepetitionInterleaved();
 void checkRepetitionCorrectiveInstruction(bool autoContinue);
+void checkProgressiveRepetitionIntervention();
 void checkReadFragmentationCorrective();
 
 // Mission 21 provider-rejected tool recovery check.

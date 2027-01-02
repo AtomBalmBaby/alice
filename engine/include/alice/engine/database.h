@@ -247,6 +247,15 @@ public:
     std::size_t completedCount() const;
     std::size_t droppedCompletedCount() const;
 
+    // This scope's submission capacity.
+    std::size_t submissionCapacity() const;
+
+    // Refused-submission accounting: submissions refused because the queue was
+    // at its bound. A monotonic counter, guarded by the scope's own mutex and
+    // readable without any queue submission, so it remains observable while
+    // the scope is saturated.
+    std::size_t submissionRejectionCount() const;
+
     // Request graceful shutdown: stop accepting submissions, explicitly fail
     // queued operations, join the worker and close the connection. Bounded by
     // the running operation's duration. Idempotent.
@@ -339,6 +348,8 @@ private:
     bool running_ = false;
     std::uint64_t runningId_ = 0;
     std::size_t droppedCompleted_ = 0;
+    // Submissions refused because the queue was at its bound.
+    std::size_t submissionRejectionCount_ = 0;
     std::uint64_t nextId_ = 1;
 
     std::thread worker_;

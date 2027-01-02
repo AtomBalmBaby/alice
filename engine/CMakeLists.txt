@@ -354,7 +354,9 @@ set(DATABASE_CHECKS
     database-shutdown-with-outstanding-work
     database-durable-recovery
     database-resource-cleanup
-    database-diagnostic-visibility)
+    database-diagnostic-visibility
+    database-submission-rejection-accounting
+    database-chronology-index-and-window-integrity)
 
 foreach(check IN LISTS DATABASE_CHECKS)
     add_test(NAME ${check} COMMAND engine_database_test ${check})
@@ -795,6 +797,7 @@ set(AGENT_LOOP_CHECKS
     agent-loop-tool-repetition-interleaved
     agent-loop-repetition-corrective-disabled
     agent-loop-repetition-corrective-auto-continue
+    agent-loop-repetition-progressive-intervention
     agent-loop-read-fragmentation-corrective
     agent-loop-reasoning-budget-request-parameters
     agent-loop-reasoning-budget-off-ladder-refused
@@ -1073,7 +1076,8 @@ set(MISSION_COMMANDER_CHECKS
     commander-repetition-corrective
     commander-rejected-tool-corrective
     commander-auto-continue-default
-    commander-disposition-instruction-advertising)
+    commander-disposition-instruction-advertising
+    commander-non-progress-repetition)
 
 foreach(check IN LISTS MISSION_COMMANDER_CHECKS)
     add_test(NAME ${check} COMMAND engine_mission_commander_test ${check})
@@ -1110,7 +1114,12 @@ set(TOOL_REPETITION_CHECKS
     repetition-read-fragmentation-thresholds
     repetition-read-fragmentation-ordinary-reads-unaffected
     repetition-read-fragmentation-session-isolation
-    repetition-read-fragmentation-bash-source)
+    repetition-read-fragmentation-bash-source
+    repetition-meaningful-identity
+    repetition-0aw4tk-replay
+    repetition-legitimate-pagination-permitted
+    repetition-admission-deferral-under-saturation
+    repetition-admission-deferral-recovers)
 
 foreach(check IN LISTS TOOL_REPETITION_CHECKS)
     add_test(NAME ${check} COMMAND engine_tool_repetition_test ${check})

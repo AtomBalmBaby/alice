@@ -184,6 +184,20 @@ const char* sessionRecordsParentIndexSql =
     "CREATE INDEX IF NOT EXISTS session_records_parent_lookup"
     " ON session_records(session_id, parent_id)";
 
+// The chronological retrieval index: the documented chronology — generation
+// order, with the record sequence breaking coincident ties — is indexed in
+// exactly the expression the retrieval orders by, so history-window queries
+// never re-sort the session's whole history per window and the OFFSET skip
+// stays inside the index. The ordering contract is preserved exactly: the
+// index supports the same expression the query applies, so event order is
+// never silently substituted by commit order. Additive and idempotent;
+// existing committed information is never rewritten or deleted by it.
+const char* sessionRecordsChronologyIndexSql =
+    "CREATE INDEX IF NOT EXISTS session_records_chronology"
+    " ON session_records(session_id,"
+    " CASE WHEN origin_at_ms > 0 THEN origin_at_ms"
+    " ELSE CAST(strftime('%s', recorded_at) AS INTEGER) * 1000 END, seq)";
+
 // Assign the next sequence within one session's named table, inside a
 // transaction. Callers hold an open write transaction.
 bool nextSequence(sqlite::Connection& connection, const std::string& sessionId,
@@ -3065,7 +3079,7 @@ bool initializeSessionSchema(sqlite::Connection& connection, std::string& messag
         sessionsTableSql, sessionRecordsTableSql, sessionExecutionsTableSql,
         sessionTodosTableSql, sessionMetadataTableSql,
         contextProjectionsTableSql, handoffsTableSql,
-        sessionRecordsParentIndexSql
+        sessionRecordsParentIndexSql, sessionRecordsChronologyIndexSql
     };
 
     for (const char* sql : statements)

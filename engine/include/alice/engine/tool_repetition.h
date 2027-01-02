@@ -14,6 +14,16 @@
 // session's last N actual tool executions and matching executions need not be
 // consecutive.
 //
+// The admission identity distinguishes meaningful operation arguments from
+// incidental retrieval and presentation parameters. "limit", "after_line",
+// "offset" and "context_lines" do not identify the acquisition being
+// performed; their actual semantic effect appears in the committed result,
+// and the result-equivalence check accounts for it: pagination, expanding
+// retrieval, source modification and genuinely different searches each change
+// the committed result and are never intercepted, while repeated acquisitions
+// that produce the same committed result are intercepted even when their
+// incidental parameters drift.
+//
 // It is one small indexed database query and one deterministic admission
 // decision, not a subsystem:
 //
@@ -158,12 +168,16 @@ public:
         session::SessionStore& store, const std::string& sessionId, const std::string& owner);
 
     // The deterministic admission decision: within the retrieved window the
-    // three most recent executions whose effective operation and canonical
+    // three most recent executions whose effective operation and meaningful
     // argument identity match the proposal are selected — they need not be
     // consecutive — and the proposal is intercepted when their three committed
     // result contents are equivalent excluding incidental execution metadata.
-    // Fewer than three matching executions within the window, or a genuinely
-    // changed result among them, never intercept.
+    // Incidental retrieval and presentation parameters ("limit", "after_line",
+    // "offset", "context_lines") are excluded from the identity, and their
+    // actual semantics are accounted by the equivalence check: a variation
+    // that genuinely retrieved new information changes the committed result
+    // and never intercepts. Fewer than three matching executions within the
+    // window, or a genuinely changed result among them, never intercept.
     static RepetitionDecision decide(const std::string& operation,
                                      const protocol::Value& arguments,
                                      const std::vector<session::RecentExecution>& recent);
@@ -177,6 +191,19 @@ public:
     // the existing JSON boundary. Unparseable text stays absence (empty) and
     // is never repaired.
     static std::string canonicalArgumentsJson(const std::string& committedJson);
+
+    // The canonical identity of the meaningful operation arguments: compact
+    // JSON with object keys in lexicographic order and numeric values
+    // normalized, excluding the incidental retrieval and presentation
+    // parameters ("limit", "after_line", "offset", "context_lines") whose
+    // actual semantic effect appears in the committed result and is accounted
+    // by the admission decision's result-equivalence check.
+    static std::string canonicalMeaningfulArguments(const protocol::Value& arguments);
+
+    // The canonical identity of the meaningful arguments of one committed
+    // argument text, parsed through the existing JSON boundary. Unparseable
+    // text stays absence (empty) and is never repaired.
+    static std::string canonicalMeaningfulArgumentsJson(const std::string& committedJson);
 
     // The read-fragmentation detection policy the guard applies, as the
     // operator configuration resolved it. The compiled defaults stand until an
@@ -223,7 +250,7 @@ public:
     // originating session through the existing notification infrastructure.
     // Absence stays absence: with no registry or no commander the intervention
     // itself still proceeds.
-    void publishIntervention(const std::string& sessionId,
+    commander::InterventionLevel publishIntervention(const std::string& sessionId,
                              const std::string& invocationRecordId,
                              const std::string& operation,
                              const RepetitionDecision& decision) const;

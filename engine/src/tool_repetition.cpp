@@ -331,6 +331,205 @@ bool sourceAcquisitionOf(const std::string& operation, const std::string& argume
     return false;
 }
 
+// Whether one argument key is an incidental retrieval or presentation
+// parameter. These parameters do not identify the acquisition being performed:
+// "limit" bounds the number of returned results, "after_line" resumes a
+// previous result, "offset" positions a window and "context_lines" widths the
+// presentation of matched text. Their actual semantic effect appears in the
+// committed result: a variation that genuinely retrieves previously unseen
+// information changes the committed result, and the admission decision's
+// result-equivalence check accounts for it. Incidental parameters are therefore
+// excluded from the meaningful argument identity — never discarded from the
+// acquisition itself, and never able to conceal a genuinely changed result.
+bool isIncidentalArgument(const std::string& key)
+{
+    return key == "limit" || key == "after_line" ||
+           key == "offset" || key == "context_lines";
+}
+
+// The canonical identity of one protocol value, excluding incidental retrieval
+// and presentation parameters from every object level. Incidental order and
+// spacing never differ here; meaningful members are canonicalized exactly as
+// the full identity canonicalizes them.
+std::string canonicalValueExcludingIncidental(const protocol::Value& value)
+{
+    switch (value.kind())
+    {
+        case protocol::Value::Kind::Null:
+            return "null";
+
+        case protocol::Value::Kind::Boolean:
+        {
+            bool boolean = false;
+            value.asBoolean(boolean);
+            return boolean ? "true" : "false";
+        }
+
+        case protocol::Value::Kind::Integer:
+        {
+            std::int64_t integer = 0;
+            value.asInteger(integer);
+            return std::to_string(integer);
+        }
+
+        case protocol::Value::Kind::Double:
+        {
+            double number = 0.0;
+            value.asNumber(number);
+            return canonicalNumber(number);
+        }
+
+        case protocol::Value::Kind::String:
+        {
+            std::string text;
+            value.asString(text);
+            return "\"" + escapeJsonString(text) + "\"";
+        }
+
+        case protocol::Value::Kind::Array:
+        {
+            std::ostringstream out;
+            out << '[';
+
+            const std::vector<protocol::Value>& elements = value.elements();
+
+            for (std::size_t index = 0; index < elements.size(); ++index)
+            {
+                if (index != 0)
+                    out << ',';
+
+                out << canonicalValueExcludingIncidental(elements[index]);
+            }
+
+            out << ']';
+            return out.str();
+        }
+
+        case protocol::Value::Kind::Object:
+        {
+            std::vector<std::string> keys = value.keys();
+            std::sort(keys.begin(), keys.end());
+
+            std::ostringstream out;
+            out << '{';
+
+            bool first = true;
+
+            for (const std::string& key : keys)
+            {
+                if (isIncidentalArgument(key))
+                    continue;
+
+                const protocol::Value* member = value.member(key);
+
+                if (!first)
+                    out << ',';
+
+                first = false;
+
+                out << '"' << escapeJsonString(key) << "\":"
+                    << (member != nullptr ? canonicalValueExcludingIncidental(*member)
+                                          : std::string("null"));
+            }
+
+            out << '}';
+            return out.str();
+        }
+
+        default:
+            return "null";
+    }
+}
+
+// The canonical identity of one committed JSON node, excluding incidental
+// retrieval and presentation parameters from every object level. Unparseable
+// text stays absence and is never repaired.
+std::string canonicalNodeExcludingIncidental(const json::Node& node, std::string& message)
+{
+    switch (node.type())
+    {
+        case json::Type::Null:
+            return "null";
+
+        case json::Type::Boolean:
+        {
+            bool boolean = false;
+            if (!node.asBoolean(boolean, message))
+                return "null";
+            return boolean ? "true" : "false";
+        }
+
+        case json::Type::Number:
+        {
+            double number = 0.0;
+            std::string numberMessage;
+            if (!node.asNumber(number, numberMessage))
+                return "null";
+            return canonicalNumber(number);
+        }
+
+        case json::Type::String:
+        {
+            std::string text;
+            std::string textMessage;
+            if (!node.asString(text, textMessage))
+                return "\"\"";
+            return "\"" + escapeJsonString(text) + "\"";
+        }
+
+        case json::Type::Array:
+        {
+            std::ostringstream out;
+            out << '[';
+
+            for (std::size_t index = 0; index < node.size(); ++index)
+            {
+                if (index != 0)
+                    out << ',';
+
+                const json::Node* element = node.element(index);
+                out << canonicalNodeExcludingIncidental(*element, message);
+            }
+
+            out << ']';
+            return out.str();
+        }
+
+        case json::Type::Object:
+        {
+            std::vector<std::string> keys = node.keys();
+            std::sort(keys.begin(), keys.end());
+
+            std::ostringstream out;
+            out << '{';
+
+            bool first = true;
+
+            for (const std::string& key : keys)
+            {
+                if (isIncidentalArgument(key))
+                    continue;
+
+                const json::Node* member = node.member(key);
+
+                if (!first)
+                    out << ',';
+
+                first = false;
+
+                out << '"' << escapeJsonString(key) << "\":"
+                    << (member != nullptr ? canonicalNodeExcludingIncidental(*member, message)
+                                          : std::string("null"));
+            }
+
+            out << '}';
+            return out.str();
+        }
+
+        default:
+            return "";
+    }
+}
 }
 
 ToolRepetitionGuard::ToolRepetitionGuard(commander::MissionCommanderRegistry* commanders)
@@ -402,18 +601,41 @@ std::string ToolRepetitionGuard::canonicalArgumentsJson(const std::string& commi
     return canonicalNode(document.root(), message);
 }
 
+std::string ToolRepetitionGuard::canonicalMeaningfulArguments(const protocol::Value& arguments)
+{
+    return canonicalValueExcludingIncidental(arguments);
+}
+
+std::string ToolRepetitionGuard::canonicalMeaningfulArgumentsJson(const std::string& committedJson)
+{
+    json::Document document;
+    std::string message;
+
+    if (!json::Document::parse(committedJson, document, message) ||
+        document.root().type() == json::Type::Invalid)
+        return std::string();
+
+    return canonicalNodeExcludingIncidental(document.root(), message);
+}
+
 RepetitionDecision ToolRepetitionGuard::decide(const std::string& operation,
                                               const protocol::Value& arguments,
                                               const std::vector<session::RecentExecution>& recent)
 {
     RepetitionDecision decision;
 
-    const std::string proposed = canonicalArguments(arguments);
+    // The proposal's meaningful acquisition identity: incidental retrieval and
+    // presentation parameters are excluded, because their actual semantic effect
+    // appears in the committed result and the equivalence check below accounts
+    // for it. A retrieval-parameter variation that genuinely acquired previously
+    // unseen information changes the committed result and is never intercepted.
+    const std::string proposed = canonicalMeaningfulArguments(arguments);
 
     // Within the retrieved window the three most recent executions whose
-    // effective operation and canonical argument identity match the proposal
+    // effective operation and meaningful argument identity match the proposal
     // are selected, newest first. They need not be consecutive: unrelated
-    // executions between matches do not break the matching sequence.
+    // executions between matches do not break the matching sequence, and a
+    // drifted incidental parameter does not exclude a match.
     std::vector<const session::RecentExecution*> matching;
 
     for (std::size_t index = recent.size();
@@ -424,7 +646,7 @@ RepetitionDecision ToolRepetitionGuard::decide(const std::string& operation,
         const session::RecentExecution& execution = recent[index];
 
         if (execution.operation == operation &&
-            canonicalArgumentsJson(execution.arguments) == proposed)
+            canonicalMeaningfulArgumentsJson(execution.arguments) == proposed)
             matching.push_back(&execution);
     }
 
@@ -434,7 +656,12 @@ RepetitionDecision ToolRepetitionGuard::decide(const std::string& operation,
 
     // The three correlated results must be equivalent, excluding incidental
     // execution metadata: the truthful status and the result content only. A
-    // genuinely changed result among them prevents interception.
+    // genuinely changed result among them prevents interception — that is how
+    // legitimate pagination, expanding retrieval, source modification and
+    // genuinely different searches acquire their new information without ever
+    // being intercepted, while a repeated acquisition that produced the same
+    // committed result is intercepted even when its incidental parameters
+    // drifted between the executions.
     const session::RecentExecution& first = *matching.front();
 
     for (std::size_t index = 1; index < matching.size(); ++index)
@@ -653,7 +880,7 @@ void ToolRepetitionGuard::publishReadFragmentation(const std::string& sessionId,
     commander->observeReadFragmentation(occurrence);
 }
 
-void ToolRepetitionGuard::publishIntervention(const std::string& sessionId,
+commander::InterventionLevel ToolRepetitionGuard::publishIntervention(const std::string& sessionId,
                                               const std::string& invocationRecordId,
                                               const std::string& operation,
                                               const RepetitionDecision& decision) const
@@ -695,14 +922,14 @@ void ToolRepetitionGuard::publishIntervention(const std::string& sessionId,
     // the occurrence is not published anywhere, and the intervention itself
     // still proceeds.
     if (commanders_ == nullptr)
-        return;
+        return commander::InterventionLevel::None;
 
     std::shared_ptr<commander::MissionCommander> commander = commanders_->tryAcquire(sessionId);
 
     if (commander == nullptr)
-        return;
+        return commander::InterventionLevel::None;
 
-    commander->observeRepetitionIntervention(occurrence);
+    return commander->observeRepetitionIntervention(occurrence);
 }
 
 }

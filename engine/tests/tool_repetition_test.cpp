@@ -26,6 +26,7 @@
 #include <fstream>
 #include <iostream>
 #include <memory>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -1763,6 +1764,755 @@ void checkLookbackSetting()
             "the recorded setting is held and reported as persisted");
 }
 
+// ---------------------------------------------------------------------------
+// This correction's focused checks: the meaningful acquisition identity, the
+// authoritative real-world regression replay of session-1798733429863-0aw4tk,
+// legitimate varied retrieval, and admission integrity under queue saturation.
+// ---------------------------------------------------------------------------
+
+Value replaySearchArguments(const std::string& path, const std::string& pattern,
+                            std::int64_t contextLines, std::int64_t limit,
+                            std::int64_t afterLine = 0)
+{
+    Value arguments = Value::object();
+    arguments.setMember("path", Value::text(path));
+    arguments.setMember("pattern", Value::text(pattern));
+    arguments.setMember("context_lines", Value::integer(contextLines));
+    arguments.setMember("limit", Value::integer(limit));
+
+    if (afterLine > 0)
+        arguments.setMember("after_line", Value::integer(afterLine));
+
+    return arguments;
+}
+
+// The canonical identity excludes incidental retrieval and presentation
+// parameters, preserves meaningful members, ignores key order and agrees
+// between the protocol value and its committed text.
+void checkMeaningfulIdentity()
+{
+    std::cout << "repetition-meaningful-identity\n";
+
+    Value first = Value::object();
+    first.setMember("path", Value::text("/home/stark/source/alice/engine/src/engine_settings.cpp"));
+    first.setMember("pattern", Value::text("providerSelection"));
+    first.setMember("context_lines", Value::integer(2));
+    first.setMember("limit", Value::integer(2480));
+
+    Value drifted = Value::object();
+    drifted.setMember("limit", Value::integer(2496));
+    drifted.setMember("after_line", Value::integer(668));
+    drifted.setMember("context_lines", Value::integer(4));
+    drifted.setMember("pattern", Value::text("providerSelection"));
+    drifted.setMember("path", Value::text("/home/stark/source/alice/engine/src/engine_settings.cpp"));
+
+    require(ToolRepetitionGuard::canonicalMeaningfulArguments(first) ==
+            ToolRepetitionGuard::canonicalMeaningfulArguments(drifted),
+            "drifting incidental retrieval and presentation parameters never create a false identity difference");
+
+    require(ToolRepetitionGuard::canonicalMeaningfulArguments(first) ==
+            ToolRepetitionGuard::canonicalMeaningfulArguments(first),
+            "the identity is stable for the same arguments");
+
+    Value differentPattern = Value::object();
+    differentPattern.setMember("path", Value::text("/home/stark/source/alice/engine/src/engine_settings.cpp"));
+    differentPattern.setMember("pattern", Value::text("providerSelection.defaultProvider"));
+    differentPattern.setMember("context_lines", Value::integer(4));
+    differentPattern.setMember("limit", Value::integer(1222));
+
+    require(ToolRepetitionGuard::canonicalMeaningfulArguments(first) !=
+            ToolRepetitionGuard::canonicalMeaningfulArguments(differentPattern),
+            "a meaningfully different search is a different acquisition");
+
+    require(ToolRepetitionGuard::canonicalMeaningfulArgumentsJson(first.serialize()) ==
+            ToolRepetitionGuard::canonicalMeaningfulArguments(first),
+            "the committed-text identity agrees with the protocol identity");
+
+    require(ToolRepetitionGuard::canonicalMeaningfulArgumentsJson(drifted.serialize()) ==
+            ToolRepetitionGuard::canonicalMeaningfulArguments(first),
+            "a committed drifted-argument text carries the same meaningful identity");
+
+    require(ToolRepetitionGuard::canonicalMeaningfulArgumentsJson("not json at all").empty(),
+            "unparseable committed text stays absence and is never repaired");
+
+    Value nestedFirst = Value::object();
+    nestedFirst.setMember("pattern", Value::text("providerSelection"));
+    Value nestedFilterA = Value::object();
+    nestedFilterA.setMember("limit", Value::integer(3));
+    nestedFilterA.setMember("name", Value::text("selection"));
+    nestedFirst.setMember("filter", nestedFilterA);
+
+    Value nestedSecond = Value::object();
+    nestedSecond.setMember("pattern", Value::text("providerSelection"));
+    Value nestedFilterB = Value::object();
+    nestedFilterB.setMember("limit", Value::integer(9));
+    nestedFilterB.setMember("name", Value::text("selection"));
+    nestedSecond.setMember("filter", nestedFilterB);
+
+    require(ToolRepetitionGuard::canonicalMeaningfulArguments(nestedFirst) ==
+            ToolRepetitionGuard::canonicalMeaningfulArguments(nestedSecond),
+            "incidental parameters are excluded at nested object levels too");
+
+    Value nestedThird = Value::object();
+    nestedThird.setMember("pattern", Value::text("providerSelection"));
+    Value nestedFilterC = Value::object();
+    nestedFilterC.setMember("limit", Value::integer(9));
+    nestedFilterC.setMember("name", Value::text("budget"));
+    nestedThird.setMember("filter", nestedFilterC);
+
+    require(ToolRepetitionGuard::canonicalMeaningfulArguments(nestedFirst) !=
+            ToolRepetitionGuard::canonicalMeaningfulArguments(nestedThird),
+            "a meaningfully different nested member is still a different acquisition");
+}
+
+// The authoritative real-world regression case: session-1798733429863-0aw4tk.
+//
+// A compact deterministic replay of the observed alternating search sequence
+// (committed records seq 3877 onward): file.search alternates between
+// "providerSelection" (context_lines 2) and "providerSelection.defaultProvider"
+// (context_lines 4) against engine_settings.cpp, with the limit monotonically
+// drifting on every invocation, and each pattern always committing the same
+// result. The original exact-identity semantics never intercept — every call
+// carries a unique canonical identity. The corrected meaningful-identity guard
+// intercepts the seventh invocation: six calls are permitted before
+// intervention in the recorded failure sequence.
+void checkAw4tkReplay()
+{
+    std::cout << "repetition-0aw4tk-replay\n";
+
+    const std::string root = scratchRoot("0aw4tk-replay");
+    cleanup(root);
+
+    StoreFixture fixture;
+    require(fixture.assemble(root, "rep-0aw4tk"), "the isolated store was assembled");
+
+    if (!fixture.assemble(root, "rep-0aw4tk"))
+        return;
+
+    require(fixture.createSession("rep-0aw4tk"), "the session was created");
+
+    const std::string path = root + "/engine_settings.cpp";
+
+    const std::string providerSelectionResult =
+        "engine_settings.cpp provider-selection loadFromConfiguration block; 14 matches";
+    const std::string defaultProviderResult = "0 matches returned.";
+
+    struct ReplayCall
+    {
+        std::string pattern;
+        std::int64_t contextLines;
+        std::int64_t limit;
+        std::string result;
+    };
+
+    // The observed sequence, committed exactly as the authoritative records
+    // carry it: alternating patterns, monotonically drifting limits.
+    const std::vector<ReplayCall> sequence = {
+        { "providerSelection", 2, 100, providerSelectionResult },
+        { "providerSelection.defaultProvider", 4, 34, defaultProviderResult },
+        { "providerSelection", 2, 104, providerSelectionResult },
+        { "providerSelection.defaultProvider", 4, 36, defaultProviderResult },
+        { "providerSelection", 2, 108, providerSelectionResult },
+        { "providerSelection.defaultProvider", 4, 38, defaultProviderResult },
+        { "providerSelection", 2, 112, providerSelectionResult },
+        { "providerSelection.defaultProvider", 4, 40, defaultProviderResult },
+    };
+
+    int interceptedAt = 0;
+    bool originalEverIntercepted = false;
+    RepetitionDecision interceptedDecision;
+
+    for (std::size_t index = 0; index < sequence.size(); ++index)
+    {
+        const ReplayCall& call = sequence[index];
+        const std::string invocationId = "inv-" + std::to_string(index + 1);
+
+        require(fixture.commitInvocation("rep-0aw4tk", invocationId,
+                                         "call-" + std::to_string(index + 1), "file_search",
+                                         "file.search",
+                                         replaySearchArguments(path, call.pattern,
+                                              call.contextLines, call.limit)),
+                "replay invocation " + std::to_string(index + 1) + " was committed");
+
+        const std::shared_ptr<RecentExecutionsOutcome> window =
+            fixture.repetitionWindow("rep-0aw4tk");
+
+        if (window == nullptr)
+        {
+            cleanup(root);
+            return;
+        }
+
+        Value proposal = replaySearchArguments(path, call.pattern,
+                                               call.contextLines, call.limit);
+
+        // The original implementation: exact canonical argument identity,
+        // which the monotonically drifting limit defeats on every call.
+        std::int64_t exactMatches = 0;
+        const std::string exactProposal = ToolRepetitionGuard::canonicalArguments(proposal);
+
+        for (const session::RecentExecution& execution : window->executions)
+            if (execution.operation == "file.search" &&
+                ToolRepetitionGuard::canonicalArgumentsJson(execution.arguments) == exactProposal)
+                ++exactMatches;
+
+        if (exactMatches >= 3)
+            originalEverIntercepted = true;
+
+        // The corrected guard: meaningful acquisition identity plus committed
+        // result equivalence.
+        const RepetitionDecision decision = ToolRepetitionGuard::decide(
+            "file.search", proposal, window->executions);
+
+        if (decision.intercepted && interceptedAt == 0)
+        {
+            interceptedAt = static_cast<int>(index + 1);
+            interceptedDecision = decision;
+        }
+
+        require(fixture.commitResult("rep-0aw4tk", invocationId, "succeeded",
+                                    call.result, "{}"),
+                "replay result " + std::to_string(index + 1) + " was committed");
+    }
+
+    require(!originalEverIntercepted,
+            "the original exact-identity semantics never intercepted the recorded sequence");
+
+    require(interceptedAt == 7,
+            "the corrected guard intercepts the seventh invocation of the recorded sequence");
+
+    require(interceptedDecision.repetitionCount == 3,
+            "the interception reports the three most recent matching acquisitions");
+
+    require(interceptedDecision.precedingInvocationIds.size() == 3 &&
+            interceptedDecision.precedingInvocationIds[0] == "inv-1" &&
+            interceptedDecision.precedingInvocationIds[1] == "inv-3" &&
+            interceptedDecision.precedingInvocationIds[2] == "inv-5",
+            "the intercepted references are the three preceding matching acquisitions, oldest first");
+
+    require(!interceptedDecision.reason.empty(),
+            "the interception reports its truthful reason");
+
+    cleanup(root);
+}
+
+// Legitimate varied retrieval is never intercepted: pagination that acquires
+// new pages, expanding retrieval that omits nothing previously seen, and
+// searches after the underlying source changed each commit genuinely
+// different results, and the equivalence check accounts for them. A repeated
+// acquisition whose incidental parameters drifted but whose committed results
+// are identical acquires no new information and is intercepted.
+void checkLegitimatePaginationPermitted()
+{
+    std::cout << "repetition-legitimate-pagination-permitted\n";
+
+    const std::string root = scratchRoot("legitimate-pagination");
+    cleanup(root);
+
+    StoreFixture fixture;
+    require(fixture.assemble(root, "rep-pagination"), "the isolated store was assembled");
+
+    if (!fixture.assemble(root, "rep-pagination"))
+        return;
+
+    const std::string path = root + "/source.cpp";
+
+    auto commitSearch = [&fixture, &path](const std::string& sessionId,
+                                          const std::string& invocationId,
+                                          std::int64_t limit, std::int64_t afterLine,
+                                          const std::string& result)
+    {
+        return fixture.commitInvocation(sessionId, invocationId,
+                                         "call-" + invocationId, "file_search", "file.search",
+                                         replaySearchArguments(path, "providerSelection",
+                                              2, limit, afterLine)) &&
+               fixture.commitResult(sessionId, invocationId, "succeeded", result, "{}");
+    };
+
+    auto propose = [&path](std::int64_t limit, std::int64_t afterLine)
+    {
+        return replaySearchArguments(path, "providerSelection", 2, limit, afterLine);
+    };
+
+    // Scenario 1 — legitimate pagination: successive pages acquire new
+    // results; a new page and an expanded retrieval are never intercepted.
+    require(fixture.createSession("rep-page-session"), "the pagination session was created");
+
+    require(commitSearch("rep-page-session", "inv-p1", 2, 0, "matches: 1-2"),
+            "the first page was committed");
+    require(commitSearch("rep-page-session", "inv-p2", 2, 2, "matches: 3-4"),
+            "the second page was committed");
+    require(commitSearch("rep-page-session", "inv-p3", 4, 0, "matches: 1-4"),
+            "the expanded retrieval was committed");
+
+    const std::shared_ptr<RecentExecutionsOutcome> pages =
+        fixture.repetitionWindow("rep-page-session");
+
+    if (pages == nullptr)
+    {
+        cleanup(root);
+        return;
+    }
+
+    require(!ToolRepetitionGuard::decide("file.search", propose(2, 4), pages->executions).intercepted,
+            "pagination that acquires a previously unseen page is never intercepted");
+
+    require(!ToolRepetitionGuard::decide("file.search", propose(8, 0), pages->executions).intercepted,
+            "expanding retrieval is never intercepted");
+
+    // Scenario 2 — equivalent results with different retrieval arguments:
+    // three acquisitions whose incidental parameters drifted but whose
+    // committed results are identical acquire no new information.
+    require(fixture.createSession("rep-repeat-session"), "the repeated-page session was created");
+
+    require(commitSearch("rep-repeat-session", "inv-r1", 2, 0, "matches: 1-2"),
+            "the first acquisition was committed");
+    require(commitSearch("rep-repeat-session", "inv-r2", 3, 0, "matches: 1-2"),
+            "the drifted acquisition was committed with the identical result");
+    require(commitSearch("rep-repeat-session", "inv-r3", 4, 0, "matches: 1-2"),
+            "the third drifted acquisition was committed with the identical result");
+
+    const std::shared_ptr<RecentExecutionsOutcome> repeats =
+        fixture.repetitionWindow("rep-repeat-session");
+
+    if (repeats == nullptr)
+    {
+        cleanup(root);
+        return;
+    }
+
+    const RepetitionDecision repeated =
+        ToolRepetitionGuard::decide("file.search", propose(5, 0), repeats->executions);
+
+    require(repeated.intercepted,
+            "a repeated acquisition with drifted incidental parameters and identical results is intercepted");
+    require(repeated.repetitionCount == 3,
+            "the interception reports the three matching acquisitions");
+
+    // Scenario 3 — source modification between searches: the genuinely
+    // changed result prevents interception even with three semantic matches.
+    require(fixture.createSession("rep-modified-session"), "the modified-source session was created");
+
+    require(commitSearch("rep-modified-session", "inv-m1", 2, 0, "old source content"),
+            "the pre-modification acquisition was committed");
+    require(commitSearch("rep-modified-session", "inv-m2", 4, 0, "new source content"),
+            "the post-modification acquisition was committed");
+    require(commitSearch("rep-modified-session", "inv-m3", 6, 0, "new source content"),
+            "the follow-up acquisition was committed");
+
+    const std::shared_ptr<RecentExecutionsOutcome> modified =
+        fixture.repetitionWindow("rep-modified-session");
+
+    if (modified == nullptr)
+    {
+        cleanup(root);
+        return;
+    }
+
+    require(!ToolRepetitionGuard::decide("file.search", propose(8, 0), modified->executions).intercepted,
+            "searches following a source modification are never intercepted");
+
+    cleanup(root);
+}
+
+// The admission-integrity correction under queue saturation: the admission
+// retrieval is retried with bounded pacing instead of being silently
+// abandoned, and once its attempts are exhausted the invocation proceeds with
+// the truthful result-metadata report that the admission boundary was not
+// evaluated. Occupancy and refusal accounting remain observable under
+// saturation. The probe's deferred settlement lands after the saturation
+// clears, so its result commitment is observable.
+void checkAdmissionDeferralUnderSaturation()
+{
+    std::cout << "repetition-admission-deferral-under-saturation\n";
+
+    const std::string root = scratchRoot("admission-deferral");
+    cleanup(root);
+
+    StoreFixture fixture;
+    require(fixture.assemble(root, "rep-admission"), "the isolated store was assembled");
+
+    if (!fixture.assemble(root, "rep-admission"))
+        return;
+
+    require(fixture.createSession("rep-admission-session"), "the session was created");
+
+    StateMachineList machines;
+    ThreadedRegistry workers;
+    CapabilityRegistry capabilities;
+
+    CapabilityDeclaration declaration;
+    declaration.namespaceName = "admit";
+    declaration.description = "Fixture probe capability with a controlled deferred settlement.";
+    declaration.origin = "fixture-participant";
+
+    OperationDeclaration probe;
+    probe.name = "probe";
+    probe.description = "Probe the capability.";
+    probe.resultType = "text";
+
+    ParameterDeclaration text;
+    text.name = "text";
+    text.type = "string";
+    text.description = "The probe text.";
+    text.required = true;
+    probe.parameters.push_back(text);
+
+    declaration.operations.push_back(probe);
+
+    ProtocolError registrationError;
+
+    require(capabilities.registerRemote("fixture-participant",
+                                        std::vector<CapabilityDeclaration>{ declaration },
+                                        std::string(), registrationError),
+            "the probe capability was registered");
+
+    std::mutex pendingMutex;
+    std::vector<std::pair<protocol::InvocationEmitter*, std::string>> pendingSettlements;
+    std::size_t probeInvocations = 0;
+
+    capabilities.setRemoteRouter([&](const InvocationRequest& request, InvocationOutcome& output,
+                                    ProtocolError& error)
+    {
+        ++probeInvocations;
+
+        if (request.emitter == nullptr || request.correlationId.empty())
+        {
+            error.failure = ProtocolFailure::Internal;
+            error.message = "the probe invocation carries no emitter";
+            error.executed = false;
+            return false;
+        }
+
+        if (!request.emitter->defer(request.correlationId, InvocationCancellation()))
+        {
+            error.failure = ProtocolFailure::Internal;
+            error.message = "the correlation identity could not be claimed";
+            error.executed = false;
+            return false;
+        }
+
+        std::lock_guard<std::mutex> lock(pendingMutex);
+        pendingSettlements.emplace_back(request.emitter, request.correlationId);
+
+        output.deferred = true;
+        return true;
+    });
+
+    // The probe invocation is committed before saturation: its commitment is
+    // ordinary authoritative work, not part of the saturation.
+    ToolRepetitionGuard guard(nullptr);
+
+    Value arguments = Value::object();
+    arguments.setMember("text", Value::text("probe"));
+
+    require(fixture.commitInvocation("rep-admission-session", "inv-probe", "call-probe",
+                                     "probe", "admit.probe", arguments),
+            "the probe invocation was committed");
+
+    // Saturate the scope: one blocking operation occupies the worker and the
+    // queue is filled to its bound.
+    std::uint64_t blocking = 0;
+    SubmissionFailure failure;
+
+    require(fixture.scope->submit(
+        [](Connection&, OperationResult& result)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+            result.succeeded = true;
+        },
+        blocking, failure),
+        "the blocking operation was submitted");
+
+    for (std::size_t attempt = 0; attempt < 1000 && !fixture.scope->isActive(); ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    require(fixture.scope->isActive(), "the blocking operation is executing on the scope worker");
+
+    for (std::size_t index = 0; index < 64; ++index)
+    {
+        std::uint64_t handle = 0;
+        require(fixture.scope->submit([](Connection&, OperationResult&) { }, handle, failure),
+                "filler submission " + std::to_string(index) + " was accepted");
+    }
+
+    require(fixture.scope->pendingCount() == 64,
+            "the queue occupancy is observable at its bound under saturation");
+    require(fixture.scope->submissionRejectionCount() == 0,
+            "no submission was refused before saturation");
+
+
+    auto worker = std::make_shared<ToolWorker>(
+        "rep-admission-session", "inv-probe", "admit.probe", "probe", "call-probe",
+        arguments, &capabilities, fixture.store, &guard);
+
+    workers.registerThread("tool-worker-admission", worker);
+
+    // The admission retrieval is refused while the scope is saturated: the
+    // bounded, paced deferral stands and the invocation must not hang. Once
+    // the saturation clears, the probe settles so its result commitment is
+    // observable.
+    const auto settleDeadline = std::chrono::steady_clock::now() + std::chrono::seconds(15);
+
+    bool finished = false;
+
+    while (std::chrono::steady_clock::now() < settleDeadline)
+    {
+        machines.processOnce();
+
+        if (fixture.scope->pendingCount() == 0 && !fixture.scope->isActive())
+        {
+            std::lock_guard<std::mutex> lock(pendingMutex);
+
+            if (!pendingSettlements.empty())
+            {
+                const auto entry = pendingSettlements.front();
+                pendingSettlements.erase(pendingSettlements.begin());
+
+                InvocationOutcome settledOutcome;
+                settledOutcome.succeeded = true;
+                settledOutcome.result = Value::text("probed");
+                settledOutcome.executionOrigin = "fixture-participant";
+
+                entry.first->settle(entry.second, settledOutcome);
+            }
+        }
+
+        if (static_cast<StateValue>(worker->currentState()) == system::FINISHED)
+        {
+            finished = true;
+            break;
+        }
+
+        std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    require(finished, "the invocation settled; the bounded deferral did not hang");
+    require(worker->resultStatus() == "succeeded", "the probe executed and succeeded after the deferral");
+    require(probeInvocations == 1, "exactly one probe invocation was executed");
+    require(fixture.scope->submissionRejectionCount() >= 5,
+            "the refused admission submissions are accounted under saturation");
+
+    // The truthful admission-integrity report stands in the committed result.
+    const std::string owner = "test-history-" + std::to_string(++fixture.observationCounter);
+    auto history = fixture.store->fetchHistory("rep-admission-session", 0, recordToolResult, 16, owner);
+
+    require(history.submitted() && fixture.waitCompleted(owner, history.handle, 10000) &&
+            history.outcome != nullptr,
+            "the probe result history was observed");
+
+    bool markerFound = false;
+
+    if (history.outcome != nullptr)
+        for (const SessionRecord& record : history.outcome->records)
+            if (record.parentId == "inv-probe" &&
+                record.payload.find("\"repetitionAdmission\":\"unobserved\"") != std::string::npos)
+                markerFound = true;
+
+    require(markerFound,
+            "the result metadata truthfully reports that the admission boundary was not evaluated");
+
+    workers.requestShutdown();
+    workers.joinAndRetire();
+
+    cleanup(root);
+}
+
+// The bounded, paced deferral recovers: once the saturation clears, the
+// admission retrieval succeeds within its attempts and the guard evaluates
+// normally — a repeated acquisition is intercepted even though its admission
+// was deferred, and no unobserved-admission marker stands.
+void checkAdmissionDeferralRecovers()
+{
+    std::cout << "repetition-admission-deferral-recovers\n";
+
+    const std::string root = scratchRoot("admission-recovery");
+    cleanup(root);
+
+    StoreFixture fixture;
+    require(fixture.assemble(root, "rep-admission-recovery"), "the isolated store was assembled");
+
+    if (!fixture.assemble(root, "rep-admission-recovery"))
+        return;
+
+    require(fixture.createSession("rep-admission-recovery-session"),
+            "the session was created");
+
+    StateMachineList machines;
+    ThreadedRegistry workers;
+    CapabilityRegistry capabilities;
+
+    CapabilityDeclaration declaration;
+    declaration.namespaceName = "admit";
+    declaration.description = "Fixture probe capability.";
+    declaration.origin = "fixture-participant";
+
+    OperationDeclaration probe;
+    probe.name = "probe";
+    probe.description = "Probe the capability.";
+    probe.resultType = "text";
+
+    ParameterDeclaration text;
+    text.name = "text";
+    text.type = "string";
+    text.description = "The probe text.";
+    text.required = true;
+    probe.parameters.push_back(text);
+
+    declaration.operations.push_back(probe);
+
+    ProtocolError registrationError;
+
+    require(capabilities.registerRemote("fixture-participant",
+                                        std::vector<CapabilityDeclaration>{ declaration },
+                                        std::string(), registrationError),
+            "the probe capability was registered");
+
+    std::size_t probeInvocations = 0;
+
+    capabilities.setRemoteRouter([&](const InvocationRequest& request, InvocationOutcome& output,
+                                    ProtocolError& error)
+    {
+        ++probeInvocations;
+
+        if (request.emitter == nullptr || request.correlationId.empty())
+        {
+            error.failure = ProtocolFailure::Internal;
+            error.message = "the probe invocation carries no emitter";
+            error.executed = false;
+            return false;
+        }
+
+        if (!request.emitter->defer(request.correlationId, InvocationCancellation()))
+        {
+            error.failure = ProtocolFailure::Internal;
+            error.message = "the correlation identity could not be claimed";
+            error.executed = false;
+            return false;
+        }
+
+        InvocationOutcome settled;
+        settled.succeeded = true;
+        settled.result = Value::text("probed");
+        settled.executionOrigin = "fixture-participant";
+
+        output.deferred = true;
+
+        request.emitter->settle(request.correlationId, settled);
+
+        return true;
+    });
+
+    // Three equivalent preceding acquisitions, committed before saturation.
+    Value arguments = Value::object();
+    arguments.setMember("text", Value::text("hello"));
+
+    for (int index = 1; index <= 3; ++index)
+    {
+        require(fixture.commitInvocation("rep-admission-recovery-session",
+                                         "inv-pre-" + std::to_string(index),
+                                         "call-pre-" + std::to_string(index),
+                                         "probe", "admit.probe", arguments),
+                "preceding invocation " + std::to_string(index) + " was committed");
+        require(fixture.commitResult("rep-admission-recovery-session",
+                                    "inv-pre-" + std::to_string(index), "succeeded",
+                                    "equivalent probe result", "{}"),
+                "preceding result " + std::to_string(index) + " was committed");
+    }
+    // The repeated invocation is committed before saturation: its commitment
+    // is ordinary authoritative work, not part of the saturation.
+    require(fixture.commitInvocation("rep-admission-recovery-session", "inv-pre-4",
+                                     "call-pre-4", "probe", "admit.probe", arguments),
+            "the repeated invocation was committed");
+
+    // Saturate the scope briefly: the admission retrieval is refused at first
+    // and succeeds once the saturation clears.
+    std::uint64_t blocking = 0;
+    SubmissionFailure failure;
+
+    require(fixture.scope->submit(
+        [](Connection&, OperationResult& result)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(500));
+            result.succeeded = true;
+        },
+        blocking, failure),
+        "the blocking operation was submitted");
+
+    for (std::size_t attempt = 0; attempt < 1000 && !fixture.scope->isActive(); ++attempt)
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+
+    for (std::size_t index = 0; index < 64; ++index)
+    {
+        std::uint64_t handle = 0;
+        require(fixture.scope->submit([](Connection&, OperationResult&) { }, handle, failure),
+                "filler submission " + std::to_string(index) + " was accepted");
+    }
+
+    ToolRepetitionGuard guard(nullptr);
+
+
+    auto worker = std::make_shared<ToolWorker>(
+        "rep-admission-recovery-session", "inv-pre-4", "admit.probe", "probe",
+        "call-pre-4", arguments, &capabilities, fixture.store, &guard);
+
+    workers.registerThread("tool-worker-admission-recovery", worker);
+
+    const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(30);
+    bool finished = false;
+
+    while (std::chrono::steady_clock::now() < deadline)
+    {
+        machines.processOnce();
+
+        if (static_cast<StateValue>(worker->currentState()) == system::FINISHED)
+        {
+            finished = true;
+            break;
+        }
+
+        std::this_thread::yield();
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    }
+
+    require(finished, "the deferred admission settled");
+    require(worker->resultStatus() == "refused",
+            "the repeated acquisition was intercepted after the deferred admission");
+    require(worker->resultContent() == repetitionRefusalContent,
+            "the truthful refusal content was returned");
+    require(probeInvocations == 0, "the intercepted invocation was never executed");
+
+    const std::string owner = "test-history-" + std::to_string(++fixture.observationCounter);
+    auto history = fixture.store->fetchHistory("rep-admission-recovery-session", 0,
+                                              recordToolResult, 16, owner);
+
+    require(history.submitted() && fixture.waitCompleted(owner, history.handle, 10000) &&
+            history.outcome != nullptr,
+            "the refusal result history was observed");
+
+    bool markerFound = false;
+    bool interventionFound = false;
+
+    if (history.outcome != nullptr)
+        for (const SessionRecord& record : history.outcome->records)
+            if (record.parentId == "inv-pre-4")
+            {
+                if (record.payload.find("\"repetitionAdmission\"") != std::string::npos)
+                    markerFound = true;
+                if (record.payload.find("tool-repetition-refused") != std::string::npos)
+                    interventionFound = true;
+            }
+
+    require(!markerFound, "the admitted-after-deferral invocation carries no unobserved-admission marker");
+    require(interventionFound, "the refusal carries its truthful intervention marker");
+
+    workers.requestShutdown();
+    workers.joinAndRetire();
+
+    cleanup(root);
+}
+
 int main(int argc, char** argv)
 {
     const std::string check = argc > 1 ? argv[1] : std::string();
@@ -1807,6 +2557,16 @@ int main(int argc, char** argv)
         checkReadFragmentationOrdinaryReadsUnaffected();
     else if (check == "repetition-read-fragmentation-session-isolation")
         checkReadFragmentationSessionIsolation();
+    else if (check == "repetition-meaningful-identity")
+        checkMeaningfulIdentity();
+    else if (check == "repetition-0aw4tk-replay")
+        checkAw4tkReplay();
+    else if (check == "repetition-legitimate-pagination-permitted")
+        checkLegitimatePaginationPermitted();
+    else if (check == "repetition-admission-deferral-under-saturation")
+        checkAdmissionDeferralUnderSaturation();
+    else if (check == "repetition-admission-deferral-recovers")
+        checkAdmissionDeferralRecovers();
     else
     {
         std::cout << "unknown check: " << check << '\n';
